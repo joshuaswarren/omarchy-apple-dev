@@ -2,12 +2,19 @@
 
 ## Unreleased
 
+### arm64_32 chained fixups for watchOS
+
+- The SDK toolset comes from `x86sim/darwin-tools-linux-llvm` `v1.1.0-x86sim.2`: xtool-org's 1.1.0 with lld writing chained fixups (`DYLD_CHAINED_PTR_32`) for arm64_32, as ld64 does for watchOS 7 and later. Before, the arm64_32 slice of a watchOS app used dyld opcode fixups and lazy-binding stubs. Long gaps between pointers start a new chain in the page (multi-start pages); bind addends above 63 or below 0 go into the imports table. A segment with more chain starts than the 15-bit start index holds is an error that suggests `-no_fixup_chains`, as in ld64.
+- xtool pin `5f9b29a`; SDK stamp `darwinTools=1.1.0-x86sim.2`, so the installer rebuilds the SDK.
+- `tests/watchos-chained-fixups/run.sh` links two C tests (long gaps and addends; five pages with 124- and 128-byte spacing) with the SDK's lld and compares the decoded chains with ld64 27106.1's (Xcode 27.2). Apple's `dyld_info -fixups` reads both outputs identically. No watchOS app was run on a watch.
+
 ### tvOS, watchOS and visionOS apps in full mode
 
 - `xtool dev build --triple arm64-apple-tvos`, `arm64_32-apple-watchos` and `arm64-apple-xros` build, package and (`--sign`) sign apps on Linux. Before, the SDK held only iPhoneOS, iPhoneSimulator and MacOSX, and xtool packaged everything as an iPhone app.
 - The xtool pin moves to `x86sim/xtool` branch `omarchy-platforms` (`2c545ff`, on top of the previous pin `7cc56c3`). It copies the AppleTVOS, WatchOS and XROS platforms into the SDK, registers their triples, and packages each platform with the Info.plist keys, `DT*` keys and `PkgInfo` Xcode 27 writes. watchOS binaries are universal arm64_32 + arm64 like Xcode's (`llvm-lipo`). Apple TV apps get `TVOS_APP_DEVELOPMENT` profiles.
 - The `ld64.lld` trampoline takes the SDK version for `LC_BUILD_VERSION` from `-syslibroot` (it recorded the deployment target before, on iOS too) and drops the Linux toolchain's back-deploy rpath.
 - The SDK stamp moves to `epoch=5`, so the installer rebuilds an older SDK from `XCODE_XIP` or `Xcode.app`. `install-toolchain.sh` installs actool, ibtool, xcstringstool and momc into the new platforms and applies the same build-setting patches as for iPhoneOS.
+- Compared with Xcode 27.2 builds of the same app: [receipt](receipts/2026-11-18-tvos-watchos-visionos-parity.md). No app was installed on an Apple TV, Watch or Vision Pro.
 - Compared with Xcode 27.2 builds of the same app: [receipt](receipts/2026-11-18-tvos-watchos-visionos-parity.md). Still different: watchOS arm64_32 uses classic dyld fixups (no chained fixups for arm64_32 in `ld64.lld`). No app was installed on an Apple TV, Watch or Vision Pro.
 ### Fedora 45 install notes: libxml2 2.13 and an LLD `ld`
 
