@@ -76,6 +76,9 @@ bash tests/watchos-chained-fixups/run.sh || fail=1
 echo "== tests/actool-tvos-flags/run.sh"
 bash tests/actool-tvos-flags/run.sh || fail=1
 
+echo "== tests/actool-tvos-brandassets/run.sh"
+bash tests/actool-tvos-brandassets/run.sh || fail=1
+
 echo "== tests/flutter-dart-symbols/run.sh"
 bash tests/flutter-dart-symbols/run.sh || fail=1
 
