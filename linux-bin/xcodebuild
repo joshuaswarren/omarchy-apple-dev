@@ -13,9 +13,8 @@ What differs from the Mac:
   - -destination picks the SDK (Simulator or device, iOS / tvOS / watchOS / visionOS); builds are "generic" builds
     for it. For test, a simulator destination's name= (or id=, or $XCODEBUILD_PHONE) names the x86Sim phone the tests
     run on; the phone must be running (x86sim start).
-  - a deployment target below what the SDK supports is an error (in Xcode 27 too): when every target of the project is
-    below, the build is retried with the SDK's minimum and says so, so old projects build without edits.
-    XCODEBUILD_STRICT=1 stops there as Xcode does.
+  - a deployment target below what the SDK supports is an error in Swift Build here, a warning in Xcode: when every
+    target of the project is below, the build is retried with the SDK's minimum (and says so).
   - App Intents metadata: when the Linux App Intents processor refuses a construct it does not handle yet, the build is
     retried with LM_SKIP_METADATA_EXTRACTION=YES (said, not silent): the app runs, its App Shortcuts are not registered.
   - XCODEBUILD_ENGINE=xcbuild uses the fork's older ninja builder (tools/xcbuild.py) instead; a Swift package
@@ -191,12 +190,11 @@ def destination(a):
 
 def passthrough_settings(a):
     out = list(a.settings)
-    # x86Sim phones are arm64: a generic simulator build would also make an x86_64 slice nobody runs
-    if sdk_of(a).endswith("simulator") and not any(x.startswith("ARCHS=") or x.startswith("ARCHS[") for x in out):
-        out.append("ARCHS=arm64")
     for k in ("-xcconfig",):
         if a.opts.get(k):
             out += [k, a.opts[k]]
+    if not a.opts.get("-xcconfig") and os.environ.get("XCODE_XCCONFIG_FILE"):
+        out += ["-xcconfig", os.environ["XCODE_XCCONFIG_FILE"]]  # as xcodebuild reads it (Carthage users set it)
     if a.opts.get("-derivedDataPath"):
         out += ["-derivedDataPath", a.opts["-derivedDataPath"]]
     return out
@@ -234,6 +232,8 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
         e = ev.get("event")
         if e == "output" and stream and "-quiet" not in a.flags:
             print(ev.get("line") or ev.get("text") or ev.get("data") or "", flush=True)
+        elif e == "scheme_action_output" and stream:
+            print(f"{ev.get('title', 'scheme action')}: {ev.get('message', '')}", flush=True)
         elif e == "task" and stream and "-quiet" not in a.flags:
             print(f"{ev.get('kind', 'task')} {ev.get('name', '')}".rstrip(), flush=True)
         elif e == "diagnostic":
@@ -303,35 +303,27 @@ def deployment_retry(a, diags):
     return [f"{k}={v}" for k, v in sorted(fixes.items())]
 
 
+LAST_DIAGS = [""]
+
+
 def build_with_retries(cmd, a, before=None):
     extra = []
     for _ in range(3):
         if before:
             before()
         ok, data, diags = run_sweetpad(cmd, a, extra)
+        LAST_DIAGS[0] = diags
         if ok:
             return True, data
         more = []
-        dt = deployment_retry(a, diags) if os.environ.get("XCODEBUILD_STRICT") != "1" else None
+        dt = deployment_retry(a, diags)
         if dt and not set(dt) <= set(extra):
-            say("raising deployment targets the SDK no longer supports (Xcode stops here; XCODEBUILD_STRICT=1 does too): "
-                + " ".join(dt))
+            say("raising deployment targets the SDK no longer supports, as Xcode would build them: " + " ".join(dt))
             more += dt
         if "appintentsmetadataprocessor" in diags and "LM_SKIP_METADATA_EXTRACTION=YES" not in extra:
             say("the Linux App Intents processor refused this project's App Intents (above); building without their "
                 "metadata (LM_SKIP_METADATA_EXTRACTION=YES): the app runs, its App Shortcuts are not registered")
             more.append("LM_SKIP_METADATA_EXTRACTION=YES")
-        # a Clang module a Swift package builds (Stripe3DS2), needed by importers of the package's Swift modules
-        # further down the graph: Xcode finds its generated module map there, Swift Build only for direct dependents
-        mods = sorted(set(re.findall(r"missing required module '([A-Za-z0-9_]+)'", diags)))
-        maps = [f"-Xcc -fmodule-map-file=$(OBJROOT)/GeneratedModuleMaps-$(PLATFORM_NAME)/{m}.modulemap" for m in mods]
-        have = next((x for x in extra if x.startswith("OTHER_SWIFT_FLAGS=")), "")
-        maps = [x for x in maps if x not in have]
-        if maps:
-            say("passing the module maps of package Clang modules to their transitive importers: " + ", ".join(mods))
-            if have:
-                extra.remove(have)
-            more.append((have or "OTHER_SWIFT_FLAGS=$(inherited)") + " " + " ".join(maps))
         if not more:
             return False, data
         extra += more
@@ -357,17 +349,26 @@ def show_version():
     print(f"Xcode {v}\nBuild version {b}")
 
 
-def show_sdks():
+def show_sdks(as_json=False):
     b = sdk_bundle()
     names = {"iPhoneOS": ("iOS", "iphoneos"), "iPhoneSimulator": ("Simulator - iOS", "iphonesimulator"),
              "AppleTVOS": ("tvOS", "appletvos"), "AppleTVSimulator": ("Simulator - tvOS", "appletvsimulator"),
              "WatchOS": ("watchOS", "watchos"), "WatchSimulator": ("Simulator - watchOS", "watchsimulator"),
              "XROS": ("visionOS", "xros"), "XRSimulator": ("Simulator - visionOS", "xrsimulator"),
              "MacOSX": ("macOS", "macosx")}
+    found = []
     for plat, (title, sdk) in names.items():
         for s in sorted(glob.glob(os.path.join(b, f"Developer/Platforms/{plat}.platform/Developer/SDKs/{plat}[0-9]*.sdk"))):
             ver = os.path.basename(s)[len(plat):-4]
-            print(f"{title} SDKs:\n\t{title} {ver}  \t-sdk {sdk}{ver}\n")
+            found.append({"canonicalName": f"{sdk}{ver}", "displayName": f"{title} {ver}", "isBaseSdk": True,
+                          "platform": sdk, "platformPath": os.path.join(b, f"Developer/Platforms/{plat}.platform"),
+                          "platformVersion": ver, "sdkPath": s, "sdkVersion": ver})
+    if as_json:
+        print(json.dumps(found, indent=2))
+        return
+    for f in found:
+        title = f["displayName"].rsplit(" ", 1)[0]
+        print(f"{title} SDKs:\n\t{f['displayName']}  \t-sdk {f['canonicalName']}\n")
 
 
 def list_project(a):
@@ -426,6 +427,8 @@ def show_build_settings(a):
     try:
         targets = json.loads(r.stdout)["data"]["targets"]
     except (ValueError, KeyError, TypeError):
+        if "no target matched scheme" in r.stdout and "-skipUnavailableActions" in a.flags:
+            return 0  # a scheme that builds nothing (test-only): xcodebuild prints no settings for it
         sys.stderr.write(r.stdout + r.stderr)
         return 65
     action = a.actions[0] if a.actions else "build"
@@ -437,6 +440,9 @@ def show_build_settings(a):
         if st.get("ARCHS") in ("x86_64", ""):
             st["ARCHS"] = st["CURRENT_ARCH"] = st["NATIVE_ARCH"] = "arm64"
         st["ACTION"] = action
+        # the SDK's default (SDKSettings DefaultProperties): sweetpad's settings dump leaves it empty
+        if st.get("PLATFORM_NAME", "").endswith("simulator") and not st.get("LLVM_TARGET_TRIPLE_SUFFIX"):
+            st["LLVM_TARGET_TRIPLE_SUFFIX"] = "-simulator"
         out.append({"action": action, "target": name, "buildSettings": st})
     if "-json" in a.flags:
         print(json.dumps(out, indent=2))
@@ -470,18 +476,6 @@ def phone_of(a):
     return None
 
 
-def newest_xctestrun(a):
-    """The .xctestrun build-for-testing wrote into the products dir (sweetpad does not always name it)"""
-    kind, path = container(a)
-    if a.opts.get("-derivedDataPath"):
-        roots = [a.opts["-derivedDataPath"]]
-    else:
-        name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
-        roots = glob.glob(os.path.expanduser(f"~/Library/Developer/Xcode/DerivedData/{name}-*"))
-    runs = [r for root in roots for r in glob.glob(os.path.join(root, "Build/Products/*.xctestrun"))]
-    return max(runs, key=os.path.getmtime) if runs else None
-
-
 def test(a, run=True, build=True):
     """build-for-testing (sweetpad test build: the .xctestrun), then the tests on an x86Sim phone"""
     xctestrun = a.opts.get("-xctestrun")
@@ -490,7 +484,7 @@ def test(a, run=True, build=True):
         if not ok:
             print("** TEST BUILD FAILED **" if run else "** TEST BUILD FAILED **")
             return 65
-        xctestrun = data.get("xctestrunPath") or xctestrun or newest_xctestrun(a)
+        xctestrun = data.get("xctestrunPath") or xctestrun
         if data.get("xctestrunNote"):
             say(data["xctestrunNote"])
         if not run:
@@ -522,21 +516,56 @@ def archive(a):
     if not path:
         die("archive needs -archivePath", 64)
     path = path if path.endswith(".xcarchive") else path + ".xcarchive"
-    # sweetpad writes <scheme>.xcarchive into a directory and will not overwrite it: a fresh one per attempt
-    out = os.path.join(os.path.dirname(os.path.abspath(path)) or ".", ".xcodebuild-archive")
+    out = os.path.dirname(os.path.abspath(path)) or "."
     if not a.destinations and not a.opts.get("-sdk"):
         a.destinations.append("generic/platform=iOS")
     cmd = ["archive", "--output-file", out, "--no-export"]
-    ok, data = build_with_retries(cmd, a, before=lambda: shutil.rmtree(out, ignore_errors=True))
-    made = data.get("archivePath") or data.get("archive") or next(iter(glob.glob(os.path.join(out, "*.xcarchive"))), None)
-    if ok and made:
+    stale = os.path.join(out, a.opts.get("-scheme", "") + ".xcarchive")
+    ok, data = build_with_retries(cmd, a, before=lambda: shutil.rmtree(stale, ignore_errors=True))
+    if not ok and "0 applications" in LAST_DIAGS[0]:
+        # a framework / library scheme (Carthage: SKIP_INSTALL=YES): built, but Swift Build's archive step wants an app
+        shutil.rmtree(stale, ignore_errors=True)
+        ok = framework_archive(a, path)
+    made = data.get("archivePath") or data.get("archive")
+    if ok and made and os.path.abspath(made) != os.path.abspath(path):
         shutil.rmtree(path, ignore_errors=True)
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         shutil.move(made, path)
-        shutil.rmtree(out, ignore_errors=True)
-        print(f"archive: {os.path.abspath(path)}")
     print("** ARCHIVE SUCCEEDED **" if ok else "** ARCHIVE FAILED **")
     return 0 if ok else 65
+
+
+def framework_archive(a, path):
+    """Finish a non-app archive as Xcode lays it out: the .xcarchive (its Products only when SKIP_INSTALL is not YES)
+    and DerivedData's ArchiveIntermediates/<scheme>/BuildProductsPath/<config>-<sdk>, where Carthage and other tools
+    pick the built frameworks up"""
+    derived = a.opts.get("-derivedDataPath")
+    if not derived:
+        return False
+    sdk = sdk_of(a)
+    sub = f"{a.opts.get('-configuration', 'Release')}-{sdk}"
+    products = os.path.join(os.path.abspath(derived), "Build/Products", sub)
+    if not os.path.isdir(products):
+        say(f"archive: no build products in {products}")
+        return False
+    bpp = os.path.join(os.path.abspath(derived), "Build/Intermediates.noindex/ArchiveIntermediates",
+                       a.opts.get("-scheme", ""), "BuildProductsPath")
+    os.makedirs(bpp, exist_ok=True)
+    link = os.path.join(bpp, sub)
+    if os.path.islink(link) or os.path.exists(link):
+        os.remove(link) if os.path.islink(link) else shutil.rmtree(link)
+    os.symlink(products, link)
+    os.makedirs(os.path.join(path, "Products"), exist_ok=True)
+    if "SKIP_INSTALL=YES" not in a.settings:
+        dst = os.path.join(path, "Products/Library/Frameworks")
+        os.makedirs(dst, exist_ok=True)
+        for f in glob.glob(os.path.join(products, "*.framework")):
+            shutil.copytree(f, os.path.join(dst, os.path.basename(f)), symlinks=True, dirs_exist_ok=True)
+    import datetime
+    with open(os.path.join(path, "Info.plist"), "wb") as f:
+        plistlib.dump({"ArchiveVersion": 2, "CreationDate": datetime.datetime.now(datetime.timezone.utc),
+                       "Name": a.opts.get("-scheme", ""), "SchemeName": a.opts.get("-scheme", "")}, f)
+    say(f"archive: {a.opts.get('-scheme', '')} is not an app; its products are in {link}")
+    return True
 
 
 def export_archive(a):
@@ -560,20 +589,18 @@ def main(argv):
     if not argv or "-help" in argv or "-h" in argv or "--help" in argv:
         print(__doc__)
         return 0
+    if "-create-xcframework" in argv:
+        os.execv(sys.executable, [sys.executable, os.path.join(FORK, "tools/xcframework.py")] + argv)
     a = parse(argv)
     if "-version" in a.flags:
         show_version()
         return 0
     if "-showsdks" in a.flags:
-        show_sdks()
+        show_sdks("-json" in a.flags)
         return 0
     kind, path = container(a)
     if os.environ.get("XCODEBUILD_ENGINE") == "xcbuild" or (not path and os.path.exists("Package.swift")):
         xcbuild_engine(argv)
-    if "-resolvePackageDependencies" in a.flags:
-        # Swift Build resolves the project's packages when it builds; nothing to do ahead of it
-        print("resolved source packages: the build resolves them (Swift Build)")
-        return 0
     if "-exportArchive" in a.flags:
         return export_archive(a)
     if "-list" in a.flags:
