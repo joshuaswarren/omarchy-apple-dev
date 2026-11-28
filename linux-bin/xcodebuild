@@ -40,7 +40,8 @@ ACTIONS = ("build", "clean", "test", "build-for-testing", "test-without-building
            "installsrc", "docbuild")
 VALUE_OPTS = ("-workspace", "-project", "-scheme", "-target", "-configuration", "-sdk", "-destination", "-arch",
               "-derivedDataPath", "-archivePath", "-exportPath", "-exportOptionsPlist", "-xcconfig", "-resultBundlePath",
-              "-jobs", "-toolchain", "-testPlan", "-testLanguage", "-testRegion", "-only-testing", "-skip-testing", "-xctestrun", "-testProductsPath",
+              "-jobs", "-toolchain", "-testPlan", "-testLanguage", "-testRegion", "-test-enumeration-style", "-test-enumeration-format",
+              "-test-enumeration-output-path", "-only-testing", "-skip-testing", "-xctestrun", "-testProductsPath",
               "-destination-timeout", "-maximum-concurrent-test-simulator-destinations", "-test-timeouts-enabled",
               "-default-test-execution-time-allowance", "-maximum-test-execution-time-allowance", "-scmProvider",
               "-clonedSourcePackagesDirPath", "-packageCachePath", "-resultBundleVersion", "-authenticationKeyPath",
@@ -788,6 +789,14 @@ def test(a, run=True, build=True):
         if a.opts.get(o):
             cmd += ["-" + o, a.opts[o]]
     # repetitions and time limits, as xcodebuild hands them to XCTest
+    # -enumerate-tests: the tests the run would run, listed (x86sim test --enumerate-tests), none run
+    if "-enumerate-tests" in a.flags:
+        cmd.append("--enumerate-tests")
+        for o, f in (("-test-enumeration-style", "--enumeration-style"), ("-test-enumeration-format", "--enumeration-format"),
+                     ("-test-enumeration-output-path", "--enumeration-output")):
+            if a.opts.get(o):
+                v = a.opts[o]
+                cmd += [f, os.path.abspath(v) if o.endswith("-path") and v != "-" else v]
     # -testLanguage / -testRegion: Xcode applies them to a scheme's run, not to an -xctestrun given on the command line
     if not a.opts.get("-xctestrun"):
         if a.opts.get("-testLanguage"):
