@@ -169,7 +169,7 @@ def fabricate_repo(repo: str, dest: Path) -> None:
             w(d / g, "%gyb%\n")
         w(d / "stdlib/public/Darwin/ObjectiveC/ObjectiveC.swift", "// objc\n")
         for f in ("Block", "Data", "Dispatch", "IO", "Private", "Queue", "Source", "Time"):
-            w(d / "stdlib/public/Darwin/Dispatch/%s.swift" % f, "// %s\n" % f)
+            w(d / ("stdlib/public/Darwin/Dispatch/%s.swift" % f), "// %s\n" % f)
         for f in ("MachError", "POSIXError", "TiocConstants"):
             w(d / "stdlib/public/Platform/%s.swift" % f, "// %s\n" % f)
 
@@ -289,8 +289,12 @@ class OverlaysSh(unittest.TestCase):
 
     def test_missing_swiftc_refused(self):
         env = build_env(self.t)
-        # No swiftc stub: rebuild PATH without bin dir's swiftc.
         (self.t / "bin/swiftc").unlink()
+        # A runner may carry a real Swift toolchain: drop every PATH entry
+        # that resolves a swiftc so "not on PATH" actually holds.
+        env["PATH"] = os.pathsep.join(
+            d for d in env["PATH"].split(os.pathsep)
+            if not (Path(d) / "swiftc").exists())
         r = self.run_script(env)
         self.assertEqual(r.returncode, 1)
         self.assertIn("swiftc is not on PATH", r.stderr)
