@@ -192,12 +192,12 @@ def destination(a):
     return GENERIC[sdk_of(a)]
 
 
-def scheme_coverage(a):
-    """The scheme's TestAction codeCoverageEnabled (Xcode's "Gather coverage"), from its .xcscheme: shared schemes of
-    the project, or of the workspace and the projects it lists"""
+def scheme_text(a):
+    """The scheme's .xcscheme (shared schemes of the project, or of the workspace and the projects it lists, then the
+    user's), its text; None without one"""
     name = a.opts.get("-scheme")
     if not name:
-        return False
+        return None
     kind, path = container(a)
     dirs = [path] if path else []
     for f in project_files(a):
@@ -207,12 +207,42 @@ def scheme_coverage(a):
         for f in glob.glob(os.path.join(d, "xcshareddata", "xcschemes", name + ".xcscheme")) + \
                 glob.glob(os.path.join(d, "xcuserdata", "*.xcuserdatad", "xcschemes", name + ".xcscheme")):
             try:
-                text = open(f, encoding="utf-8").read()
+                return open(f, encoding="utf-8").read()
             except OSError:
                 continue
-            m = re.search(r"<TestAction\b[^>]*>", text, re.S)
-            return bool(m and re.search(r'codeCoverageEnabled\s*=\s*"YES"', m.group(0)))
-    return False
+    return None
+
+
+def scheme_coverage(a):
+    """The scheme's TestAction codeCoverageEnabled (Xcode's "Gather coverage")"""
+    m = re.search(r"<TestAction\b[^>]*>", scheme_text(a) or "", re.S)
+    return bool(m and re.search(r'codeCoverageEnabled\s*=\s*"YES"', m.group(0)))
+
+
+def order_xctestrun(a, path):
+    """The test targets of the .xctestrun in the order Xcode runs them: the scheme's Testables (sweetpad writes them
+    sorted by name, so XCTestDemo's logic tests ran before its hosted ones). A test plan's run keeps its order."""
+    text = scheme_text(a) or ""
+    m = re.search(r"<Testables>(.*?)</Testables>", text, re.S)
+    order = re.findall(r'BlueprintName\s*=\s*"([^"]+)"', m.group(1)) if m else []
+    if not order or not path:
+        return
+    try:
+        with open(path, "rb") as f:
+            d = plistlib.load(f)
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return
+    if d.get("TestPlan"):
+        return
+    changed = False
+    for c in d.get("TestConfigurations") or []:
+        ts = c.get("TestTargets") or []
+        new = sorted(ts, key=lambda t: order.index(t.get("BlueprintName")) if t.get("BlueprintName") in order else len(order))
+        if [t.get("BlueprintName") for t in new] != [t.get("BlueprintName") for t in ts]:
+            c["TestTargets"], changed = new, True
+    if changed:
+        with open(path, "wb") as f:
+            plistlib.dump(d, f)
 
 
 def coverage_on(a):
@@ -719,6 +749,7 @@ def test(a, run=True, build=True):
             if xctestrun:
                 data.pop("xctestrunNote", None)
         xctestrun = xctestrun or newest_xctestrun(a)
+        order_xctestrun(a, xctestrun)
         if data.get("xctestrunNote"):
             say(data["xctestrunNote"])
         if not run:
