@@ -731,6 +731,10 @@ def test(a, run=True, build=True):
     cmd = [x, "test"] + phones[:1] + ["--xctestrun", xctestrun]
     for p in phones[1:]:   # several -destination: the devices at once, one result bundle (an action each)
         cmd += ["--also-on", p]
+    if a.opts.get("-parallel-testing-enabled"):   # Xcode's parallel test workers
+        cmd.append("--parallel-testing=%s" % a.opts["-parallel-testing-enabled"].upper())
+    if a.opts.get("-parallel-testing-worker-count"):
+        cmd += ["--parallel-workers", a.opts["-parallel-testing-worker-count"]]
     if "-disable-concurrent-destination-testing" in a.flags:
         cmd.append("--serial-destinations")
     if a.opts.get("-maximum-concurrent-test-simulator-destinations"):
