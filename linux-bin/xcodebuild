@@ -694,6 +694,8 @@ def test(a, run=True, build=True):
         cmd += ["--skip-testing", t]
     if coverage_on(a):
         cmd.append("--coverage")
+    if build:
+        cmd.append("--built")   # the result bundle's build action: succeeded (test-without-building: not requested)
     if a.opts.get("-resultBundlePath"):
         # an Xcode result bundle, as xcodebuild writes it (xcresulttool / xccov / CI tools read it); x86sim test's own
         # output (logs, junit.xml, results.json, coverage/) next to it in <bundle>.x86sim/
