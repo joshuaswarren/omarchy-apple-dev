@@ -221,19 +221,33 @@ def scheme_coverage(a):
 
 
 def order_xctestrun(a, path):
-    """The test targets of the .xctestrun in the order Xcode runs them: the scheme's Testables (sweetpad writes them
-    sorted by name, so XCTestDemo's logic tests ran before its hosted ones). A test plan's run keeps its order."""
-    text = scheme_text(a) or ""
-    m = re.search(r"<Testables>(.*?)</Testables>", text, re.S)
-    order = re.findall(r'BlueprintName\s*=\s*"([^"]+)"', m.group(1)) if m else []
-    if not order or not path:
+    """The test targets of the .xctestrun in the order Xcode runs them: the scheme's Testables, or a test plan's
+    testTargets (sweetpad writes them sorted by name, so XCTestDemo's logic tests ran before its hosted ones)."""
+    if not path:
         return
     try:
         with open(path, "rb") as f:
             d = plistlib.load(f)
     except (OSError, plistlib.InvalidFileException, ValueError):
         return
-    if d.get("TestPlan"):
+    if d.get("TestPlan"):   # a test plan's run: its testTargets' order (Xcode's), from <Name>.xctestplan
+        order = []
+        name = (d["TestPlan"].get("Name") or "") + ".xctestplan"
+        roots = [os.path.dirname(os.path.abspath(p)) for p in project_files(a)] + [os.getcwd()]
+        for root in roots:
+            hits = glob.glob(os.path.join(root, "**", name), recursive=True)
+            if hits:
+                try:
+                    with open(hits[0]) as f:
+                        order = [x["target"]["name"] for x in json.load(f).get("testTargets") or []]
+                except (OSError, ValueError, KeyError, TypeError):
+                    order = []
+                break
+    else:
+        text = scheme_text(a) or ""
+        m = re.search(r"<Testables>(.*?)</Testables>", text, re.S)
+        order = re.findall(r'BlueprintName\s*=\s*"([^"]+)"', m.group(1)) if m else []
+    if not order:
         return
     changed = False
     for c in d.get("TestConfigurations") or []:
