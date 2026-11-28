@@ -789,6 +789,8 @@ def test(a, run=True, build=True):
         if a.opts.get(o):
             cmd += ["-" + o, a.opts[o]]
     # repetitions and time limits, as xcodebuild hands them to XCTest
+    if a.opts.get("-collect-test-diagnostics"):   # on-failure (Xcode's default) / never: the failure's diagnostics
+        cmd += ["--collect-test-diagnostics", a.opts["-collect-test-diagnostics"]]
     # -enumerate-tests: the tests the run would run, listed (x86sim test --enumerate-tests), none run
     if "-enumerate-tests" in a.flags:
         cmd.append("--enumerate-tests")
