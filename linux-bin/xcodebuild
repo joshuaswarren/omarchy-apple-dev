@@ -233,7 +233,7 @@ def order_xctestrun(a, path):
     if d.get("TestPlan"):   # a test plan's run: its testTargets' order (Xcode's), from <Name>.xctestplan
         order = []
         name = (d["TestPlan"].get("Name") or "") + ".xctestplan"
-        roots = [os.path.dirname(os.path.abspath(p)) for p in project_files(a)] + [os.getcwd()]
+        roots = project_dirs(a)
         for root in roots:
             hits = glob.glob(os.path.join(root, "**", name), recursive=True)
             if hits:
@@ -260,13 +260,150 @@ def order_xctestrun(a, path):
             plistlib.dump(d, f)
 
 
+def project_dirs(a):
+    """The directories the project files sit in (an .xcodeproj's parent; project_files() gives their pbxproj)"""
+    out = []
+    for p in project_files(a):
+        p = os.path.abspath(p)
+        while p != os.path.dirname(p) and (p.endswith(".pbxproj") or p.endswith(".xcodeproj")):
+            p = os.path.dirname(p)
+        if p not in out:
+            out.append(p)
+    return out or [os.getcwd()]
+
+
+def plan_path(a):
+    """The test plan the run uses: -testPlan NAME, else the scheme's default TestPlanReference; its .xctestplan
+    in the project's directory tree (None without one)"""
+    name = a.opts.get("-testPlan")
+    if not name:
+        m = re.search(r'<TestPlanReference\s+reference\s*=\s*"container:([^"]+?)\.xctestplan"\s+default\s*=\s*"YES"',
+                      scheme_text(a) or "")
+        name = os.path.basename(m.group(1)) if m else None
+    if not name:
+        return None
+    for d in project_dirs(a):
+        hits = glob.glob(os.path.join(d, "**", name + ".xctestplan"), recursive=True)
+        if hits:
+            return hits[0]
+    return None
+
+
+def plan_coverage(a):
+    """(on, target names or None: every product) of the test plan's code coverage (defaultOptions.codeCoverage:
+    true / false, or {"targets": [...]}: on for those targets), None without a plan or coverage"""
+    cc = (plan_options(a) or {}).get("codeCoverage")
+    if isinstance(cc, dict):
+        return True, [t.get("name") for t in cc.get("targets") or [] if t.get("name")] or None
+    return (True, None) if cc else None
+
+
 def coverage_on(a):
-    """-enableCodeCoverage YES / NO, else what the scheme says (xcodebuild test follows the scheme)"""
+    """-enableCodeCoverage YES / NO, else what the test plan or the scheme says (xcodebuild test follows them)"""
     v = a.opts.get("-enableCodeCoverage")
     if v is not None:
         return v.upper() in ("YES", "TRUE", "1")
     return bool(a.actions and any(x in ("test", "build-for-testing", "test-without-building") for x in a.actions)
-                and scheme_coverage(a))
+                and (scheme_coverage(a) or plan_coverage(a)))
+
+
+# test-plan options sweetpad's .xctestrun generator refuses ("the test plan collects code coverage, which a generated
+# .xctestrun doesn't", "unsupported test-plan option 'maximumTestRepetitions'"): the plan goes to it without them, and
+# plan_extras() writes what Xcode 27.2 writes for them (CodeCoverageBuildableInfos, TestExecutionOrdering,
+# TestRepetitionPolicy)
+PLAN_EXTRA_OPTIONS = ("codeCoverage", "testExecutionOrdering", "testRepetitionMode", "maximumTestRepetitions",
+                      "uiTestingScreenshotsLifetime", "userAttachmentLifetime",
+                      "mainThreadCheckerEnabled")   # (the Main Thread Checker is not loaded here: nothing to write)
+# testRepetitionMode -> XCTRepetitionMode (XCTestConfiguration's: 1 until failure, 2 retry on failure, 3 fixed)
+PLAN_REPETITION = {"untilFailure": 1, "retryOnFailure": 2, "fixedIterations": 3}
+
+
+def plan_options(a):
+    """The test plan's defaultOptions (None without a plan), read once: plan_for_sweetpad() swaps the file during
+    the build, whose settings (code coverage) still follow the plan"""
+    if not hasattr(a, "_plan_options"):
+        try:
+            with open(plan_path(a)) as f:
+                a._plan_options = json.load(f).get("defaultOptions") or {}
+        except (OSError, TypeError, ValueError):
+            a._plan_options = None
+    return a._plan_options
+
+
+class plan_for_sweetpad:
+    """While Swift Build (sweetpad) writes a test plan's .xctestrun: the plan without the options it refuses
+    (PLAN_EXTRA_OPTIONS); the file is put back after"""
+    def __init__(self, a):
+        opts = plan_options(a) or {}
+        self.path = plan_path(a) if any(k in opts for k in PLAN_EXTRA_OPTIONS) else None
+        self.orig = None
+
+    def __enter__(self):
+        if self.path:
+            with open(self.path, "rb") as f:
+                self.orig = f.read()
+            d = json.loads(self.orig)
+            for o in [d.get("defaultOptions") or {}] + [c.get("options") or {} for c in d.get("configurations") or []]:
+                for k in PLAN_EXTRA_OPTIONS:
+                    o.pop(k, None)
+            tmp = self.path + ".x86sim-tmp"
+            with open(tmp, "w") as f:
+                json.dump(d, f, indent=2)
+            os.replace(tmp, self.path)
+        return self
+
+    def __exit__(self, *exc):
+        if self.orig is not None:
+            tmp = self.path + ".x86sim-tmp"
+            with open(tmp, "wb") as f:
+                f.write(self.orig)
+            os.replace(tmp, self.path)
+
+
+def plan_extras(a, xctestrun):
+    """What Xcode writes into a test plan's .xctestrun for the options sweetpad refuses: CodeCoverageBuildableInfos
+    (each product, IncludeInReport for the plan's coverage targets or, without targets, every one), each target's
+    TestExecutionOrdering ("random") and TestRepetitionPolicy (XCTRepetitionMode, XCTMaximumIterations,
+    XCTRepeatInNewRunnerProcess)"""
+    opts = plan_options(a)
+    if not opts or not xctestrun or not any(k in opts for k in PLAN_EXTRA_OPTIONS):
+        return
+    try:
+        with open(xctestrun, "rb") as f:
+            d = plistlib.load(f)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return
+    for c in d.get("TestConfigurations") or []:
+        for t in c.get("TestTargets") or []:
+            if opts.get("testExecutionOrdering"):
+                t["TestExecutionOrdering"] = opts["testExecutionOrdering"]
+            if opts.get("uiTestingScreenshotsLifetime"):   # (Xcode's names: the same values)
+                t["SystemAttachmentLifetime"] = opts["uiTestingScreenshotsLifetime"]
+            if opts.get("userAttachmentLifetime"):
+                t["UserAttachmentLifetime"] = opts["userAttachmentLifetime"]
+            mode = PLAN_REPETITION.get(opts.get("testRepetitionMode"))
+            if mode:
+                t["TestRepetitionPolicy"] = {"XCTMaximumIterations": int(opts.get("maximumTestRepetitions") or 3),
+                                             "XCTRepeatInNewRunnerProcess": False, "XCTRepetitionMode": mode}
+    pc = plan_coverage(a)
+    if not pc:
+        with open(xctestrun, "wb") as f:
+            plistlib.dump(d, f)
+        return
+    root = os.path.dirname(os.path.abspath(xctestrun))
+    targets = pc[1]
+    infos = []
+    for prod in sorted(glob.glob(os.path.join(root, "*", "*.app")) + glob.glob(os.path.join(root, "*", "*.xctest")) +
+                       glob.glob(os.path.join(root, "*", "*.app", "PlugIns", "*.xctest"))):
+        name = os.path.basename(prod)
+        if name.endswith("-Runner.app"):
+            continue
+        infos.append({"Name": name, "IncludeInReport": targets is None or os.path.splitext(name)[0] in targets,
+                      "IsStatic": False, "Architectures": ["arm64"],
+                      "ProductPaths": ["__TESTROOT__/%s/%s" % (os.path.relpath(prod, root), os.path.splitext(name)[0])]})
+    d["CodeCoverageBuildableInfos"] = infos
+    with open(xctestrun, "wb") as f:
+        plistlib.dump(d, f)
 
 
 def passthrough_settings(a):
@@ -736,7 +873,8 @@ def test(a, run=True, build=True):
     if rb and a.opts.get("-resultBundlePath") and "-quiet" not in a.flags:
         print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
     if build:
-        ok, data, build_log = logged_build(["test", "build"], a, rb)
+        with plan_for_sweetpad(a):
+            ok, data, build_log = logged_build(["test", "build"], a, rb)
         if not ok and not rb and a.opts.get("-derivedDataPath") and run:
             rb = default_result_bundle(a, a.opts["-derivedDataPath"], None)
             build_log = write_build_log(a, ok, None, rb + ".x86sim")
@@ -766,7 +904,10 @@ def test(a, run=True, build=True):
             if xctestrun:
                 data.pop("xctestrunNote", None)
         xctestrun = xctestrun or newest_xctestrun(a)
+        if xctestrun and any(k in (plan_options(a) or {}) for k in PLAN_EXTRA_OPTIONS):
+            data.pop("xctestrunNote", None)   # (sweetpad's refusal of those options: handled here)
         order_xctestrun(a, xctestrun)
+        plan_extras(a, xctestrun)
         if data.get("xctestrunNote"):
             say(data["xctestrunNote"])
         if not run:
