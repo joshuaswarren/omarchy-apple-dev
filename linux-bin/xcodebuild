@@ -540,16 +540,20 @@ def x86sim():
     return None
 
 
-def phone_of(a):
-    if os.environ.get("XCODEBUILD_PHONE"):
-        return os.environ["XCODEBUILD_PHONE"]
+def phones_of(a):
+    """the x86Sim devices the destinations name (name= or id=), in order; $XCODEBUILD_PHONE first"""
+    out = [os.environ["XCODEBUILD_PHONE"]] if os.environ.get("XCODEBUILD_PHONE") else []
     for d in a.destinations:
         kv = dict(x.split("=", 1) for x in d.split(",") if "=" in x)
-        if kv.get("name"):
-            return kv["name"]
-        if kv.get("id"):
-            return kv["id"]
-    return None
+        p = kv.get("name") or kv.get("id")
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def phone_of(a):
+    p = phones_of(a)
+    return p[0] if p else None
 
 
 def newest_xctestrun(a):
@@ -720,8 +724,10 @@ def test(a, run=True, build=True):
     x = x86sim()
     if not x:
         die("tests run on an x86Sim phone: x86sim is not on PATH (set X86SIM or X86SIM_ROOT)")
-    phone = phone_of(a)
-    cmd = [x, "test"] + ([phone] if phone else []) + ["--xctestrun", xctestrun]
+    phones = phones_of(a)
+    cmd = [x, "test"] + phones[:1] + ["--xctestrun", xctestrun]
+    for p in phones[1:]:   # several -destination: each device in turn, one result bundle (an action each)
+        cmd += ["--also-on", p]
     for t in a.only_testing:
         cmd += ["--only-testing", t]
     for t in a.skip_testing:
