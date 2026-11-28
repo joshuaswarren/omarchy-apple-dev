@@ -18,6 +18,8 @@ What differs from the Mac:
     XCODEBUILD_STRICT=1 stops there as Xcode does.
   - App Intents metadata: when the Linux App Intents processor refuses a construct it does not handle yet, the build is
     retried with LM_SKIP_METADATA_EXTRACTION=YES (said, not silent): the app runs, its App Shortcuts are not registered.
+  - X86SIM_RECORD_BASELINES=YES on test / test-without-building is Xcode's "Set Baseline" (a button in Xcode, no
+    flag): the performance tests' averages become the project's baselines for this machine and the device.
   - XCODEBUILD_ENGINE=xcbuild uses the fork's older ninja builder (tools/xcbuild.py) instead; a Swift package
     directory (no project) always does (CocoaPods' Expo scripts build packages that way).
 """
@@ -763,6 +765,12 @@ def test(a, run=True, build=True):
             cmd += ["-" + o, a.opts[o]]
     if coverage_on(a):
         cmd.append("--coverage")
+    # Xcode's "Set Baseline" (the test report's button; xcodebuild has no flag for it): X86SIM_RECORD_BASELINES=YES
+    # sets the performance tests' baselines from this run, into the project's xcshareddata/xcbaselines
+    if (os.environ.get("X86SIM_RECORD_BASELINES") or "").upper() in ("YES", "1", "TRUE"):
+        cmd.append("--record-baselines")
+        if a.opts.get("-project"):
+            cmd += ["--baselines-project", os.path.abspath(a.opts["-project"])]
     if build_log:
         cmd += ["--build-log", build_log]   # the result bundle's build action: its log and issues
     elif build:
