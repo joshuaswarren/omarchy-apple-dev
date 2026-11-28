@@ -133,21 +133,173 @@ def _description(build_dir):
 
 
 def _llbuild_times(db_path):
-    """{command key: (start, end)} of the commands build.db's last build ran, on the wall clock (llbuild keeps its own
-    monotonic clock: placed so that the last command ended when build.db was last written)"""
+    """({command key: (start, end)} of the commands build.db's last build ran, [(start, end)] of the Swift driver's
+    jobs it ran (dynamic tasks: their keys carry no file)), on the wall clock (llbuild keeps its own monotonic clock:
+    placed so that the last command ended when build.db was last written)"""
     try:
         db = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
+        db.text_factory = bytes
         it = db.execute("select iteration from info").fetchone()[0]
         rows = db.execute("select k.key, r.start, r.end from rule_results r join key_names k on k.id = r.key_id "
-                          "where r.built_at = ? and k.key like 'C%'", (it,)).fetchall()
+                          "where r.built_at = ?", (it,)).fetchall()
         db.close()
     except (sqlite3.Error, TypeError):
-        return {}
-    rows = [(k[1:] if isinstance(k, str) else _text(k)[1:], s, e) for k, s, e in rows if s and e]
-    if not rows:
-        return {}
-    shift = os.path.getmtime(db_path) - max(e for _, _, e in rows)
-    return {k: (s + shift, e + shift) for k, s, e in rows}
+        return {}, []
+    cmds = [(_text(k)[1:], s, e) for k, s, e in rows if k[:1] == b"C" and s and e]
+    jobs = [(s, e) for k, s, e in rows if k[:1] == b"X" and b"swift-driver-job-execution" in k and s and e]
+    if not cmds:
+        return {}, [], {}
+    shift = os.path.getmtime(db_path) - max(e for _, _, e in cmds)
+    # the driver's planning of a module (Xcode's "Planning Swift module T (arm64)"): its key names the configured
+    # target (guid) and the module's Objects-normal/<arch> directory
+    plans = {}
+    for k, s, e in rows:
+        if k[:1] == b"X" and b"swift-driver-invocation" in k and s and e:
+            g = re.search(rb"target-.+?-([0-9a-f]{64})-", k)
+            a = re.search(rb"/Objects-normal/([A-Za-z0-9_]+)/", k)
+            if g:
+                plans[(g.group(1).decode(), a.group(1).decode() if a else "")] = (s + shift, e + shift)
+    return ({k: (s + shift, e + shift) for k, s, e in cmds}, sorted((s + shift, e + shift) for s, e in jobs),
+            plans)
+
+
+def _section(title, start, end, details, location=None, subsections=()):
+    sec = {"title": title, "startTime": round(start, 3), "duration": max(0.0, end - start), "result": "succeeded",
+           "domainType": "com.apple.dt.IDE.BuildLogSection",
+           "commandInvocationDetails": {"commandDetails": details, "emittedOutput": "", "exitCode": 0},
+           "messages": [], "subsections": list(subsections)}
+    if location:
+        sec["location"] = location
+    return sec
+
+
+class _JobClock:
+    """When a Swift driver job this build ran wrote `paths`: (start, end), end = the newest file's mtime inside the
+    build, start = that of the driver job (build.db) that ended closest to it, each job used once; None when no file
+    was written in this build"""
+
+    def __init__(self, jobs, started, ended):
+        self.jobs, self.used = jobs, set()
+        self.lo, self.hi = (started or 0) - 1, (ended or 9e18) + 1
+
+    def __call__(self, *paths):
+        ts = [os.path.getmtime(p) for p in paths if os.path.exists(p)]
+        ts = [t for t in ts if self.lo <= t <= self.hi]
+        if not ts:
+            return None
+        end = max(ts)
+        best = min(((abs(e - end), i) for i, (s, e) in enumerate(self.jobs) if i not in self.used), default=None)
+        if best and best[0] < 2.0:
+            self.used.add(best[1])
+            return min(self.jobs[best[1]][0], end), end
+        return end, end
+
+
+def _explicit_modules(derived, intermediates, arch, when):
+    """The explicitly built modules of this build, as Xcode logs them: "Compiling Clang module M" for each .pcm in
+    SDKExplicitPrecompiledModules / ExplicitPrecompiledModules / SwiftExplicitPrecompiledModules, "Compiling Swift
+    module M" for each .swiftmodule built from an interface"""
+    out = []
+    dirs = [os.path.join(derived, "SDKExplicitPrecompiledModules"),
+            os.path.join(intermediates, "ExplicitPrecompiledModules"),
+            os.path.join(intermediates, "SwiftExplicitPrecompiledModules")]
+    for d in dirs:
+        for path in sorted(glob.glob(os.path.join(d, "*.pcm")) + glob.glob(os.path.join(d, "*.swiftmodule"))):
+            w = when(path)
+            if not w:
+                continue
+            name = os.path.basename(path).rsplit("-", 1)[0]
+            if path.endswith(".pcm"):
+                out.append(_section("Compiling Clang module " + name, w[0], w[1],
+                                    "SwiftExplicitDependencyGeneratePcm %s %s" % (arch, path)))
+            else:
+                out.append(_section("Compiling Swift module " + name, w[0], w[1],
+                                    "SwiftExplicitDependencyCompileModuleFromInterface %s %s" % (arch, path)))
+    return out, [d for d in dirs if os.path.isdir(d)]
+
+
+def _swift_jobs(driver, when, project):
+    """Xcode's sections for the Swift driver's jobs of one module ("Compiling A.swift" > "Compile A.swift", "Emitting
+    module for T" > "Compile"), which Swift Build runs as dynamic tasks it does not keep: each source of the module's
+    SwiftFileList whose object or serialized diagnostics this build wrote, timed by the driver job that ended then"""
+    target, variant, arch, cwd, filelist = driver
+    objdir = os.path.dirname(filelist)
+    try:
+        with open(filelist) as f:
+            sources = [ln.strip().strip('"') for ln in f if ln.strip()]
+    except OSError:
+        return []
+    out = []
+    tin = " (in target '%s' from project '%s')" % (target, project)
+    w = when(os.path.join(objdir, "%s-primary-emit-module.dia" % target),
+             os.path.join(objdir, "%s.swiftmodule" % target))
+    if w:
+        out.append(_section("Emitting module for %s" % target, w[0], w[1],
+                            "SwiftEmitModule %s %s %s%s" % (variant, arch, _escape("Emitting module for " + target), tin),
+                            subsections=[_section("Compile", w[1], w[1], "SwiftCompile %s %s%s\n    cd %s\n    \n"
+                                                  % (variant, arch, tin, cwd))]))
+        out.append(_discovery("Emitting module for " + target, variant, arch, tin, w[1]))
+    for src in sources:
+        stem = os.path.splitext(os.path.basename(src))[0]
+        w = when(os.path.join(objdir, stem + ".o"), os.path.join(objdir, stem + ".dia"))
+        if not w:
+            continue
+        name = os.path.basename(src)
+        inner = _section("Compile " + name, w[1], w[1], "SwiftCompile %s %s %s%s\n    cd %s\n    "
+                         "builtin-SwiftPerFileCompile %s\n" % (variant, arch, src, tin, cwd, name),
+                         src)
+        out.append(_section("Compiling " + name, w[0], w[1], "SwiftCompile %s %s %s %s%s"
+                            % (variant, arch, _escape("Compiling " + name), src, tin), subsections=[inner]))
+        out.append(_discovery("Compiling " + name, variant, arch, tin, w[1]))
+    return out
+
+
+def _service_steps(desc, t0, t1):
+    """The steps of Swift Build's build service before the first task, as Xcode logs them (the build service runs them
+    in sweetpad too; their times are not kept: spread between the build's start and its first task): the target graph
+    from the build description's target-graph.txt, the build description's signature and path"""
+    steps = [("Compute target dependency graph for package preparation", "ComputePackagePrebuildTargetDependencyGraph"),
+             ("Prepare packages", None), ("Create build request", "CreateBuildRequest"),
+             ("Send project description to build service", "SendProjectDescription"),
+             ("Create build operation", "CreateBuildOperation"), ("Compute target dependency graph", "ComputeTargetDependencyGraph"),
+             ("Gather provisioning inputs", "GatherProvisioningInputs"), ("Create build description", "CreateBuildDescription")]
+    try:
+        with open(os.path.join(desc, "target-graph.txt")) as f:
+            graph = [ln.rstrip("\n") for ln in f if ln.strip()]
+    except OSError:
+        graph = []
+    out = []
+    step = (t1 - t0) / len(steps) if t1 > t0 else 0.0
+    for i, (title, details) in enumerate(steps):
+        at = t0 + i * step
+        if details is None:
+            sec = _section(title, at, at + step, "")
+            sec.pop("commandInvocationDetails")
+            sec["domainType"] = "com.apple.dt.IDE.LogSection"
+            out.append(sec)
+            continue
+        sec = _section(title, at, at + step, details)
+        if details == "ComputeTargetDependencyGraph" and graph:
+            body = "".join("    %s\n" % ln if ln.startswith("Target ") else "        %s\n" % ln for ln in graph[1:])
+            sec["commandInvocationDetails"]["emittedOutput"] = \
+                "note: Building targets in dependency order\nnote: %s\n%s" % (graph[0], body)
+            sec["messages"] = [
+                {"type": "notice", "title": "Building targets in dependency order",
+                 "shortTitle": "Building targets in dependency order", "category": "Notice", "annotations": []},
+                {"type": "notice", "title": graph[0], "shortTitle": graph[0], "category": "Notice",
+                 "annotations": [{"title": ln} for ln in graph[1:] if ln.startswith("Target ")]}]
+        if details == "CreateBuildDescription":
+            sig = os.path.splitext(os.path.basename(desc))[0]
+            sec["commandInvocationDetails"]["emittedOutput"] = \
+                "Build description signature: %s\nBuild description path: %s\n" % (sig, desc)
+        out.append(sec)
+    return out
+
+
+def _discovery(job, variant, arch, tin, at):
+    """Swift Build's step after each driver job ("Discovering Swift tasks after 'Compiling A.swift'")"""
+    return _section("Discovering Swift tasks after '%s'" % job, at, at,
+                    "SwiftDriverJobDiscovery %s %s %s%s" % (variant, arch, job, tin))
 
 
 def build_log(build_dir, project, title, diagnostics=(), started=None, ended=None, ok=True):
@@ -166,7 +318,8 @@ def build_log(build_dir, project, title, diagnostics=(), started=None, ended=Non
                 commands = json.load(f).get("commands") or {}
         except (OSError, ValueError):
             commands = {}
-        times = _llbuild_times(os.path.join(build_dir, "build.db"))
+        times, jobs, plans = _llbuild_times(os.path.join(build_dir, "build.db"))
+        drivers = []
         by_rule = {}
         for key, c in commands.items():
             by_rule.setdefault(c.get("description"), []).append(key)
@@ -194,9 +347,23 @@ def build_log(build_dir, project, title, diagnostics=(), started=None, ended=Non
             if len(keys) > 1 and guid:
                 keys = [k for k in keys if guid in k] or keys
             when = next((times[k] for k in keys if k in times), None)
+            target = names.get(guid)
+            if rule[:1] == ["SwiftDriver Compilation"] and len(rule) >= 4:
+                # its per-file jobs, by the files this build wrote (a failed compile's driver task has no result)
+                fl = next((a[1:] for a in _args(t[F_CMD]) if a.startswith("@") and a.endswith(".SwiftFileList")), None)
+                if fl:
+                    drivers.append((target or rule[1], rule[2], rule[3], _text(t[F_CWD]), fl))
+                plan = plans.get((guid, rule[3]))
+                args = _args(t[F_CMD])
+                if plan and "--" in args:
+                    tin = " (in target '%s' from project '%s')" % (target or rule[1], project) if target else ""
+                    sections.append(_section(
+                        "Planning Swift module %s (%s)" % (rule[1], rule[3]), plan[0], plan[1],
+                        "SwiftDriver %s%s\n    cd %s\n    builtin-SwiftDriver %s\n" % (
+                            " ".join(_escape(r) for r in rule[1:]), tin, _text(t[F_CWD]),
+                            " ".join(_escape(a) for a in args[args.index("--"):]))))
             if not when:
                 continue   # did not run in this build (up to date)
-            target = names.get(guid)
             details = " ".join(_escape(r) for r in rule)
             if target:
                 details += " (in target '%s' from project '%s')" % (target, project)
@@ -210,22 +377,36 @@ def build_log(build_dir, project, title, diagnostics=(), started=None, ended=Non
                 details += "    \n" + "".join("    %s\n" % x for x in extra) + "    \n"
             if t[F_SHOWCMD]:
                 details += "    %s\n" % " ".join(_escape(a) for a in _args(t[F_CMD]))
-            sections.append({"title": _text(t[F_DESC]), "startTime": round(when[0], 3),
-                             "duration": max(0.0, when[1] - when[0]), "result": "succeeded",
-                             "domainType": "com.apple.dt.IDE.BuildLogSection",
-                             "commandInvocationDetails": {"commandDetails": details, "emittedOutput": "", "exitCode": 0},
-                             "messages": [], "subsections": []})
+            sections.append(_section(_text(t[F_DESC]), when[0], when[1], details))
+        when = _JobClock(jobs, started, ended)
+        intermediates = os.path.dirname(os.path.normpath(build_dir))
+        mods, pruned = _explicit_modules(os.path.dirname(os.path.dirname(intermediates)), intermediates,
+                                         drivers[0][2] if drivers else "arm64", when)
+        sections += mods
+        for d in drivers:
+            sections += _swift_jobs(d, when, project)
         sections.sort(key=lambda s: s["startTime"])
+        # Swift Build prunes the explicit module caches at the end of a build that used them
+        if mods:
+            last = max(s["startTime"] + s["duration"] for s in sections)
+            sections += [_section("Prune stale explicit modules at " + d, last, last, "PruneExplicitPrecompiledModules " + d)
+                         for d in pruned]
+        first = sections[0]["startTime"] if sections else (started or 0)
+        sections = _service_steps(desc, max(started or first, first - 1), first) + sections
     log_messages = []
     for d in diagnostics or []:
         msg = message(d)
         path = _loc(d).get("path") or ""
-        sec = next((s for s in sections if path and path in s["commandInvocationDetails"]["commandDetails"]), None)
+        # its file's compile ("Compiling A.swift"), else a task that names the file
+        sec = next((s for s in sections if path and s["title"] == "Compiling " + os.path.basename(path)
+                    and path in s["commandInvocationDetails"]["commandDetails"]), None) or \
+            next((s for s in sections if path and path in s["commandInvocationDetails"]["commandDetails"]), None)
         if sec is not None:
             sec["messages"].append(msg)
             if msg["type"] == "error":
-                sec["result"] = "failed"
-                sec["commandInvocationDetails"]["exitCode"] = 1
+                for x in [sec] + sec["subsections"]:
+                    x["result"] = "failed"
+                    x["commandInvocationDetails"]["exitCode"] = 1
             sec["commandInvocationDetails"]["emittedOutput"] += diagnostic_line(d) + "\n"
         else:
             log_messages.append(msg)
@@ -235,6 +416,170 @@ def build_log(build_dir, project, title, diagnostics=(), started=None, ended=Non
     return {"title": title, "startTime": t0, "duration": max(0.0, (t1 or 0) - (t0 or 0)),
             "result": "succeeded" if ok else "failed", "domainType": "Xcode.IDEActivityLogDomainType.BuildLog",
             "messages": log_messages, "subsections": sections}
+
+
+# ------------------------------------------------------------------------------------------------ serialized diagnostics
+
+class _Bits:
+    """LLVM's bitstream (llvm/Bitstream): what a .dia file is written in"""
+
+    def __init__(self, data):
+        self.d, self.pos = data, 0
+
+    def read(self, n):
+        v = 0
+        for i in range(n):
+            byte = self.d[self.pos >> 3]
+            v |= ((byte >> (self.pos & 7)) & 1) << i
+            self.pos += 1
+        return v
+
+    def vbr(self, n):
+        v, shift = 0, 0
+        while True:
+            piece = self.read(n)
+            v |= (piece & ((1 << (n - 1)) - 1)) << shift
+            if not piece & (1 << (n - 1)):
+                return v
+            shift += n - 1
+
+    def align32(self):
+        self.pos = (self.pos + 31) & ~31
+
+    def done(self):
+        return self.pos >= len(self.d) * 8
+
+
+def _abbrev(b):
+    ops = []
+    n = b.vbr(5)
+    while len(ops) < n:
+        if b.read(1):
+            ops.append(("lit", b.vbr(8)))
+            continue
+        enc = b.read(3)
+        if enc in (1, 2):
+            ops.append(("fixed" if enc == 1 else "vbr", b.vbr(5)))
+        else:
+            ops.append({3: ("array", None), 4: ("char6", None), 5: ("blob", None)}[enc])
+    return ops
+
+
+def _scalar(b, op):
+    kind, w = op
+    if kind == "lit":
+        return w
+    if kind == "fixed":
+        return b.read(w)
+    if kind == "vbr":
+        return b.vbr(w)
+    if kind == "char6":
+        return "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._"[b.read(6)]
+    raise ValueError(kind)
+
+
+def _record(b, ops):
+    vals, blob, i = [], None, 0
+    while i < len(ops):
+        op = ops[i]
+        if op[0] == "array":
+            elt = ops[i + 1]
+            vals += [_scalar(b, elt) for _ in range(b.vbr(6))]
+            i += 2
+            continue
+        if op[0] == "blob":
+            n = b.vbr(6)
+            b.align32()
+            start = b.pos >> 3
+            blob = bytes(b.d[start:start + n])
+            b.pos = (start + n) * 8
+            b.align32()
+        else:
+            vals.append(_scalar(b, op))
+        i += 1
+    return vals[0], vals[1:], blob
+
+
+def read_dia(path):
+    """The diagnostics of a serialized diagnostics file (clang's / swift's -serialize-diagnostics; Swift Build keeps
+    one per compile in Objects-normal/<arch>/*.dia): [{"file", "line", "column", "severity", "category", "flag",
+    "message"}]. Records (clang/Frontend/SerializedDiagnostics.h): 2 diagnostic, 4 flag, 5 category, 6 file name."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:4] != b"DIAG":
+        return []
+    b = _Bits(data[4:])
+    info = {}   # BLOCKINFO: block id -> abbreviations
+    files, cats, flags, out = {}, {}, {}, []
+    sev_names = {0: "ignored", 1: "note", 2: "warning", 3: "error", 4: "fatal", 5: "remark"}
+
+    def block(bid, width):
+        abbrevs = list(info.get(bid, []))
+        cur = None
+        while not b.done():
+            code = b.read(width)
+            if code == 0:   # END_BLOCK
+                b.align32()
+                return
+            if code == 1:   # ENTER_SUBBLOCK
+                sub = b.vbr(8)
+                w = b.vbr(4)
+                b.align32()
+                b.read(32)
+                block(sub, w)
+                continue
+            if code == 2:   # DEFINE_ABBREV
+                ab = _abbrev(b)
+                (info.setdefault(cur, []) if bid == 0 else abbrevs).append(ab)
+                continue
+            if code == 3:   # UNABBREV_RECORD
+                rc = b.vbr(6)
+                vals = [b.vbr(6) for _ in range(b.vbr(6))]
+                blob = None
+            else:
+                rc, vals, blob = _record(b, abbrevs[code - 4])
+            if bid == 0:
+                if rc == 1:   # SETBID
+                    cur = vals[0]
+                continue
+            text = blob.decode("utf-8", "replace") if blob is not None else ""
+            if rc == 6 and vals:
+                files[vals[0]] = text
+            elif rc == 5 and vals:
+                cats[vals[0]] = text
+            elif rc == 4 and vals:
+                flags[vals[0]] = text
+            elif rc == 2 and len(vals) >= 7:
+                out.append({"file": vals[1], "line": vals[2], "column": vals[3],
+                            "severity": sev_names.get(vals[0], "note"), "category": vals[5], "flag": vals[6],
+                            "message": text})
+
+    try:
+        block(None, 2)
+    except (IndexError, ValueError, KeyError):
+        pass
+    for d in out:
+        d["file"] = files.get(d["file"], "")
+        d["category"] = cats.get(d["category"], "")
+        d["flag"] = flags.get(d["flag"], "")
+    return out
+
+
+def dia_categories(intermediates, since=0.0):
+    """{(file, line, column): category} of the compiles' serialized diagnostics under the build's intermediates (the
+    .dia files written since `since`): Xcode's issue type ("Semantic Issue" for clang, the diagnostic group of a
+    Swift one: "NoUsage@https://..." -> "NoUsage")"""
+    out = {}
+    for path in glob.glob(os.path.join(intermediates, "**", "*.dia"), recursive=True):
+        try:
+            if os.path.getmtime(path) < since - 1:
+                continue
+            for d in read_dia(path):
+                if d["category"]:
+                    out[(d["file"], d["line"], d["column"])] = d["category"].split("@", 1)[0]
+        except OSError:
+            continue
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ diagnostics
@@ -264,9 +609,10 @@ def _parts(d):
     return sev, msg, group
 
 
-def issue(d):
+def issue(d, categories=None):
     """A diagnostic as a build issue (Xcode's IssueSummary: errors and warnings): {"severity" (error / warning),
-    "type" (the diagnostic group, else "Swift Compiler Error" / "Clang ..." for a source file), "message"
+    "type" (the compiler's category from its .dia: Swift's diagnostic group, clang's "Semantic Issue"; else "Swift
+    Compiler Error" / "Clang ..." for a source file), "message"
     (capitalized, as Xcode shows it), "file", "line", "column" (1-based)}; None for notes"""
     sev, msg, group = _parts(d)
     if sev not in ("error", "warning"):
@@ -274,12 +620,13 @@ def issue(d):
     loc = _loc(d)
     path = loc.get("path")
     kind = "Error" if sev == "error" else "Warning"
-    if group:
-        typ = group
+    cat = (categories or {}).get((path, loc.get("line"), loc.get("column")))
+    if group or cat:
+        typ = group or cat
     elif path and path.endswith(".swift"):
         typ = "Swift Compiler " + kind
     elif path and re.search(r"\.(c|cc|cpp|cxx|m|mm|h|hpp)$", path):
-        typ = "Clang Compiler " + kind   # Xcode's "Semantic Issue", "Lexical or Preprocessor Issue": not known here
+        typ = "Clang Compiler " + kind   # without its .dia (Xcode: "Semantic Issue", "Lexical or Preprocessor Issue")
     else:
         typ = "Uncategorized"
     return {"severity": sev, "type": typ, "message": msg[:1].upper() + msg[1:], "file": path,
