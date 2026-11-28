@@ -736,7 +736,11 @@ def write_build_log(a, ok, xctestrun, out_dir):
     sections, sweetpad's diagnostics as its issues), written to <out_dir>/build-log.json for x86sim test --build-log;
     its path, None when there is nothing to read"""
     sys.path.insert(0, os.path.join(FORK, "swiftbuild"))
-    import buildlog
+    try:
+        import buildlog
+    except ImportError as e:
+        say(f"xcodebuild: no build log for the result bundle ({e})")
+        return None
     kind, path = container(a)
     name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
     if xctestrun:
