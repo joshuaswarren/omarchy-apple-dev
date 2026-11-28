@@ -30,6 +30,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 FORK = os.path.dirname(HERE)
@@ -270,6 +271,7 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
     p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=build_env())
     result = None
     diags = []
+    LAST_BUILD.update(started=time.time(), diagnostics=[], ended=None)
     for line in p.stdout:
         line = line.rstrip("\n")
         try:
@@ -286,6 +288,7 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
         elif e == "task" and stream and "-quiet" not in a.flags:
             print(f"{ev.get('kind', 'task')} {ev.get('name', '')}".rstrip(), flush=True)
         elif e == "diagnostic":
+            LAST_BUILD["diagnostics"].append(dict(ev, time=time.time()))   # when (the issue's Timestamp)
             msg = f"{ev.get('severity', 'note')}: {ev.get('message', '')}"
             loc = ev.get("location")
             if isinstance(loc, dict) and loc.get("path"):
@@ -296,6 +299,7 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
         elif e == "result":
             result = ev
     p.wait()
+    LAST_BUILD["ended"] = time.time()
     ok = bool(result and result.get("ok")) and p.returncode == 0
     if result and not ok:
         err = result.get("error") or {}
@@ -353,6 +357,8 @@ def deployment_retry(a, diags):
 
 
 LAST_DIAGS = [""]
+# the last sweetpad build: its wall-clock start and end, sweetpad's diagnostic events (the result bundle's build log)
+LAST_BUILD = {"started": None, "ended": None, "diagnostics": []}
 
 
 def build_with_retries(cmd, a, before=None):
@@ -658,8 +664,21 @@ def write_xctestrun(a):
 def test(a, run=True, build=True):
     """build-for-testing (sweetpad test build: the .xctestrun), then the tests on an x86Sim phone"""
     xctestrun = a.opts.get("-xctestrun")
+    rb = a.opts.get("-resultBundlePath", "").rstrip("/") or None
+    if rb and os.path.exists(rb):
+        die(f"{rb} already exists (xcodebuild refuses to write over a result bundle too)", 65)
+    build_log = None
     if build:
         ok, data = build_with_retries(["test", "build"], a)
+        if rb:
+            build_log = write_build_log(a, ok, data.get("xctestrunPath"), rb + ".x86sim")
+        if not ok and rb and build_log:
+            # Xcode writes the bundle of a test action whose build failed: the build's log and errors, testing
+            # cancelled (x86sim test --build-log without running anything)
+            x = x86sim()
+            if x:
+                subprocess.run([x, "test", "--build-log", build_log, "--result-bundle", rb,
+                                "--out", rb + ".x86sim", "--quiet"])
         if not ok:
             # UI-test targets are copies of Xcode's XCTRunner.app: SDKs built before install-toolchain.sh kept it lack it
             plat = SIM_PLATFORM_DIR.get(sdk_of(a))
@@ -694,14 +713,13 @@ def test(a, run=True, build=True):
         cmd += ["--skip-testing", t]
     if coverage_on(a):
         cmd.append("--coverage")
-    if build:
+    if build_log:
+        cmd += ["--build-log", build_log]   # the result bundle's build action: its log and issues
+    elif build:
         cmd.append("--built")   # the result bundle's build action: succeeded (test-without-building: not requested)
-    if a.opts.get("-resultBundlePath"):
+    if rb:
         # an Xcode result bundle, as xcodebuild writes it (xcresulttool / xccov / CI tools read it); x86sim test's own
         # output (logs, junit.xml, results.json, coverage/) next to it in <bundle>.x86sim/
-        rb = a.opts["-resultBundlePath"].rstrip("/")
-        if os.path.exists(rb):
-            die(f"{rb} already exists (xcodebuild refuses to write over a result bundle too)", 65)
         side = rb + ".x86sim"
         cmd += ["--result-bundle", rb, "--out", side, "--junit", os.path.join(side, "junit.xml"),
                 "--json", os.path.join(side, "results.json")]
@@ -711,6 +729,40 @@ def test(a, run=True, build=True):
     if r.returncode not in (0, 1):
         print("** TEST FAILED **")
     return 0 if r.returncode == 0 else 65
+
+
+def write_build_log(a, ok, xctestrun, out_dir):
+    """The build as Xcode keeps it in a result bundle (swiftbuild/buildlog.py: Swift Build's tasks as the activity log's
+    sections, sweetpad's diagnostics as its issues), written to <out_dir>/build-log.json for x86sim test --build-log;
+    its path, None when there is nothing to read"""
+    sys.path.insert(0, os.path.join(FORK, "swiftbuild"))
+    import buildlog
+    kind, path = container(a)
+    name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
+    if xctestrun:
+        data = os.path.join(os.path.dirname(os.path.abspath(xctestrun)), "..", "Intermediates.noindex", "XCBuildData")
+    else:
+        roots = [a.opts["-derivedDataPath"]] if a.opts.get("-derivedDataPath") else \
+            glob.glob(os.path.expanduser(f"~/Library/Developer/Xcode/DerivedData/{name}-*"))
+        cands = [os.path.join(r, "Build/Intermediates.noindex/XCBuildData") for r in roots]
+        cands = [c for c in cands if os.path.isdir(c)]
+        data = max(cands, key=os.path.getmtime) if cands else ""
+    what = "workspace" if kind == "--workspace" else "project"
+    title = f"Testing {what} {name} with scheme {a.opts.get('-scheme', name)}"
+    diags = LAST_BUILD["diagnostics"]
+    try:
+        log = buildlog.build_log(os.path.normpath(data), name, title, diags, LAST_BUILD["started"],
+                                 LAST_BUILD["ended"], ok)
+    except (OSError, ValueError) as e:
+        say(f"xcodebuild: no build log for the result bundle ({e})")
+        return None
+    issues = [i for i in (buildlog.issue(d) for d in diags) if i]
+    os.makedirs(out_dir, exist_ok=True)
+    f = os.path.join(out_dir, "build-log.json")
+    with open(f, "w") as fh:
+        json.dump({"status": "succeeded" if ok else "failed", "project": name, "scheme": a.opts.get("-scheme"),
+                   "issues": issues, "log": log}, fh, indent=1)
+    return f
 
 
 def archive(a):
