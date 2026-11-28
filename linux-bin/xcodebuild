@@ -746,7 +746,7 @@ def test(a, run=True, build=True):
     if "-run-tests-until-failure" in a.flags:
         cmd.append("--run-tests-until-failure")
     if (a.opts.get("-test-repetition-relaunch-enabled") or "").upper() == "YES":
-        say("-test-repetition-relaunch-enabled: each repetition runs in the same test process (x86sim test)")
+        cmd.append("--test-repetition-relaunch")   # each repetition a new test process
     for o in ("-test-timeouts-enabled", "-default-test-execution-time-allowance", "-maximum-test-execution-time-allowance"):
         if a.opts.get(o):
             cmd += ["-" + o, a.opts[o]]
