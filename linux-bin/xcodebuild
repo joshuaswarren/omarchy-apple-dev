@@ -40,7 +40,7 @@ ACTIONS = ("build", "clean", "test", "build-for-testing", "test-without-building
            "installsrc", "docbuild")
 VALUE_OPTS = ("-workspace", "-project", "-scheme", "-target", "-configuration", "-sdk", "-destination", "-arch",
               "-derivedDataPath", "-archivePath", "-exportPath", "-exportOptionsPlist", "-xcconfig", "-resultBundlePath",
-              "-jobs", "-toolchain", "-testPlan", "-only-testing", "-skip-testing", "-xctestrun", "-testProductsPath",
+              "-jobs", "-toolchain", "-testPlan", "-testLanguage", "-testRegion", "-only-testing", "-skip-testing", "-xctestrun", "-testProductsPath",
               "-destination-timeout", "-maximum-concurrent-test-simulator-destinations", "-test-timeouts-enabled",
               "-default-test-execution-time-allowance", "-maximum-test-execution-time-allowance", "-scmProvider",
               "-clonedSourcePackagesDirPath", "-packageCachePath", "-resultBundleVersion", "-authenticationKeyPath",
@@ -600,7 +600,9 @@ def newest_xctestrun(a):
         name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
         roots = glob.glob(os.path.expanduser(f"~/Library/Developer/Xcode/DerivedData/{name}-*"))
     runs = [r for root in roots for r in glob.glob(os.path.join(root, "Build/Products/*.xctestrun"))]
-    return max(runs, key=os.path.getmtime) if runs else None
+    scheme = a.opts.get("-scheme")
+    mine = [r for r in runs if scheme and re.match(re.escape(scheme) + r"[-_]", os.path.basename(r))]
+    return max(mine or runs, key=os.path.getmtime) if runs else None
 
 
 def sweetpad_settings(a, target=None):
@@ -755,8 +757,11 @@ def test(a, run=True, build=True):
         if not run:
             print("** TEST BUILD SUCCEEDED **")
             return 0
+    if not xctestrun and not build:   # test-without-building -scheme: the scheme's from its build-for-testing, as Xcode
+        xctestrun = newest_xctestrun(a)
     if not xctestrun:
-        die("no .xctestrun to run (build-for-testing made none)")
+        die("no .xctestrun to run (build-for-testing made none)" if build else
+            "no .xctestrun for the scheme (run build-for-testing first, or give -xctestrun)")
     x = x86sim()
     if not x:
         die("tests run on an x86Sim phone: x86sim is not on PATH (set X86SIM or X86SIM_ROOT)")
@@ -783,6 +788,12 @@ def test(a, run=True, build=True):
         if a.opts.get(o):
             cmd += ["-" + o, a.opts[o]]
     # repetitions and time limits, as xcodebuild hands them to XCTest
+    # -testLanguage / -testRegion: Xcode applies them to a scheme's run, not to an -xctestrun given on the command line
+    if not a.opts.get("-xctestrun"):
+        if a.opts.get("-testLanguage"):
+            cmd += ["--test-language", a.opts["-testLanguage"]]
+        if a.opts.get("-testRegion"):
+            cmd += ["--test-region", a.opts["-testRegion"]]
     if a.opts.get("-test-iterations"):
         cmd += ["--test-iterations", a.opts["-test-iterations"]]
     if "-retry-tests-on-failure" in a.flags:
