@@ -7,6 +7,7 @@ chk-undef.sh is the link-stub coverage gate over llvm-nm's undefined
 symbols. Each is driven end to end with stub tools on PATH."""
 import os
 import stat
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -242,6 +243,117 @@ printf 'hbc' > "$out"
             ["bash", str(ROOT / "sdk-free/react-native/rn-js.sh")],
             capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
+
+
+class BuildStdlib(unittest.TestCase):
+    """The six-stage stdlib module build over a stub git + stub swiftc and a
+    fabricated Swift source tree."""
+
+    def _rig(self, tmp):
+        """Fixture: template source trees, a git stub that clones them, a
+        swiftc stub that emits modules. Returns (env, home, res, log)."""
+        tmp = Path(tmp)
+        tpl = tmp / "tpl-swift"
+        core = tpl / "stdlib/public/core"
+        core.mkdir(parents=True)
+        for n in ("Array.swift", "Sort.swift", "SIMDVector.swift",
+                  "SIMDIntegerConcreteOperations.swift.gyb",
+                  "SIMDFloatConcreteOperations.swift.gyb",
+                  "SIMDMaskConcreteOperations.swift.gyb",
+                  "SIMDVectorTypes.swift.gyb"):
+            (core / n).write_text("// " + n)
+        (core / "CMakeLists.txt").write_text(
+            'NORMAL "Array.swift"\nNORMAL "Sort.swift"\n')
+        conc = tpl / "stdlib/public/Concurrency"
+        (conc / "InternalShims").mkdir(parents=True)
+        (conc / "Task.swift").write_text("// task")
+        (conc / "CMakeLists.txt").write_text("Task.swift\n")
+        (tpl / "stdlib/cmake/modules").mkdir(parents=True)
+        (tpl / "stdlib/cmake/modules/SwiftSource.cmake").write_text("")
+        (tpl / "utils").mkdir(parents=True)
+        (tpl / "utils/gyb.py").write_text(
+            "import sys, shutil\n"
+            "shutil.copy(sys.argv[-1], sys.argv[sys.argv.index('-o')+1])\n")
+        (tpl / "utils/availability-macros.def").write_text(
+            "SwiftStdlib 5.0:macOS 10.14.4\n")
+        tplsp = tmp / "tpl-sp"
+        (tplsp / "Sources/_RegexParser").mkdir(parents=True)
+        (tplsp / "Sources/_RegexParser/r.swift").write_text("// r")
+        (tplsp / "Sources/_StringProcessing").mkdir(parents=True)
+        (tplsp / "Sources/_StringProcessing/s.swift").write_text("// s")
+
+        bin = tmp / "bin"
+        bin.mkdir()
+        log = tmp / "swiftc.log"
+        stub(bin / "swiftc", f"""#!/usr/bin/env bash
+if [ "${{1:-}}" = --version ]; then
+  echo 'Swift version 6.4 (swift-6.4.0-RELEASE)'; exit 0
+fi
+echo "$@" >> {log}
+out=; prev=
+for a in "$@"; do [ "$prev" = -emit-module-path ] && out=$a; prev=$a; done
+[ -n "$out" ] && printf 'module' > "$out"
+""")
+        stub(bin / "git", f"""#!/usr/bin/env bash
+for a in "$@"; do
+  case "$a" in
+    ls-remote) exit 0 ;;
+    sparse-checkout) exit 0 ;;
+    clone) ;;
+  esac
+done
+dest="${{!#}}"
+mkdir -p "$(dirname "$dest")"
+case "$*" in
+  *string-processing*) cp -a {tplsp} "$dest" ;;
+  *) cp -a {tpl} "$dest" ;;
+esac
+""")
+        home = tmp / "sdkfree"
+        (home / "iPhoneOS.sdk/usr/lib/swift").mkdir(parents=True)
+        res = home / "swift/res"
+        e = env(PATH=f"{bin}:{os.environ['PATH']}",
+                SDKFREE_HOME=str(home))
+        return e, home, res, log
+
+    def test_builds_all_five_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            e, home, res, log = self._rig(tmp)
+            r = subprocess.run(
+                ["bash", str(ROOT / "sdk-free/swift/build-stdlib.sh")],
+                env=e, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            for m in ("Swift", "SwiftOnoneSupport", "_Concurrency",
+                      "_RegexParser", "_StringProcessing"):
+                mod = res / f"iphoneos/{m}.swiftmodule/arm64-apple-ios.swiftmodule"
+                self.assertTrue(mod.exists(), m)
+            calls = log.read_text()
+            self.assertIn("-module-name Swift", calls)
+            self.assertIn("-parse-stdlib", calls)
+            self.assertIn(f"-sdk {home}/iPhoneOS.sdk", calls)
+            self.assertIn("-target arm64-apple-ios17.0", calls)
+            self.assertIn("-enable-library-evolution", calls)
+            self.assertIn("Swift modules for arm64-apple-ios17.0", r.stdout)
+
+    def test_no_swiftc_on_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            e, home, res, _ = self._rig(tmp)
+            e["PATH"] = "/usr/bin:/bin"
+            r = subprocess.run(
+                ["bash", str(ROOT / "sdk-free/swift/build-stdlib.sh")],
+                env=e, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("swiftc is not on PATH", r.stderr)
+
+    def test_no_runtime_stubs_in_sysroot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            e, home, res, _ = self._rig(tmp)
+            shutil.rmtree(home / "iPhoneOS.sdk/usr/lib/swift")
+            r = subprocess.run(
+                ["bash", str(ROOT / "sdk-free/swift/build-stdlib.sh")],
+                env=e, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("no Swift runtime stubs", r.stderr)
 
 
 if __name__ == "__main__":
