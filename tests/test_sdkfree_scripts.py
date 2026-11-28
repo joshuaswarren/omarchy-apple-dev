@@ -163,5 +163,86 @@ class ChkUndef(unittest.TestCase):
             self.assertIn("missing 0", r.stdout)
 
 
+class RnccSh(unittest.TestCase):
+    def test_libcxx_first_and_objc_arc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            log = tmp / "clang.log"
+            stub(tmp / "clang", f"""#!/usr/bin/env bash
+[ "${{1:-}}" = -print-resource-dir ] && {{ echo /resdir; exit 0; }}
+echo "$@" >> {log}
+""")
+            e = env(SDKFREE_CLANG=str(tmp / "clang"),
+                    SDKFREE_HOME="/sdkfree",
+                    NOSDK_SYSROOT="/sysroot",
+                    NOSDK_MIN="15.0",
+                    NOSDK_SHIM="/rnshim")
+            r = subprocess.run(
+                ["bash", str(ROOT / "sdk-free/react-native/rncc.sh"),
+                 "-c", "App.mm", "-o", "App.o"],
+                env=e, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            args = log.read_text().split()
+            self.assertEqual(args[:4],
+                             ["-target", "arm64-apple-ios15.0",
+                              "-isysroot", "/sysroot"])
+            self.assertIn("-nostdinc", args)
+            # the RN difference from cc.sh: libc++ headers and the shim dir
+            self.assertLess(args.index("-I"), args.index("-isystem"))
+            self.assertIn("/usr/include/c++/v1", args)
+            self.assertIn("/rnshim", args)
+            self.assertIn("/resdir/include", args)
+            self.assertIn("-fobjc-arc", args)
+            self.assertIn("-fobjc-runtime=ios-15.0", args)
+            self.assertIn("-fno-modules", args)
+            self.assertEqual(args[-4:], ["-c", "App.mm", "-o", "App.o"])
+
+
+class RnJs(unittest.TestCase):
+    def test_metro_hermesc_codegen_pipeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            app, out = tmp / "RNProbe", tmp / "out"
+            app.mkdir()
+            npx_log, node_log = tmp / "npx.log", tmp / "node.log"
+            bin = tmp / "bin"
+            bin.mkdir()
+            stub(bin / "npx", f"""#!/usr/bin/env bash
+echo "$@" >> {npx_log}
+out=
+while [ $# -gt 0 ]; do [ "$1" = --bundle-output ] && {{ out=$2; shift 2; continue; }}; shift; done
+[ -n "$out" ] && printf 'bundle' > "$out"
+""")
+            stub(bin / "hermesc", """#!/usr/bin/env bash
+out=
+while [ $# -gt 0 ]; do [ "$1" = -out ] && { out=$2; shift 2; continue; }; shift; done
+printf 'hbc' > "$out"
+""")
+            stub(bin / "node", f'#!/usr/bin/env bash\necho "$@" >> {node_log}\n')
+            e = env(PATH=f"{bin}:{os.environ['PATH']}",
+                    HERMESC=str(bin / "hermesc"))
+            r = subprocess.run(
+                ["bash", str(ROOT / "sdk-free/react-native/rn-js.sh"),
+                 str(app), str(out)],
+                env=e, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for tok in ("react-native", "bundle", "--platform", "ios",
+                        "--dev", "false", "--entry-file", "index.js"):
+                self.assertIn(tok, npx_log.read_text().split())
+            self.assertTrue((out / "main.jsbundle").exists())
+            self.assertTrue((out / "main.hbc").exists())
+            # codegen runs inside the app dir against $OUT/codegen
+            node_args = node_log.read_text().split()
+            self.assertIn("generate-codegen-artifacts.js",
+                          " ".join(node_args))
+            self.assertIn(str(out / "codegen"), node_args)
+
+    def test_missing_args_refused(self):
+        r = subprocess.run(
+            ["bash", str(ROOT / "sdk-free/react-native/rn-js.sh")],
+            capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
