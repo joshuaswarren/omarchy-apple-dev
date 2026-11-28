@@ -247,6 +247,9 @@ def passthrough_settings(a):
         out += ["-xcconfig", os.environ["XCODE_XCCONFIG_FILE"]]  # as xcodebuild reads it (Carthage users set it)
     if a.opts.get("-derivedDataPath"):
         out += ["-derivedDataPath", a.opts["-derivedDataPath"]]
+    if a.opts.get("-testPlan") and any(x in ("test", "build-for-testing") for x in a.actions):
+        # Swift Build writes that plan's .xctestrun (not the scheme's default plan's)
+        out += ["-testPlan", a.opts["-testPlan"]]
     return out
 
 
@@ -726,8 +729,12 @@ def test(a, run=True, build=True):
         die("tests run on an x86Sim phone: x86sim is not on PATH (set X86SIM or X86SIM_ROOT)")
     phones = phones_of(a)
     cmd = [x, "test"] + phones[:1] + ["--xctestrun", xctestrun]
-    for p in phones[1:]:   # several -destination: each device in turn, one result bundle (an action each)
+    for p in phones[1:]:   # several -destination: the devices at once, one result bundle (an action each)
         cmd += ["--also-on", p]
+    if "-disable-concurrent-destination-testing" in a.flags:
+        cmd.append("--serial-destinations")
+    if a.opts.get("-maximum-concurrent-test-simulator-destinations"):
+        cmd += ["--max-concurrent-destinations", a.opts["-maximum-concurrent-test-simulator-destinations"]]
     for t in a.only_testing:
         cmd += ["--only-testing", t]
     for t in a.skip_testing:
