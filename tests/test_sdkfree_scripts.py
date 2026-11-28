@@ -1,0 +1,167 @@
+"""The sdk-free shell entry points' arg translation.
+
+cc.sh composes the clang invocation for the no-Xcode iPhoneOS sysroot;
+swiftc.sh compiles and links one Swift program against the built stdlib
+resource dir (with the libswift* link list and the overlay IMPORTS gate);
+chk-undef.sh is the link-stub coverage gate over llvm-nm's undefined
+symbols. Each is driven end to end with stub tools on PATH."""
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CC = ROOT / "sdk-free/cc.sh"
+SWIFTC = ROOT / "sdk-free/swiftc.sh"
+CHKUNDEF = ROOT / "sdk-free/swift/chk-undef.sh"
+
+
+def stub(path, body):
+    path.write_text(body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def env(**over):
+    e = dict(os.environ)
+    e.update(over)
+    return e
+
+
+class CcSh(unittest.TestCase):
+    def test_target_sysroot_and_minimum_from_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            log = tmp / "clang.log"
+            stub(tmp / "clang", f"""#!/usr/bin/env bash
+[ "${{1:-}}" = -print-resource-dir ] && {{ echo /resdir; exit 0; }}
+echo "$@" >> {log}
+""")
+            sysroot = tmp / "sysroot"
+            sysroot.mkdir()
+            base = env(NOSDK_SYSROOT=str(sysroot), SDKFREE_CLANG=str(tmp / "clang"))
+            r = subprocess.run(["bash", str(CC), "-c", "main.m", "-o", "main.o"],
+                               env=base, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            line = log.read_text().strip()
+            self.assertIn("-target arm64-apple-ios17.0", line)
+            self.assertIn(f"-isysroot {sysroot}", line)
+            self.assertIn(f"-isystem {sysroot}/usr/include", line)
+            self.assertIn("-isystem /resdir/include", line)
+            self.assertIn(f"-iframework {sysroot}/System/Library/Frameworks", line)
+            self.assertIn("-fobjc-arc", line)
+            self.assertTrue(line.endswith("-c main.m -o main.o"))
+            log.unlink()
+            r = subprocess.run(["bash", str(CC), "x.m"],
+                               env={**base, "NOSDK_MIN": "15.0",
+                                    "FLUTTER_FW_DIR": "/fw/dir"},
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            line = log.read_text().strip()
+            self.assertIn("-target arm64-apple-ios15.0", line)
+            self.assertIn("-F/fw/dir", line)
+
+
+class SwiftcSh(unittest.TestCase):
+    def _rig(self, tmp):
+        home = tmp / "sdkfree"
+        tc = tmp / "tc"
+        for d in (home / "swift/res/iphoneos/Swift.swiftmodule",
+                  home / "toolset", tc / "bin"):
+            d.mkdir(parents=True)
+        log = tmp / "calls.log"
+        stub(tc / "bin/swiftc", f'#!/usr/bin/env bash\necho "swiftc $@" >> {log}\n')
+        stub(home / "toolset/ld64.lld", f"""#!/usr/bin/env bash
+echo "lld $@" >> {log}
+while [ $# -gt 0 ]; do [ "$1" = -o ] && {{ echo x > "$2"; break; }}; shift; done
+""")
+        return home, log, env(SDKFREE_HOME=str(home),
+                              PATH=f"{tc / 'bin'}:{os.environ['PATH']}")
+
+    def test_compiles_links_and_names_the_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            home, log, e = self._rig(tmp)
+            r = subprocess.run(["bash", str(SWIFTC), "-Onone", "-o", "Hello-App",
+                                "main.swift"], env=e, capture_output=True,
+                               text=True, cwd=tmp)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("built Hello-App", r.stdout)
+            calls = log.read_text()
+            self.assertIn("-Onone", calls)
+            self.assertIn("-target arm64-apple-ios17.0", calls)
+            self.assertIn(f"-resource-dir {home}/swift/res", calls)
+            self.assertIn("-module-name Hello_App", calls)
+            self.assertIn("-emit-object", calls)
+            self.assertIn("main.swift", calls)
+            self.assertIn("-lswiftCore", calls)
+            self.assertIn("-lswiftSwiftOnoneSupport", calls)
+            self.assertTrue((tmp / "Hello-App").exists())
+
+    def test_overlay_imports_only_when_foundation_module_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            home, log, e = self._rig(tmp)
+            (home / "swift/res/iphoneos/Foundation.swiftmodule").mkdir(parents=True)
+            (home / "swift/res/iphoneos/Foundation.swiftmodule"
+             / "arm64-apple-ios.swiftmodule").write_text("")
+            r = subprocess.run(["bash", str(SWIFTC), "-o", "App", "m.swift"],
+                               env=e, capture_output=True, text=True, cwd=tmp)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            calls = log.read_text()
+            self.assertIn(f"-I {home}/swift/darwin/usr/include", calls)
+            self.assertIn(f"-F {home}/swift/sdkm/Frameworks", calls)
+            self.assertIn("-fapinotes-modules", calls)
+            self.assertNotIn("-lswiftSwiftOnoneSupport", calls)
+
+    def test_refuses_without_modules_or_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            home, _, e = self._rig(tmp)
+            r = subprocess.run(["bash", str(SWIFTC), "-o", "App"],
+                               env=e, capture_output=True, text=True, cwd=tmp)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("usage:", r.stderr)
+            r = subprocess.run(["bash", str(SWIFTC), "-o", "App", "m.swift"],
+                               env={**e, "SDKFREE_HOME": str(tmp / "empty")},
+                               capture_output=True, text=True, cwd=tmp)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("build-stdlib.sh", r.stderr)
+
+
+class ChkUndef(unittest.TestCase):
+    def test_lists_symbols_the_tbd_stubs_do_not_cover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            home, tc = tmp / "sdkfree", tmp / "tc"
+            (home / "iPhoneOS.sdk/System/Library/Frameworks/UIKit.framework"
+             ).mkdir(parents=True)
+            (home / "iPhoneOS.sdk/usr/lib").mkdir(parents=True)
+            (tc / "bin").mkdir(parents=True)
+            sr = home / "iPhoneOS.sdk"
+            (sr / "System/Library/Frameworks/UIKit.framework/UIKit.tbd"
+             ).write_text("NSObject\n_UIApplicationMain\n")
+            (sr / "usr/lib/libSystem.tbd").write_text("_malloc\n")
+            stub(tc / "bin/swiftc", "#!/usr/bin/env bash\ntrue\n")
+            stub(tc / "bin/llvm-nm",
+                 "#!/usr/bin/env bash\n"
+                 "printf '%s\\n' ' U _OBJC_CLASS_$_NSObject' "
+                 "' U _UIApplicationMain' ' U _NSWeirdPrivate'\n")
+            e = env(SDKFREE_HOME=str(home),
+                    PATH=f"{tc / 'bin'}:{os.environ['PATH']}")
+            r = subprocess.run(["bash", str(CHKUNDEF), "obj.o"],
+                               env=e, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("MISSING _NSWeirdPrivate", r.stdout)
+            self.assertNotIn("MISSING NSObject", r.stdout)
+            self.assertIn("checked 3 symbols, missing 1", r.stdout)
+            (sr / "usr/lib/libSystem.tbd").write_text("_NSWeirdPrivate\n")
+            r = subprocess.run(["bash", str(CHKUNDEF), "obj.o"],
+                               env=e, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout)
+            self.assertIn("missing 0", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
