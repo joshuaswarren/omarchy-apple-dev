@@ -790,6 +790,8 @@ def test(a, run=True, build=True):
     if "-verbose" in a.flags:
         say("run: " + " ".join(shlex.quote(c) for c in cmd))
     r = subprocess.run(cmd)
+    if r.returncode == 70:   # xcodebuild's refusal (an -only-testing of no test target): its error line said it
+        return 70
     # x86sim test's report ends with xcodebuild's closing line (exit 0 / 1); say it only when it stopped before one
     if r.returncode not in (0, 1):
         print("** TEST %sFAILED **" % ("" if build else "EXECUTE "))
