@@ -711,24 +711,47 @@ def test(a, run=True, build=True):
         cmd += ["--only-testing", t]
     for t in a.skip_testing:
         cmd += ["--skip-testing", t]
+    if "-verbose" in a.flags:
+        cmd.append("--verbose")
     if coverage_on(a):
         cmd.append("--coverage")
     if build_log:
         cmd += ["--build-log", build_log]   # the result bundle's build action: its log and issues
     elif build:
         cmd.append("--built")   # the result bundle's build action: succeeded (test-without-building: not requested)
+    # xcodebuild's closing lines (the bundle, "Failing tests:", ** TEST [EXECUTE ]SUCCEEDED / FAILED **)
+    cmd += ["--xcodebuild", "test" if build else "test-without-building"]
+    if not rb:
+        # without -resultBundlePath xcodebuild writes one in the derived data: Logs/Test/Test-<Scheme>-<time>.xcresult
+        derived = a.opts.get("-derivedDataPath") or os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(xctestrun)), "..", ".."))
+        scheme = a.opts.get("-scheme") or xctestrun_scheme(xctestrun) or "Tests"
+        stamp = time.strftime("%Y.%m.%d_%H-%M-%S-%z")
+        rb = os.path.join(derived, "Logs", "Test", f"Test-{scheme}-{stamp}.xcresult")
+        os.makedirs(os.path.dirname(rb), exist_ok=True)
     if rb:
         # an Xcode result bundle, as xcodebuild writes it (xcresulttool / xccov / CI tools read it); x86sim test's own
         # output (logs, junit.xml, results.json, coverage/) next to it in <bundle>.x86sim/
         side = rb + ".x86sim"
         cmd += ["--result-bundle", rb, "--out", side, "--junit", os.path.join(side, "junit.xml"),
                 "--json", os.path.join(side, "results.json")]
-    say("run: " + " ".join(shlex.quote(c) for c in cmd))
+    if "-verbose" in a.flags:
+        say("run: " + " ".join(shlex.quote(c) for c in cmd))
     r = subprocess.run(cmd)
     # x86sim test's report ends with xcodebuild's closing line (exit 0 / 1); say it only when it stopped before one
     if r.returncode not in (0, 1):
-        print("** TEST FAILED **")
+        print("** TEST %sFAILED **" % ("" if build else "EXECUTE "))
     return 0 if r.returncode == 0 else 65
+
+
+def xctestrun_scheme(path):
+    """the scheme an .xctestrun was built from (its __xctestrun_metadata__ ContainerInfo)"""
+    try:
+        with open(path, "rb") as f:
+            d = plistlib.load(f)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
+    ci = (d.get("__xctestrun_metadata__") or {}).get("ContainerInfo") or d.get("ContainerInfo") or {}
+    return ci.get("SchemeName")
 
 
 def write_build_log(a, ok, xctestrun, out_dir):
@@ -849,6 +872,16 @@ def xcbuild_engine(argv):
     os.execv(sys.executable, [sys.executable, os.path.join(FORK, "tools/xcbuild.py")] + argv)
 
 
+# where xcodebuild is on a Mac: its "Command line invocation:" line names it
+XCODEBUILD_PATH = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild"
+
+
+def invocation_arg(x):
+    """an argument as xcodebuild's "Command line invocation:" line writes it: in double quotes when it has more than
+    letters, digits and -_./=,@+ (Xcode 27.2: "-only-testing:T/C/t", -destination id=...)"""
+    return x if re.fullmatch(r"[A-Za-z0-9_./=,@+-]+", x) else '"%s"' % x.replace('"', '\\"')
+
+
 def main(argv):
     if not argv or "-help" in argv or "-h" in argv or "--help" in argv:
         print(__doc__)
@@ -873,7 +906,8 @@ def main(argv):
         return export_archive(a)
     if "-list" in a.flags:
         return list_project(a)
-    if not path:
+    if not path and not (a.opts.get("-xctestrun") and set(a.actions) == {"test-without-building"}):
+        # (test-without-building -xctestrun F needs no project, as on a Mac)
         die("the directory does not contain an Xcode project, workspace or package", 66)
     if "-showBuildSettings" in a.flags:
         return show_build_settings(a)
@@ -883,6 +917,10 @@ def main(argv):
         print(f"\t\t{{ platform:{GENERIC[sdk].split('=', 1)[1]}, id:generic, name:Any {GENERIC[sdk].split('=', 1)[1]} Device }}")
         return 0
     actions = a.actions or ["build"]
+    if "-quiet" not in a.flags:
+        # xcodebuild's first lines (CI log parsers start a run there)
+        print("Command line invocation:\n    %s %s\n" % (XCODEBUILD_PATH, " ".join(invocation_arg(x) for x in argv)),
+              flush=True)
     for act in actions:
         if act == "clean":
             ok, _, _ = run_sweetpad(["clean"], a)
