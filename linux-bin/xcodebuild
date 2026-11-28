@@ -922,7 +922,13 @@ def test(a, run=True, build=True):
     if not x:
         die("tests run on an x86Sim phone: x86sim is not on PATH (set X86SIM or X86SIM_ROOT)")
     phones = phones_of(a)
-    cmd = [x, "test"] + phones[:1] + ["--xctestrun", xctestrun]
+    return run_x86sim_test(a, x, phones, ["--xctestrun", xctestrun], build, build_log, rb, xctestrun)
+
+
+def run_x86sim_test(a, x, phones, source, build, build_log, rb, xctestrun):
+    """x86sim test with xcodebuild's test options (source: --xctestrun F or --spm DIR), its exit status as
+    xcodebuild's"""
+    cmd = [x, "test"] + phones[:1] + source
     for p in phones[1:]:   # several -destination: the devices at once, one result bundle (an action each)
         cmd += ["--also-on", p]
     if a.opts.get("-parallel-testing-enabled"):   # Xcode's parallel test workers
@@ -987,7 +993,8 @@ def test(a, run=True, build=True):
     cmd += ["--xcodebuild", "test" if build else "test-without-building"]
     if not rb:
         # without -resultBundlePath xcodebuild writes one in the derived data: Logs/Test/Test-<Scheme>-<time>.xcresult
-        derived = a.opts.get("-derivedDataPath") or os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(xctestrun)), "..", ".."))
+        derived = a.opts.get("-derivedDataPath") or (os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(xctestrun)), "..", ".."))
+                                                     if xctestrun else os.path.join(os.getcwd(), ".build"))
         rb = default_result_bundle(a, derived, xctestrun)
     if rb:
         # an Xcode result bundle, as xcodebuild writes it (xcresulttool / xccov / CI tools read it); x86sim test's own
@@ -1004,6 +1011,36 @@ def test(a, run=True, build=True):
     if r.returncode not in (0, 1):
         print("** TEST %sFAILED **" % ("" if build else "EXECUTE "))
     return 0 if r.returncode == 0 else 65
+
+
+
+def package_test(a, argv):
+    """xcodebuild test / test-without-building / build-for-testing in a Swift package's directory, as on a Mac:
+    "Resolve Package Graph" / "Resolved source packages:", then the package's tests on the phone (x86sim test --spm:
+    SwiftPM builds them for its simulator; build-for-testing only builds)"""
+    if "-quiet" not in a.flags:
+        print("Command line invocation:\n    %s %s\n" % (XCODEBUILD_PATH, " ".join(invocation_arg(x) for x in argv)),
+              flush=True)
+    m = re.search(r'Package\s*\(\s*name\s*:\s*"([^"]+)"', open("Package.swift", encoding="utf-8").read())
+    name = m.group(1) if m else os.path.basename(os.getcwd())
+    if "-quiet" not in a.flags:
+        print("Resolve Package Graph\n\n\nResolved source packages:\n  %s: %s\n" % (name, os.getcwd()), flush=True)
+    x = x86sim()
+    if not x:
+        die("tests run on an x86Sim phone: x86sim is not on PATH (set X86SIM or X86SIM_ROOT)")
+    phones = phones_of(a)
+    if set(a.actions) == {"build-for-testing"}:
+        r = subprocess.run([x, "test"] + phones[:1] + ["--spm", os.getcwd(), "--build-only"] +
+                           (["--coverage"] if coverage_on(a) else []))
+        print("** TEST BUILD %s **" % ("SUCCEEDED" if r.returncode == 0 else "FAILED"))
+        return 0 if r.returncode == 0 else 65
+    build = "test" in a.actions
+    rb = a.opts.get("-resultBundlePath", "").rstrip("/") or None
+    if rb and os.path.exists(rb):
+        die(f"{rb} already exists (xcodebuild refuses to write over a result bundle too)", 65)
+    if rb and "-quiet" not in a.flags:
+        print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
+    return run_x86sim_test(a, x, phones, ["--spm", os.getcwd()], build, None, rb, None)
 
 
 def default_result_bundle(a, derived, xctestrun):
@@ -1247,6 +1284,9 @@ def main(argv):
         show_sdks("-json" in a.flags)
         return 0
     kind, path = container(a)
+    tests = {"test", "test-without-building", "build-for-testing"}
+    if not path and os.path.exists("Package.swift") and set(a.actions) & tests and os.environ.get("XCODEBUILD_ENGINE") != "xcbuild":
+        return package_test(a, argv)   # a package's tests: x86sim test --spm (xcodebuild test -scheme <Package>)
     if os.environ.get("XCODEBUILD_ENGINE") == "xcbuild" or (not path and os.path.exists("Package.swift")):
         xcbuild_engine(argv)
     if "-resolvePackageDependencies" in a.flags:
