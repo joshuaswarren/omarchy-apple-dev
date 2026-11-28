@@ -728,6 +728,10 @@ def test(a, run=True, build=True):
         cmd += ["--skip-testing", t]
     if "-verbose" in a.flags:
         cmd.append("--verbose")
+    # a test plan's configurations (each runs, as xcodebuild runs them)
+    for o in ("-only-test-configuration", "-skip-test-configuration"):
+        if a.opts.get(o):
+            cmd += ["-" + o, a.opts[o]]
     # repetitions and time limits, as xcodebuild hands them to XCTest
     if a.opts.get("-test-iterations"):
         cmd += ["--test-iterations", a.opts["-test-iterations"]]
