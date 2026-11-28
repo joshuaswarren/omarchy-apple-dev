@@ -43,7 +43,7 @@ VALUE_OPTS = ("-workspace", "-project", "-scheme", "-target", "-configuration", 
               "-default-test-execution-time-allowance", "-maximum-test-execution-time-allowance", "-scmProvider",
               "-clonedSourcePackagesDirPath", "-packageCachePath", "-resultBundleVersion", "-authenticationKeyPath",
               "-authenticationKeyID", "-authenticationKeyIssuerID", "-runFirstLaunch", "-parallel-testing-worker-count",
-              "-only-test-configuration", "-skip-test-configuration", "-retry-tests-on-failure", "-test-iterations",
+              "-only-test-configuration", "-skip-test-configuration", "-test-iterations", "-test-repetition-relaunch-enabled",
               "-collect-test-diagnostics", "-parallel-testing-enabled", "-enableCodeCoverage", "-enableAddressSanitizer",
               "-enableThreadSanitizer", "-enableUndefinedBehaviorSanitizer", "-resultStreamPath", "-localizationPath",
               "-exportLanguage", "-defaultPackageRegistryURL", "-packageDependencySCMToRegistryTransformation")
@@ -728,6 +728,18 @@ def test(a, run=True, build=True):
         cmd += ["--skip-testing", t]
     if "-verbose" in a.flags:
         cmd.append("--verbose")
+    # repetitions and time limits, as xcodebuild hands them to XCTest
+    if a.opts.get("-test-iterations"):
+        cmd += ["--test-iterations", a.opts["-test-iterations"]]
+    if "-retry-tests-on-failure" in a.flags:
+        cmd.append("--retry-tests-on-failure")
+    if "-run-tests-until-failure" in a.flags:
+        cmd.append("--run-tests-until-failure")
+    if (a.opts.get("-test-repetition-relaunch-enabled") or "").upper() == "YES":
+        say("-test-repetition-relaunch-enabled: each repetition runs in the same test process (x86sim test)")
+    for o in ("-test-timeouts-enabled", "-default-test-execution-time-allowance", "-maximum-test-execution-time-allowance"):
+        if a.opts.get(o):
+            cmd += ["-" + o, a.opts[o]]
     if coverage_on(a):
         cmd.append("--coverage")
     if build_log:
