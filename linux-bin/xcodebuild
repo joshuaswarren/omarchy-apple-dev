@@ -272,30 +272,37 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
     result = None
     diags = []
     LAST_BUILD.update(started=time.time(), diagnostics=[], ended=None)
+    def show(x):
+        if HELD is not None:   # the build's own lines, held back: Xcode's log is printed instead (build_console())
+            HELD.append(x)
+        else:
+            print(x, flush=True)
     for line in p.stdout:
         line = line.rstrip("\n")
         try:
             ev = json.loads(line)
         except ValueError:
             if stream:
-                print(line, flush=True)
+                show(line)
             continue
         e = ev.get("event")
         if e == "output" and stream and "-quiet" not in a.flags:
-            print(ev.get("line") or ev.get("text") or ev.get("data") or "", flush=True)
+            show(ev.get("line") or ev.get("text") or ev.get("data") or "")
         elif e == "scheme_action_output" and stream:
-            print(f"{ev.get('title', 'scheme action')}: {ev.get('message', '')}", flush=True)
+            show(f"{ev.get('title', 'scheme action')}: {ev.get('message', '')}")
         elif e == "task" and stream and "-quiet" not in a.flags:
-            print(f"{ev.get('kind', 'task')} {ev.get('name', '')}".rstrip(), flush=True)
+            show(f"{ev.get('kind', 'task')} {ev.get('name', '')}".rstrip())
         elif e == "diagnostic":
             LAST_BUILD["diagnostics"].append(dict(ev, time=time.time()))   # when (the issue's Timestamp)
             msg = f"{ev.get('severity', 'note')}: {ev.get('message', '')}"
             loc = ev.get("location")
             if isinstance(loc, dict) and loc.get("path"):
                 msg = f"{loc['path']}:{loc.get('line', 0)}:{loc.get('column', 0)}: " + msg
+            elif isinstance(loc, str) and loc:   # sweetpad: "path:line:column"
+                msg = f"{loc}: " + msg
             diags.append(msg)
             if stream:
-                print(msg, flush=True)
+                show(msg)
         elif e == "result":
             result = ev
     p.wait()
@@ -357,6 +364,8 @@ def deployment_retry(a, diags):
 
 
 LAST_DIAGS = [""]
+# while set, the build's own output lines are kept here instead of printed (build_console() prints Xcode's)
+HELD = None
 # the last sweetpad build: its wall-clock start and end, sweetpad's diagnostic events (the result bundle's build log)
 LAST_BUILD = {"started": None, "ended": None, "diagnostics": []}
 
@@ -668,10 +677,13 @@ def test(a, run=True, build=True):
     if rb and os.path.exists(rb):
         die(f"{rb} already exists (xcodebuild refuses to write over a result bundle too)", 65)
     build_log = None
+    if rb and a.opts.get("-resultBundlePath") and "-quiet" not in a.flags:
+        print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
     if build:
-        ok, data = build_with_retries(["test", "build"], a)
-        if rb:
-            build_log = write_build_log(a, ok, data.get("xctestrunPath"), rb + ".x86sim")
+        ok, data, build_log = logged_build(["test", "build"], a, rb)
+        if not ok and not rb and a.opts.get("-derivedDataPath") and run:
+            rb = default_result_bundle(a, a.opts["-derivedDataPath"], None)
+            build_log = write_build_log(a, ok, None, rb + ".x86sim")
         if not ok and rb and build_log:
             # Xcode writes the bundle of a test action whose build failed: the build's log and errors, testing
             # cancelled (x86sim test --build-log without running anything)
@@ -679,6 +691,9 @@ def test(a, run=True, build=True):
             if x:
                 subprocess.run([x, "test", "--build-log", build_log, "--result-bundle", rb,
                                 "--out", rb + ".x86sim", "--quiet"])
+        if not ok and run and "-quiet" not in a.flags:
+            failed_test_build(a, rb, build_log)
+            return 65
         if not ok:
             # UI-test targets are copies of Xcode's XCTRunner.app: SDKs built before install-toolchain.sh kept it lack it
             plat = SIM_PLATFORM_DIR.get(sdk_of(a))
@@ -724,10 +739,7 @@ def test(a, run=True, build=True):
     if not rb:
         # without -resultBundlePath xcodebuild writes one in the derived data: Logs/Test/Test-<Scheme>-<time>.xcresult
         derived = a.opts.get("-derivedDataPath") or os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(xctestrun)), "..", ".."))
-        scheme = a.opts.get("-scheme") or xctestrun_scheme(xctestrun) or "Tests"
-        stamp = time.strftime("%Y.%m.%d_%H-%M-%S-%z")
-        rb = os.path.join(derived, "Logs", "Test", f"Test-{scheme}-{stamp}.xcresult")
-        os.makedirs(os.path.dirname(rb), exist_ok=True)
+        rb = default_result_bundle(a, derived, xctestrun)
     if rb:
         # an Xcode result bundle, as xcodebuild writes it (xcresulttool / xccov / CI tools read it); x86sim test's own
         # output (logs, junit.xml, results.json, coverage/) next to it in <bundle>.x86sim/
@@ -741,6 +753,94 @@ def test(a, run=True, build=True):
     if r.returncode not in (0, 1):
         print("** TEST %sFAILED **" % ("" if build else "EXECUTE "))
     return 0 if r.returncode == 0 else 65
+
+
+def default_result_bundle(a, derived, xctestrun):
+    """where xcodebuild writes a test action's bundle without -resultBundlePath:
+    <derived data>/Logs/Test/Test-<Scheme>-<YYYY.MM.DD_HH-MM-SS-zzzz>.xcresult"""
+    scheme = a.opts.get("-scheme") or (xctestrun_scheme(xctestrun) if xctestrun else None) or "Tests"
+    rb = os.path.join(os.path.abspath(derived), "Logs", "Test",
+                      "Test-%s-%s.xcresult" % (scheme, time.strftime("%Y.%m.%d_%H-%M-%S-%z")))
+    os.makedirs(os.path.dirname(rb), exist_ok=True)
+    return rb
+
+
+def failed_test_build(a, rb, build_log):
+    """xcodebuild test's closing lines when the build failed (Xcode 27.2): the bundle, "Testing failed:" with the
+    errors and Xcode's cancel, ** TEST FAILED **, and "The following build commands failed:" (each failed step's
+    command, the test action itself, the count)"""
+    try:
+        with open(build_log) as f:
+            b = json.load(f)
+    except (TypeError, OSError, ValueError):
+        b = {}
+    log = b.get("log") or {}
+    errors = [i.get("message") for i in b.get("issues") or [] if i.get("severity") == "error"]
+    failed = []
+
+    def walk(n):
+        c = n.get("commandInvocationDetails")
+        if c and n.get("result") == "failed":
+            failed.append((c.get("commandDetails") or "").split("\n")[0])
+        for x in n.get("subsections") or []:
+            walk(x)
+    for n in log.get("subsections") or []:
+        walk(n)
+    print()
+    if rb:
+        print("Test session results, code coverage, and logs:\n\t%s\n" % rb)
+    print("Testing failed:")
+    for e in errors:
+        print("\t%s" % e)
+    print("\tTesting cancelled because the build failed.\n")
+    print("** TEST FAILED **\n\n")
+    print("The following build commands failed:")
+    for f in failed:
+        print("\t%s" % f)
+    if log.get("title"):
+        print("\t%s" % log["title"])
+    n = len(failed) + 1
+    print("(%d failure%s)" % (n, "" if n == 1 else "s"), flush=True)
+
+
+def logged_build(cmd, a, rb=None):
+    """A build as xcodebuild prints it: Swift Build's lines held back, Xcode's log printed instead (build_console());
+    the log also written for a result bundle (<rb>.x86sim/build-log.json). Returns (ok, data, build-log.json or None)."""
+    global HELD
+    HELD = [] if "-quiet" not in a.flags and "-verbose" not in a.flags else None
+    try:
+        ok, data = build_with_retries(cmd, a)
+    finally:
+        held, HELD = HELD, None
+    build_log = None
+    if rb or held is not None:
+        side = (rb or os.path.join(os.environ.get("TMPDIR") or "/tmp", "xcodebuild-%d" % os.getpid())) + ".x86sim"
+        build_log = write_build_log(a, ok, data.get("xctestrunPath"), side)
+    if held is not None:
+        build_console(build_log, held)
+        if not rb and build_log:
+            shutil.rmtree(os.path.dirname(build_log), ignore_errors=True)
+    return ok, data, build_log
+
+
+def build_console(build_log, held):
+    """What xcodebuild prints for a build: its log, task by task (Xcode's commands, their output: buildlog.console());
+    the build's own lines when there is no log to print"""
+    text = None
+    if build_log:
+        try:
+            sys.path.insert(0, os.path.join(FORK, "swiftbuild"))
+            import buildlog
+            with open(build_log) as f:
+                text = buildlog.console(json.load(f).get("log") or {})
+        except (ImportError, OSError, ValueError):
+            text = None
+    if text:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    else:
+        for x in held:
+            print(x, flush=True)
 
 
 def xctestrun_scheme(path):
@@ -928,7 +1028,7 @@ def main(argv):
             if not ok:
                 return 65
         elif act in ("build", "analyze", "install", "docbuild"):
-            ok, data = build_with_retries(["build", "start"], a)
+            ok, data, _ = logged_build(["build", "start"], a)
             if ok and data.get("productPath"):
                 print(f"product: {data['productPath']}")
             print("** BUILD SUCCEEDED **" if ok else "** BUILD FAILED **")

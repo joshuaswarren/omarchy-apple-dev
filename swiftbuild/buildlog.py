@@ -394,6 +394,7 @@ def build_log(build_dir, project, title, diagnostics=(), started=None, ended=Non
         first = sections[0]["startTime"] if sections else (started or 0)
         sections = _service_steps(desc, max(started or first, first - 1), first) + sections
     log_messages = []
+    cats = dia_categories(os.path.dirname(os.path.normpath(build_dir)), started or 0) if diagnostics else {}
     for d in diagnostics or []:
         msg = message(d)
         path = _loc(d).get("path") or ""
@@ -407,7 +408,7 @@ def build_log(build_dir, project, title, diagnostics=(), started=None, ended=Non
                 for x in [sec] + sec["subsections"]:
                     x["result"] = "failed"
                     x["commandInvocationDetails"]["exitCode"] = 1
-            sec["commandInvocationDetails"]["emittedOutput"] += diagnostic_line(d) + "\n"
+            sec["commandInvocationDetails"]["emittedOutput"] += diagnostic_line(d, cats) + "\n"
         else:
             log_messages.append(msg)
     starts = [s["startTime"] for s in sections]
@@ -565,6 +566,9 @@ def read_dia(path):
     return out
 
 
+GROUP_URLS = {}   # a Swift diagnostic group's documentation (its .dia category "Group@url")
+
+
 def dia_categories(intermediates, since=0.0):
     """{(file, line, column): category} of the compiles' serialized diagnostics under the build's intermediates (the
     .dia files written since `since`): Xcode's issue type ("Semantic Issue" for clang, the diagnostic group of a
@@ -577,6 +581,8 @@ def dia_categories(intermediates, since=0.0):
             for d in read_dia(path):
                 if d["category"]:
                     out[(d["file"], d["line"], d["column"])] = d["category"].split("@", 1)[0]
+                    if "@" in d["category"]:
+                        GROUP_URLS[d["category"].split("@", 1)[0]] = d["category"].split("@", 1)[1]
         except OSError:
             continue
     return out
@@ -644,7 +650,64 @@ def message(d):
     return m
 
 
-def diagnostic_line(d):
+def diagnostic_line(d, categories=None):
+    """A diagnostic as the Swift compiler prints it (what Xcode shows in the compile's output): "path:line:col:
+    severity: message [#Group]", the source lines around it with the marker, the group's documentation link"""
     loc = _loc(d)
+    sev = d.get("severity") or "note"
+    msg = d.get("message") or ""
+    cat = (categories or {}).get((loc.get("path"), loc.get("line"), loc.get("column")))
+    if cat and "[#" not in msg:
+        msg += " [#%s]" % cat
     head = "%s:%s:%s: " % (loc["path"], loc.get("line", 0), loc.get("column", 0)) if loc.get("path") else ""
-    return "%s%s: %s" % (head, d.get("severity") or "note", d.get("message") or "")
+    out = "%s%s: %s" % (head, sev, msg)
+    ln, col = loc.get("line"), loc.get("column")
+    if loc.get("path", "").endswith(".swift") and ln:
+        try:
+            with open(loc["path"], errors="replace") as f:
+                src = f.read().split("\n")
+        except OSError:
+            src = None
+        if src:
+            first, last = max(1, ln - 2), min(len(src), ln + 1)
+            w = len(str(last))
+            rows = []
+            for i in range(first, last + 1):
+                rows.append("%*d | %s" % (w, i, src[i - 1]))
+                if i == ln:
+                    rows.append("%s | %s`- %s: %s" % (" " * w, " " * max(0, (col or 1) - 1), sev, msg))
+            out += "\n" + "\n".join(rows)
+            if cat and GROUP_URLS.get(cat):
+                out += "\n\n[#%s]: <%s>" % (cat, GROUP_URLS[cat])
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ the console
+
+def console(log):
+    """What xcodebuild prints for the build: each section of the log in order as its command ("<rule info> (in target
+    ...)", cd, the command line) and its output, a blank line after each, then its subsections; a step without a
+    command by its title ("Prepare packages")"""
+    out = []
+
+    def walk(n):
+        c = n.get("commandInvocationDetails")
+        if c is None:
+            out.append("%s\n\n" % n.get("title", ""))
+        else:
+            d = c.get("commandDetails") or ""
+            out.append(d if d.endswith("\n") else d + "\n")
+            o = c.get("emittedOutput") or ""
+            if o:
+                out.append(o if o.endswith("\n") else o + "\n")
+            out.append("\n")
+        for x in n.get("subsections") or []:
+            walk(x)
+    for s in log.get("subsections") or []:
+        walk(s)
+    for m in log.get("messages") or []:   # diagnostics on no task
+        loc = m.get("location") or {}
+        head = "%s:%s:%s: " % (loc["path"], loc.get("line") or 0, loc.get("column") or 0) if loc.get("path") else ""
+        out.append("%s%s: %s\n" % (head, m.get("type") if m.get("type") in ("error", "warning") else "note",
+                                    m.get("title") or ""))
+    return "".join(out)
