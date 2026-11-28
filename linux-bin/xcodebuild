@@ -760,7 +760,9 @@ def write_build_log(a, ok, xctestrun, out_dir):
     except (OSError, ValueError) as e:
         say(f"xcodebuild: no build log for the result bundle ({e})")
         return None
-    issues = [i for i in (buildlog.issue(d) for d in diags) if i]
+    # Xcode's issue types: the compilers' categories in their serialized diagnostics (.dia, this build's)
+    cats = buildlog.dia_categories(os.path.dirname(os.path.normpath(data)), LAST_BUILD["started"] or 0) if data else {}
+    issues = [i for i in (buildlog.issue(d, cats) for d in diags) if i]
     os.makedirs(out_dir, exist_ok=True)
     f = os.path.join(out_dir, "build-log.json")
     with open(f, "w") as fh:
