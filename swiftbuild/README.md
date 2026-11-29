@@ -12,10 +12,10 @@ swiftbuild/install.sh                     # once: ~220 MB under ~/.local/share/o
 linux-bin/xcodebuild -workspace App.xcworkspace -scheme App -destination 'generic/platform=iOS Simulator' build
 ```
 
-`linux-bin/xcodebuild` is the xcodebuild command line on top of it (build, test, archive, -exportArchive,
--showBuildSettings, -list, -version, -showsdks), so CI scripts, Makefiles and fastlane run unchanged; put
-`linux-bin` on PATH. Tests run on an x86Sim phone (`x86sim test`). In x86Sim, `x86sim dev build` / `run` use it for
-any Xcode project.
+`linux-bin/xcodebuild` is the xcodebuild command line on top of it (build, build-for-testing, archive,
+-exportArchive, -showBuildSettings, -list, -version, -showsdks), so CI scripts, Makefiles and fastlane's gym run
+unchanged; put `linux-bin` on PATH. Running tests (test, test-without-building, fastlane's scan) needs a simulator
+and is refused.
 
 `install.sh` also adds three things Swift Build reads to the darwin SDK bundle: Xcode's `version.plist` (from
 xtool's SDK stamp), the Swift toolchain's `<swift/bridging>` headers and `usr/lib/swift/clang`.

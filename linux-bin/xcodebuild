@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """xcodebuild on Linux: the xcodebuild command line that CI scripts, Makefiles and fastlane (gym, scan) run, mapped
-onto Apple's open-source Swift Build (Xcode's build engine, through sweetpad's Linux CLI: swiftbuild/install.sh) and,
-for tests, onto an x86Sim phone (`x86sim test`).
+onto Apple's open-source Swift Build (Xcode's build engine, through sweetpad's Linux CLI: swiftbuild/install.sh).
+Running tests needs a simulator, so test and test-without-building are refused; build-for-testing writes the .xctestrun.
 
     xcodebuild [-workspace W | -project P] -scheme S [-configuration C] [-sdk SDK] [-destination D]...
                [-derivedDataPath DIR] [-archivePath A] [-xcconfig F] [-resultBundlePath R] [SETTING=VALUE...]
@@ -11,8 +11,7 @@ for tests, onto an x86Sim phone (`x86sim test`).
 
 What differs from the Mac:
   - -destination picks the SDK (Simulator or device, iOS / tvOS / watchOS / visionOS); builds are "generic" builds
-    for it. For test, a simulator destination's name= (or id=, or $XCODEBUILD_PHONE) names the x86Sim phone the tests
-    run on; the phone must be running (x86sim start).
+    for it.
   - a deployment target below what the SDK supports is an error (in Xcode 27 too): when every target of the project is
     below, the build is retried with the SDK's minimum and says so, so old projects build without edits.
     XCODEBUILD_STRICT=1 stops there as Xcode does.
@@ -191,7 +190,7 @@ def destination(a):
 
 def passthrough_settings(a):
     out = list(a.settings)
-    # x86Sim phones are arm64: a generic simulator build would also make an x86_64 slice nobody runs
+    # Linux hosts run arm64 simulator runtimes only: a generic simulator build would also make an x86_64 slice
     if sdk_of(a).endswith("simulator") and not any(x.startswith("ARCHS=") or x.startswith("ARCHS[") for x in out):
         out.append("ARCHS=arm64")
     # SwiftUI's macros from the SDK bundle's OpenAppleMacrosServer (install-toolchain.sh builds it with the fork's
@@ -476,27 +475,6 @@ def show_build_settings(a):
     return 0
 
 
-def x86sim():
-    for p in (os.environ.get("X86SIM"), shutil.which("x86sim"),
-              os.path.join(os.environ.get("X86SIM_ROOT", ""), "cli/x86sim") if os.environ.get("X86SIM_ROOT") else None,
-              os.path.normpath(os.path.join(FORK, "../../cli/x86sim"))):
-        if p and os.access(p, os.X_OK):
-            return p
-    return None
-
-
-def phone_of(a):
-    if os.environ.get("XCODEBUILD_PHONE"):
-        return os.environ["XCODEBUILD_PHONE"]
-    for d in a.destinations:
-        kv = dict(x.split("=", 1) for x in d.split(",") if "=" in x)
-        if kv.get("name"):
-            return kv["name"]
-        if kv.get("id"):
-            return kv["id"]
-    return None
-
-
 def newest_xctestrun(a):
     """The .xctestrun build-for-testing wrote into the products dir (sweetpad does not always name it)"""
     kind, path = container(a)
@@ -509,39 +487,19 @@ def newest_xctestrun(a):
     return max(runs, key=os.path.getmtime) if runs else None
 
 
-def test(a, run=True, build=True):
-    """build-for-testing (sweetpad test build: the .xctestrun), then the tests on an x86Sim phone"""
-    xctestrun = a.opts.get("-xctestrun")
-    if build:
-        ok, data = build_with_retries(["test", "build"], a)
-        if not ok:
-            print("** TEST BUILD FAILED **" if run else "** TEST BUILD FAILED **")
-            return 65
-        xctestrun = data.get("xctestrunPath") or xctestrun or newest_xctestrun(a)
-        if data.get("xctestrunNote"):
-            say(data["xctestrunNote"])
-        if not run:
-            print("** TEST BUILD SUCCEEDED **")
-            return 0
-    if not xctestrun:
-        die("no .xctestrun to run (build-for-testing made none)")
-    x = x86sim()
-    if not x:
-        die("tests run on an x86Sim phone: x86sim is not on PATH (set X86SIM or X86SIM_ROOT)")
-    phone = phone_of(a)
-    cmd = [x, "test"] + ([phone] if phone else []) + ["--xctestrun", xctestrun]
-    for t in a.only_testing:
-        cmd += ["--only-testing", t]
-    for t in a.skip_testing:
-        cmd += ["--skip-testing", t]
-    if a.opts.get("-resultBundlePath"):
-        rb = a.opts["-resultBundlePath"]
-        os.makedirs(rb, exist_ok=True)
-        cmd += ["--out", rb, "--junit", os.path.join(rb, "junit.xml"), "--json", os.path.join(rb, "results.json")]
-    say("run: " + " ".join(shlex.quote(c) for c in cmd))
-    r = subprocess.run(cmd)
-    print("** TEST SUCCEEDED **" if r.returncode == 0 else "** TEST FAILED **")
-    return 0 if r.returncode == 0 else 65
+def build_for_testing(a):
+    """build-for-testing (sweetpad test build: the .xctestrun)"""
+    ok, data = build_with_retries(["test", "build"], a)
+    if not ok:
+        print("** TEST BUILD FAILED **")
+        return 65
+    xctestrun = data.get("xctestrunPath") or newest_xctestrun(a)
+    if data.get("xctestrunNote"):
+        say(data["xctestrunNote"])
+    if xctestrun:
+        print(f"xctestrun: {xctestrun}")
+    print("** TEST BUILD SUCCEEDED **")
+    return 0
 
 
 def archive(a):
@@ -669,12 +627,11 @@ def main(argv):
             print("** BUILD SUCCEEDED **" if ok else "** BUILD FAILED **")
             if not ok:
                 return 65
-        elif act == "test":
-            return test(a)
+        elif act in ("test", "test-without-building"):
+            die(f"{act}: running tests needs a simulator, which Linux has none of; build-for-testing writes the "
+                ".xctestrun for one", 64)
         elif act == "build-for-testing":
-            return test(a, run=False)
-        elif act == "test-without-building":
-            return test(a, build=False)
+            return build_for_testing(a)
         elif act == "archive":
             return archive(a)
         else:
