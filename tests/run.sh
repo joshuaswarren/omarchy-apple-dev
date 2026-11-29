@@ -42,6 +42,9 @@ python3 tests/asc/appex-seal.py || fail=1
 echo "== tests/test_*.py (unittest)"
 python3 -m unittest discover -s tests -p 'test_*.py' || fail=1
 
+echo "== sdk-free/test_*.py (unittest)"
+python3 -m unittest discover -s sdk-free -p 'test_*.py' || fail=1
+
 echo "== tools/ibmac.py mac golden (src-mac vs golden-mac)"
 bash tests/ibtool/check-golden.sh || fail=1
 
