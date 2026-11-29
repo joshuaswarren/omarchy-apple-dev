@@ -11,8 +11,10 @@ for tests, onto an x86Sim phone (`x86sim test`).
 
 What differs from the Mac:
   - -destination picks the SDK (Simulator or device, iOS / tvOS / watchOS / visionOS); builds are "generic" builds
-    for it. For test, a simulator destination's name= (or id=, or $XCODEBUILD_PHONE) names the x86Sim phone the tests
-    run on; the phone must be running (x86sim start).
+    for it. For test, the x86Sim devices are the simulators (-showdestinations lists them): a destination's name= is a
+    device's name or, as Apple's simulators are named after their model, its model ("iPhone 17 Pro"); id= its UDID
+    (or folder / name); OS= its version or latest; a device that is off is booted, as Xcode boots a simulator
+    ($XCODEBUILD_PHONE: a device to use first).
   - a deployment target below what the SDK supports is an error (in Xcode 27 too): when every target of the project is
     below, the build is retried with the SDK's minimum and says so, so old projects build without edits.
     XCODEBUILD_STRICT=1 stops there as Xcode does.
@@ -33,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 FORK = os.path.dirname(HERE)
@@ -727,15 +730,103 @@ def x86sim():
     return None
 
 
-def phones_of(a):
-    """the x86Sim devices the destinations name (name= or id=), in order; $XCODEBUILD_PHONE first"""
-    out = [os.environ["XCODEBUILD_PHONE"]] if os.environ.get("XCODEBUILD_PHONE") else []
-    for d in a.destinations:
-        kv = dict(x.split("=", 1) for x in d.split(",") if "=" in x)
-        p = kv.get("name") or kv.get("id")
-        if p and p not in out:
-            out.append(p)
+SIM_OS = {"iOS": "iOS Simulator", "tvOS": "tvOS Simulator", "watchOS": "watchOS Simulator", "visionOS": "visionOS Simulator"}
+
+
+def x86sim_devices():
+    """The x86Sim devices as Xcode's simulators: [{name, model, platform ("iOS Simulator"), os ("27.2"), udid,
+    path, running}] (x86sim-aot sim status; the UDID is the one result bundles give the device)"""
+    x = x86sim()
+    if not x:
+        return []
+    root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
+    aot = os.path.join(root, "tools/launcher/target/release/x86sim-aot")
+    try:
+        r = subprocess.run([aot, "--json", "sim", "status"], capture_output=True, text=True, timeout=60)
+        rows = json.loads(r.stdout or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    out = []
+    for d in rows:
+        osname, _, ver = (d.get("ios") or "").partition(" ")
+        if osname not in SIM_OS or not d.get("installed", True) or (d.get("id") or "").endswith("-template"):
+            continue   # (a device pool's template is the pool's, not a destination)
+        out.append({"name": d.get("name"), "model": d.get("model"), "platform": SIM_OS[osname], "os": ver,
+                    "udid": str(uuid.uuid5(uuid.NAMESPACE_URL, os.path.abspath(d["path"]))).upper(),
+                    "path": d["path"], "id": d.get("id"), "running": d.get("state") not in (None, "off")})
     return out
+
+
+def destination_line(d):
+    return "{ platform:%s, arch:arm64, id:%s, OS:%s, name:%s }" % (d["platform"], d["udid"], d["os"], d["name"])
+
+
+def version_key(v):
+    return [int(x) if x.isdigit() else 0 for x in re.split(r"[.]", v or "0")]
+
+
+def match_destination(kv, devs):
+    """The device a simulator destination names, as Xcode matches it: platform, OS (a version, or latest), id (the
+    UDID; here also the device's folder or name), name (the device's name; here, as Apple's simulators are named after
+    their model, also a model name): a running one first. None when none matches."""
+    c = [d for d in devs if not kv.get("platform") or d["platform"] == kv["platform"]]
+    want = kv.get("OS")
+    if want and want != "latest":
+        c = [d for d in c if d["os"] == want or d["os"].startswith(want + ".")]
+    elif c:
+        top = max(version_key(d["os"]) for d in c)
+        c = [d for d in c if version_key(d["os"]) == top]
+    if kv.get("id"):
+        i = kv["id"]
+        c = [d for d in c if i.upper() == d["udid"] or i in (d["id"], d["name"], d["path"])]
+    if kv.get("name"):
+        c = [d for d in c if d["name"] == kv["name"]] or [d for d in c if d["model"] == kv["name"]]
+    c.sort(key=lambda d: not d["running"])
+    return c[0] if c else None
+
+
+def phones_of(a, boot=True):
+    """the x86Sim devices the destinations name, in order ($XCODEBUILD_PHONE first), as Xcode finds its simulators
+    (match_destination): a device that is off is booted, as Xcode boots a simulator; none matching is xcodebuild's
+    error (exit 70)"""
+    out = [os.environ["XCODEBUILD_PHONE"]] if os.environ.get("XCODEBUILD_PHONE") else []
+    devs = None
+    for dest in a.destinations:
+        kv = dict(x.split("=", 1) for x in dest.split(",") if "=" in x)
+        if dest.startswith("generic/") or not (kv.get("name") or kv.get("id")):
+            continue
+        devs = x86sim_devices() if devs is None else devs
+        d = match_destination(kv, devs)
+        if not d:
+            spec = dict(kv)
+            if "id" not in spec:
+                spec.setdefault("OS", "latest")
+            print("xcodebuild: error: Unable to find a device matching the provided destination specifier:\n\t\t{ %s }\n\n"
+                  "\tThe requested device could not be found because no available devices matched the request.\n\n"
+                  "\tDestinations compatible with the \"%s\" scheme:\n%s" % (
+                      ", ".join("%s:%s" % (k, spec[k]) for k in ("platform", "id", "OS", "name") if k in spec),
+                      a.opts.get("-scheme") or (xctestrun_scheme(a.opts["-xctestrun"]) if a.opts.get("-xctestrun") else "")
+                      or "", "".join("\t\t%s\n" % destination_line(x)
+                                                        for x in sorted(devs, key=lambda x: x["name"]))),
+                  file=sys.stderr)
+            sys.exit(70)
+        if boot and not d["running"]:
+            boot_device(d)
+            d["running"] = True
+        if d["path"] not in out:
+            out.append(d["path"])
+    return out
+
+
+def boot_device(d):
+    """Start an x86Sim device that is off and wait for its home screen, as Xcode boots a simulator for a run"""
+    x = x86sim()
+    root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
+    say("booting %s (%s %s)" % (d["name"], d["platform"], d["os"]))
+    subprocess.run([os.path.join(root, "tools/launcher/target/release/x86sim-aot"), "--device", d["path"], "sim", "start"],
+                   stdout=subprocess.DEVNULL)
+    if subprocess.run([x, "--phone", d["path"], "wait", "home", "900"], stdout=subprocess.DEVNULL).returncode:
+        die("%s did not reach its home screen" % d["name"], 70)
 
 
 def phone_of(a):
@@ -1304,8 +1395,17 @@ def main(argv):
         return show_build_settings(a)
     if "-showdestinations" in a.flags:
         sdk = sdk_of(a)
-        print(f"\n\tAvailable destinations for the \"{a.opts.get('-scheme', '')}\" scheme:")
-        print(f"\t\t{{ platform:{GENERIC[sdk].split('=', 1)[1]}, id:generic, name:Any {GENERIC[sdk].split('=', 1)[1]} Device }}")
+        # as Xcode 27.2: the placeholders, then every simulator (here: the x86Sim devices), by name
+        print("Command line invocation:\n    %s %s\n" % (XCODEBUILD_PATH, " ".join(invocation_arg(x) for x in argv)))
+        print(f"\n\n\tDestinations compatible with the \"{a.opts.get('-scheme', '')}\" scheme:")
+        for plat, ph in (("iOS", "DVTiPhonePlaceholder-iphoneos"), ("iOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-iphonesimulator"),
+                         ("tvOS", "DVTiOSDevicePlaceholder-appletvos"), ("tvOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-appletvsimulator"),
+                         ("visionOS", "DVTiOSDevicePlaceholder-xros"), ("visionOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-xrsimulator"),
+                         ("watchOS", "DVTiOSDevicePlaceholder-watchos"), ("watchOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-watchsimulator")):
+            print("\t\t{ platform:%s, id:dvtdevice-%s:placeholder, name:Any %s Device }" % (plat, ph, plat))
+        for d in sorted(x86sim_devices(), key=lambda d: d["name"]):
+            print("\t\t" + destination_line(d))
+        print()
         return 0
     actions = a.actions or ["build"]
     if "-quiet" not in a.flags:
