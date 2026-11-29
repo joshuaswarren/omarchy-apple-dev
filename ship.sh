@@ -77,6 +77,8 @@ fi
 # actool's --platform: the app's own platform (the iOS car schema either way)
 platform=iphoneos
 [ "$simulator" = 1 ] && platform=iphonesimulator
+# TRIPLE builds for another platform: the icon step reads it from the built app
+[ -n "${TRIPLE:-}" ] && platform=
 if [ "$upload" = 1 ]; then
   : "${ASC_KEY_ID:?--upload needs ASC_KEY_ID}" "${ASC_ISSUER_ID:?--upload needs ASC_ISSUER_ID}"
   : "${ASC_KEY_PATH:?--upload needs ASC_KEY_PATH (the .p8 file)}"
