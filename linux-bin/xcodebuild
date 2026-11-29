@@ -321,6 +321,8 @@ PLAN_EXTRA_OPTIONS = ("codeCoverage", "testExecutionOrdering", "testRepetitionMo
                       "mainThreadCheckerEnabled")   # (the Main Thread Checker is not loaded here: nothing to write)
 # testRepetitionMode -> XCTRepetitionMode (XCTestConfiguration's: 1 until failure, 2 retry on failure, 3 fixed)
 PLAN_REPETITION = {"untilFailure": 1, "retryOnFailure": 2, "fixedIterations": 3}
+# a plan target's Swift Testing tag options (sweetpad: "unsupported test-plan target option") -> the .xctestrun's keys
+PLAN_TARGET_TAGS = {"selectedTags": "OnlyTestingTags", "skippedTags": "SkipTestingTags"}
 
 
 def plan_options(a):
@@ -334,8 +336,12 @@ def plan_options(a):
             # each configuration's own options over the defaults (a configuration's codeCoverage, order, ...)
             a._plan_configs = {c.get("name"): dict(a._plan_options, **(c.get("options") or {}))
                                for c in plan.get("configurations") or []}
+            # each target's Swift Testing tags (selectedTags / skippedTags: {"tags": [...]})
+            a._plan_tags = {(x.get("target") or {}).get("name"): {k: (x.get(k) or {}).get("tags") or []
+                                                                 for k in PLAN_TARGET_TAGS if k in x}
+                            for x in plan.get("testTargets") or []}
         except (OSError, TypeError, ValueError):
-            a._plan_options, a._plan_configs = None, {}
+            a._plan_options, a._plan_configs, a._plan_tags = None, {}, {}
     return a._plan_options
 
 
@@ -344,7 +350,8 @@ def plan_any_extra(a):
     base = plan_options(a)
     if base is None:
         return False
-    return any(k in o for o in [base] + list(getattr(a, "_plan_configs", {}).values()) for k in PLAN_EXTRA_OPTIONS)
+    return any(k in o for o in [base] + list(getattr(a, "_plan_configs", {}).values()) for k in PLAN_EXTRA_OPTIONS) \
+        or any(getattr(a, "_plan_tags", {}).values())
 
 
 class plan_for_sweetpad:
@@ -362,6 +369,9 @@ class plan_for_sweetpad:
             for o in [d.get("defaultOptions") or {}] + [c.get("options") or {} for c in d.get("configurations") or []]:
                 for k in PLAN_EXTRA_OPTIONS:
                     o.pop(k, None)
+            for x in d.get("testTargets") or []:
+                for k in PLAN_TARGET_TAGS:
+                    x.pop(k, None)
             tmp = self.path + ".x86sim-tmp"
             with open(tmp, "w") as f:
                 json.dump(d, f, indent=2)
@@ -391,6 +401,9 @@ def plan_extras(a, xctestrun):
     for c in d.get("TestConfigurations") or []:
         opts = a._plan_configs.get(c.get("Name")) or plan_options(a) or {}   # (the configuration's own over the plan's)
         for t in c.get("TestTargets") or []:
+            for k, v in (a._plan_tags.get(t.get("BlueprintName")) or {}).items():
+                if v:
+                    t[PLAN_TARGET_TAGS[k]] = {"Tags": v}
             if opts.get("testExecutionOrdering"):
                 t["TestExecutionOrdering"] = opts["testExecutionOrdering"]
             if opts.get("uiTestingScreenshotsLifetime"):   # (Xcode's names: the same values)
