@@ -11,13 +11,17 @@ for tests, onto an x86Sim phone (`x86sim test`).
 
 What differs from the Mac:
   - -destination picks the SDK (Simulator or device, iOS / tvOS / watchOS / visionOS); builds are "generic" builds
-    for it. For test, a simulator destination's name= (or id=, or $XCODEBUILD_PHONE) names the x86Sim phone the tests
-    run on; the phone must be running (x86sim start).
+    for it. For test, the x86Sim devices are the simulators (-showdestinations lists them): a destination's name= is a
+    device's name or, as Apple's simulators are named after their model, its model ("iPhone 17 Pro"); id= its UDID
+    (or folder / name); OS= its version or latest; a device that is off is booted, as Xcode boots a simulator
+    ($XCODEBUILD_PHONE: a device to use first).
   - a deployment target below what the SDK supports is an error (in Xcode 27 too): when every target of the project is
     below, the build is retried with the SDK's minimum and says so, so old projects build without edits.
     XCODEBUILD_STRICT=1 stops there as Xcode does.
   - App Intents metadata: when the Linux App Intents processor refuses a construct it does not handle yet, the build is
     retried with LM_SKIP_METADATA_EXTRACTION=YES (said, not silent): the app runs, its App Shortcuts are not registered.
+  - X86SIM_RECORD_BASELINES=YES on test / test-without-building is Xcode's "Set Baseline" (a button in Xcode, no
+    flag): the performance tests' averages become the project's baselines for this machine and the device.
   - XCODEBUILD_ENGINE=xcbuild uses the fork's older ninja builder (tools/xcbuild.py) instead; a Swift package
     directory (no project) always does (CocoaPods' Expo scripts build packages that way).
 """
@@ -30,6 +34,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
+import uuid
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 FORK = os.path.dirname(HERE)
@@ -37,12 +43,13 @@ ACTIONS = ("build", "clean", "test", "build-for-testing", "test-without-building
            "installsrc", "docbuild")
 VALUE_OPTS = ("-workspace", "-project", "-scheme", "-target", "-configuration", "-sdk", "-destination", "-arch",
               "-derivedDataPath", "-archivePath", "-exportPath", "-exportOptionsPlist", "-xcconfig", "-resultBundlePath",
-              "-jobs", "-toolchain", "-testPlan", "-only-testing", "-skip-testing", "-xctestrun", "-testProductsPath",
+              "-jobs", "-toolchain", "-testPlan", "-testLanguage", "-testRegion", "-test-enumeration-style", "-test-enumeration-format",
+              "-test-enumeration-output-path", "-only-testing", "-skip-testing", "-xctestrun", "-testProductsPath",
               "-destination-timeout", "-maximum-concurrent-test-simulator-destinations", "-test-timeouts-enabled",
               "-default-test-execution-time-allowance", "-maximum-test-execution-time-allowance", "-scmProvider",
               "-clonedSourcePackagesDirPath", "-packageCachePath", "-resultBundleVersion", "-authenticationKeyPath",
               "-authenticationKeyID", "-authenticationKeyIssuerID", "-runFirstLaunch", "-parallel-testing-worker-count",
-              "-only-test-configuration", "-skip-test-configuration", "-retry-tests-on-failure", "-test-iterations",
+              "-only-test-configuration", "-skip-test-configuration", "-test-iterations", "-test-repetition-relaunch-enabled",
               "-collect-test-diagnostics", "-parallel-testing-enabled", "-enableCodeCoverage", "-enableAddressSanitizer",
               "-enableThreadSanitizer", "-enableUndefinedBehaviorSanitizer", "-resultStreamPath", "-localizationPath",
               "-exportLanguage", "-defaultPackageRegistryURL", "-packageDependencySCMToRegistryTransformation")
@@ -189,12 +196,12 @@ def destination(a):
     return GENERIC[sdk_of(a)]
 
 
-def scheme_coverage(a):
-    """The scheme's TestAction codeCoverageEnabled (Xcode's "Gather coverage"), from its .xcscheme: shared schemes of
-    the project, or of the workspace and the projects it lists"""
+def scheme_text(a):
+    """The scheme's .xcscheme (shared schemes of the project, or of the workspace and the projects it lists, then the
+    user's), its text; None without one"""
     name = a.opts.get("-scheme")
     if not name:
-        return False
+        return None
     kind, path = container(a)
     dirs = [path] if path else []
     for f in project_files(a):
@@ -204,21 +211,288 @@ def scheme_coverage(a):
         for f in glob.glob(os.path.join(d, "xcshareddata", "xcschemes", name + ".xcscheme")) + \
                 glob.glob(os.path.join(d, "xcuserdata", "*.xcuserdatad", "xcschemes", name + ".xcscheme")):
             try:
-                text = open(f, encoding="utf-8").read()
+                return open(f, encoding="utf-8").read()
             except OSError:
                 continue
-            m = re.search(r"<TestAction\b[^>]*>", text, re.S)
-            return bool(m and re.search(r'codeCoverageEnabled\s*=\s*"YES"', m.group(0)))
-    return False
+    return None
+
+
+def scheme_coverage(a):
+    """The scheme's TestAction codeCoverageEnabled (Xcode's "Gather coverage")"""
+    m = re.search(r"<TestAction\b[^>]*>", scheme_text(a) or "", re.S)
+    return bool(m and re.search(r'codeCoverageEnabled\s*=\s*"YES"', m.group(0)))
+
+
+def order_xctestrun(a, path):
+    """The test targets of the .xctestrun in the order Xcode runs them: the scheme's Testables, or a test plan's
+    testTargets (sweetpad writes them sorted by name, so XCTestDemo's logic tests ran before its hosted ones)."""
+    if not path:
+        return
+    try:
+        with open(path, "rb") as f:
+            d = plistlib.load(f)
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return
+    if d.get("TestPlan"):   # a test plan's run: its testTargets' order (Xcode's), from <Name>.xctestplan
+        order = []
+        name = (d["TestPlan"].get("Name") or "") + ".xctestplan"
+        roots = project_dirs(a)
+        for root in roots:
+            hits = glob.glob(os.path.join(root, "**", name), recursive=True)
+            if hits:
+                try:
+                    with open(hits[0]) as f:
+                        order = [x["target"]["name"] for x in json.load(f).get("testTargets") or []]
+                except (OSError, ValueError, KeyError, TypeError):
+                    order = []
+                break
+    else:
+        text = scheme_text(a) or ""
+        m = re.search(r"<Testables>(.*?)</Testables>", text, re.S)
+        order = re.findall(r'BlueprintName\s*=\s*"([^"]+)"', m.group(1)) if m else []
+    if not order:
+        return
+    changed = False
+    for c in d.get("TestConfigurations") or []:
+        ts = c.get("TestTargets") or []
+        new = sorted(ts, key=lambda t: order.index(t.get("BlueprintName")) if t.get("BlueprintName") in order else len(order))
+        if [t.get("BlueprintName") for t in new] != [t.get("BlueprintName") for t in ts]:
+            c["TestTargets"], changed = new, True
+    if changed:
+        with open(path, "wb") as f:
+            plistlib.dump(d, f)
+
+
+def project_dirs(a):
+    """The directories the project files sit in (an .xcodeproj's parent; project_files() gives their pbxproj)"""
+    out = []
+    for p in project_files(a):
+        p = os.path.abspath(p)
+        while p != os.path.dirname(p) and (p.endswith(".pbxproj") or p.endswith(".xcodeproj")):
+            p = os.path.dirname(p)
+        if p not in out:
+            out.append(p)
+    return out or [os.getcwd()]
+
+
+def plan_path(a):
+    """The test plan the run uses: -testPlan NAME, else the scheme's default TestPlanReference; its .xctestplan
+    in the project's directory tree (None without one)"""
+    name = a.opts.get("-testPlan")
+    if not name:
+        m = re.search(r'<TestPlanReference\s+reference\s*=\s*"container:([^"]+?)\.xctestplan"\s+default\s*=\s*"YES"',
+                      scheme_text(a) or "")
+        name = os.path.basename(m.group(1)) if m else None
+    if not name:
+        return None
+    for d in project_dirs(a):
+        hits = glob.glob(os.path.join(d, "**", name + ".xctestplan"), recursive=True)
+        if hits:
+            return hits[0]
+    return None
+
+
+def plan_coverage(a):
+    """(on, target names or None: every product) of the test plan's code coverage (defaultOptions.codeCoverage:
+    true / false, or {"targets": [...]}: on for those targets), None without a plan or coverage"""
+    plan_options(a)
+    ccs = [o.get("codeCoverage") for o in [plan_options(a) or {}] + list(getattr(a, "_plan_configs", {}).values())]
+    cc = next((c for c in ccs if isinstance(c, dict)), None) or next((c for c in ccs if c), None)
+    if isinstance(cc, dict):
+        return True, [t.get("name") for t in cc.get("targets") or [] if t.get("name")] or None
+    return (True, None) if cc else None
+
+
+# -enable<Address|Thread|UndefinedBehavior>Sanitizer YES -> Xcode's build setting, the runtime's name infix
+SANITIZERS = {"-enableAddressSanitizer": ("ENABLE_ADDRESS_SANITIZER", "asan", "AddressSanitizer"),
+              "-enableThreadSanitizer": ("ENABLE_THREAD_SANITIZER", "tsan", "ThreadSanitizer"),
+              "-enableUndefinedBehaviorSanitizer": ("ENABLE_UNDEFINED_BEHAVIOR_SANITIZER", "ubsan", "UndefinedBehaviorSanitizer")}
+SIM_RT = {"iphonesimulator": "iossim", "appletvsimulator": "tvossim", "watchsimulator": "watchossim", "xrsimulator": "xrossim"}
+
+
+def sanitizer_clang():
+    """A clang for Swift Build's sanitizer builds: the toolchain's, with a resource directory that also has the Darwin
+    SDK's clang runtimes (lib/darwin: libclang_rt.*_iossim_dynamic.dylib, ...). Swift Build looks for a sanitizer's
+    library next to the clang it runs (<clang>/../../lib/clang/<version>/lib/darwin), which on Linux has none."""
+    real = shutil.which("clang", path="/usr/lib/swift/usr/bin") or shutil.which("clang")
+    darwin = os.path.join(sdk_bundle(), "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang/lib/darwin")
+    if not real or not os.path.isdir(darwin):
+        return None, None
+    res = subprocess.run([real, "-print-resource-dir"], capture_output=True, text=True).stdout.strip()
+    ver = re.search(r"clang version (\d+(?:\.\d+)*)", subprocess.run([real, "--version"], capture_output=True,
+                                                                       text=True).stdout or "")
+    root = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+                        "omarchy-apple-dev/swiftbuild/sanitizer-clang")
+    rd = os.path.join(root, "usr/lib/clang", os.path.basename(res))
+    os.makedirs(os.path.join(rd, "lib"), exist_ok=True)
+    os.makedirs(os.path.join(root, "usr/bin"), exist_ok=True)
+    for e in os.listdir(res):   # the toolchain's own (headers, Linux runtimes) ...
+        if e != "lib" and not os.path.lexists(os.path.join(rd, e)):
+            os.symlink(os.path.join(res, e), os.path.join(rd, e))
+    for e in os.listdir(os.path.join(res, "lib")) + ["darwin"]:   # ... and the SDK's Darwin runtimes
+        dst = os.path.join(rd, "lib", e)
+        if not os.path.lexists(dst):
+            os.symlink(darwin if e == "darwin" else os.path.join(res, "lib", e), dst)
+    if ver and ver.group(1) != os.path.basename(res) and not os.path.lexists(os.path.join(root, "usr/lib/clang", ver.group(1))):
+        os.symlink(os.path.basename(res), os.path.join(root, "usr/lib/clang", ver.group(1)))   # (its full version)
+    for t in ("clang", "clang++"):
+        w = os.path.join(root, "usr/bin", t)
+        with open(w, "w") as f:
+            f.write('#!/bin/sh\nexec "%s" -resource-dir "%s" "$@"\n' % (os.path.join(os.path.dirname(real), t), rd))
+        os.chmod(w, 0o755)
+    return os.path.join(root, "usr/bin/clang"), os.path.join(rd, "lib/darwin")
+
+
+def sanitizer_settings(a, out):
+    """Xcode's sanitizer options as build settings. UndefinedBehaviorSanitizer runs as on a Mac (its runtime from
+    the Darwin SDK, linked and copied into the products; x86sim test inserts it into the test process). Address- and
+    ThreadSanitizer start but their shadow memory does not map under x86Sim's translator yet: refused here"""
+    on = [v for k, v in SANITIZERS.items() if (a.opts.get(k) or "").upper() == "YES"]
+    on += [v for v in SANITIZERS.values() if any(x == v[0] + "=YES" for x in out) and v not in on]
+    if not on:
+        return []
+    bad = [v[2] for v in on if v[1] != "ubsan"]
+    if bad:
+        die("%s: its runtime starts but its shadow memory does not map under x86Sim's translator yet "
+            "(-enableUndefinedBehaviorSanitizer YES works)" % " and ".join(bad), 65)
+    cc, darwin = sanitizer_clang()
+    if not cc:
+        die("UndefinedBehaviorSanitizer needs the Darwin SDK's clang runtimes (lib/darwin in its toolchain): "
+            "x86sim dev setup sdk --xip Xcode.xip", 65)
+    rt = os.path.join(darwin, "libclang_rt.ubsan_%s_dynamic.dylib" % SIM_RT.get(sdk_of(a), "iossim"))
+    return ["ENABLE_UNDEFINED_BEHAVIOR_SANITIZER=YES", "CC=" + cc, "OTHER_LDFLAGS=$(inherited) -Wl," + rt]
 
 
 def coverage_on(a):
-    """-enableCodeCoverage YES / NO, else what the scheme says (xcodebuild test follows the scheme)"""
+    """-enableCodeCoverage YES / NO, else what the test plan or the scheme says (xcodebuild test follows them)"""
     v = a.opts.get("-enableCodeCoverage")
     if v is not None:
         return v.upper() in ("YES", "TRUE", "1")
     return bool(a.actions and any(x in ("test", "build-for-testing", "test-without-building") for x in a.actions)
-                and scheme_coverage(a))
+                and (scheme_coverage(a) or plan_coverage(a)))
+
+
+# test-plan options sweetpad's .xctestrun generator refuses ("the test plan collects code coverage, which a generated
+# .xctestrun doesn't", "unsupported test-plan option 'maximumTestRepetitions'"): the plan goes to it without them, and
+# plan_extras() writes what Xcode 27.2 writes for them (CodeCoverageBuildableInfos, TestExecutionOrdering,
+# TestRepetitionPolicy)
+PLAN_EXTRA_OPTIONS = ("codeCoverage", "testExecutionOrdering", "testRepetitionMode", "maximumTestRepetitions",
+                      "uiTestingScreenshotsLifetime", "userAttachmentLifetime",
+                      "mainThreadCheckerEnabled")   # (the Main Thread Checker is not loaded here: nothing to write)
+# testRepetitionMode -> XCTRepetitionMode (XCTestConfiguration's: 1 until failure, 2 retry on failure, 3 fixed)
+PLAN_REPETITION = {"untilFailure": 1, "retryOnFailure": 2, "fixedIterations": 3}
+# a plan target's Swift Testing tag options (sweetpad: "unsupported test-plan target option") -> the .xctestrun's keys
+PLAN_TARGET_TAGS = {"selectedTags": "OnlyTestingTags", "skippedTags": "SkipTestingTags"}
+
+
+def plan_options(a):
+    """The test plan's defaultOptions (None without a plan), read once: plan_for_sweetpad() swaps the file during
+    the build, whose settings (code coverage) still follow the plan"""
+    if not hasattr(a, "_plan_options"):
+        try:
+            with open(plan_path(a)) as f:
+                plan = json.load(f)
+            a._plan_options = plan.get("defaultOptions") or {}
+            # each configuration's own options over the defaults (a configuration's codeCoverage, order, ...)
+            a._plan_configs = {c.get("name"): dict(a._plan_options, **(c.get("options") or {}))
+                               for c in plan.get("configurations") or []}
+            # each target's Swift Testing tags (selectedTags / skippedTags: {"tags": [...]})
+            a._plan_tags = {(x.get("target") or {}).get("name"): {k: (x.get(k) or {}).get("tags") or []
+                                                                 for k in PLAN_TARGET_TAGS if k in x}
+                            for x in plan.get("testTargets") or []}
+        except (OSError, TypeError, ValueError):
+            a._plan_options, a._plan_configs, a._plan_tags = None, {}, {}
+    return a._plan_options
+
+
+def plan_any_extra(a):
+    """the plan, or one of its configurations, sets an option sweetpad refuses (PLAN_EXTRA_OPTIONS)"""
+    base = plan_options(a)
+    if base is None:
+        return False
+    return any(k in o for o in [base] + list(getattr(a, "_plan_configs", {}).values()) for k in PLAN_EXTRA_OPTIONS) \
+        or any(getattr(a, "_plan_tags", {}).values())
+
+
+class plan_for_sweetpad:
+    """While Swift Build (sweetpad) writes a test plan's .xctestrun: the plan without the options it refuses
+    (PLAN_EXTRA_OPTIONS); the file is put back after"""
+    def __init__(self, a):
+        self.path = plan_path(a) if plan_any_extra(a) else None
+        self.orig = None
+
+    def __enter__(self):
+        if self.path:
+            with open(self.path, "rb") as f:
+                self.orig = f.read()
+            d = json.loads(self.orig)
+            for o in [d.get("defaultOptions") or {}] + [c.get("options") or {} for c in d.get("configurations") or []]:
+                for k in PLAN_EXTRA_OPTIONS:
+                    o.pop(k, None)
+            for x in d.get("testTargets") or []:
+                for k in PLAN_TARGET_TAGS:
+                    x.pop(k, None)
+            tmp = self.path + ".x86sim-tmp"
+            with open(tmp, "w") as f:
+                json.dump(d, f, indent=2)
+            os.replace(tmp, self.path)
+        return self
+
+    def __exit__(self, *exc):
+        if self.orig is not None:
+            tmp = self.path + ".x86sim-tmp"
+            with open(tmp, "wb") as f:
+                f.write(self.orig)
+            os.replace(tmp, self.path)
+
+
+def plan_extras(a, xctestrun):
+    """What Xcode writes into a test plan's .xctestrun for the options sweetpad refuses: CodeCoverageBuildableInfos
+    (each product, IncludeInReport for the plan's coverage targets or, without targets, every one), each target's
+    TestExecutionOrdering ("random") and TestRepetitionPolicy (XCTRepetitionMode, XCTMaximumIterations,
+    XCTRepeatInNewRunnerProcess)"""
+    if not xctestrun or not plan_any_extra(a):
+        return
+    try:
+        with open(xctestrun, "rb") as f:
+            d = plistlib.load(f)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return
+    for c in d.get("TestConfigurations") or []:
+        opts = a._plan_configs.get(c.get("Name")) or plan_options(a) or {}   # (the configuration's own over the plan's)
+        for t in c.get("TestTargets") or []:
+            for k, v in (a._plan_tags.get(t.get("BlueprintName")) or {}).items():
+                if v:
+                    t[PLAN_TARGET_TAGS[k]] = {"Tags": v}
+            if opts.get("testExecutionOrdering"):
+                t["TestExecutionOrdering"] = opts["testExecutionOrdering"]
+            if opts.get("uiTestingScreenshotsLifetime"):   # (Xcode's names: the same values)
+                t["SystemAttachmentLifetime"] = opts["uiTestingScreenshotsLifetime"]
+            if opts.get("userAttachmentLifetime"):
+                t["UserAttachmentLifetime"] = opts["userAttachmentLifetime"]
+            mode = PLAN_REPETITION.get(opts.get("testRepetitionMode"))
+            if mode:
+                t["TestRepetitionPolicy"] = {"XCTMaximumIterations": int(opts.get("maximumTestRepetitions") or 3),
+                                             "XCTRepeatInNewRunnerProcess": False, "XCTRepetitionMode": mode}
+    pc = plan_coverage(a)
+    if not pc:
+        with open(xctestrun, "wb") as f:
+            plistlib.dump(d, f)
+        return
+    root = os.path.dirname(os.path.abspath(xctestrun))
+    targets = pc[1]
+    infos = []
+    for prod in sorted(glob.glob(os.path.join(root, "*", "*.app")) + glob.glob(os.path.join(root, "*", "*.xctest")) +
+                       glob.glob(os.path.join(root, "*", "*.app", "PlugIns", "*.xctest"))):
+        name = os.path.basename(prod)
+        if name.endswith("-Runner.app"):
+            continue
+        infos.append({"Name": name, "IncludeInReport": targets is None or os.path.splitext(name)[0] in targets,
+                      "IsStatic": False, "Architectures": ["arm64"],
+                      "ProductPaths": ["__TESTROOT__/%s/%s" % (os.path.relpath(prod, root), os.path.splitext(name)[0])]})
+    d["CodeCoverageBuildableInfos"] = infos
+    with open(xctestrun, "wb") as f:
+        plistlib.dump(d, f)
 
 
 def passthrough_settings(a):
@@ -226,6 +500,7 @@ def passthrough_settings(a):
     # code coverage, as Xcode builds for it: instrumented Swift / C code (Swift Build's CLANG_COVERAGE_MAPPING)
     if coverage_on(a) and not any(x.startswith("CLANG_COVERAGE_MAPPING=") for x in out):
         out.append("CLANG_COVERAGE_MAPPING=YES")
+    out += sanitizer_settings(a, out)
     # x86Sim phones are arm64: a generic simulator build would also make an x86_64 slice nobody runs
     if sdk_of(a).endswith("simulator") and not any(x.startswith("ARCHS=") or x.startswith("ARCHS[") for x in out):
         out.append("ARCHS=arm64")
@@ -246,6 +521,9 @@ def passthrough_settings(a):
         out += ["-xcconfig", os.environ["XCODE_XCCONFIG_FILE"]]  # as xcodebuild reads it (Carthage users set it)
     if a.opts.get("-derivedDataPath"):
         out += ["-derivedDataPath", a.opts["-derivedDataPath"]]
+    if a.opts.get("-testPlan") and any(x in ("test", "build-for-testing") for x in a.actions):
+        # Swift Build writes that plan's .xctestrun (not the scheme's default plan's)
+        out += ["-testPlan", a.opts["-testPlan"]]
     return out
 
 
@@ -270,32 +548,42 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
     p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=build_env())
     result = None
     diags = []
+    LAST_BUILD.update(started=time.time(), diagnostics=[], ended=None)
+    def show(x):
+        if HELD is not None:   # the build's own lines, held back: Xcode's log is printed instead (build_console())
+            HELD.append(x)
+        else:
+            print(x, flush=True)
     for line in p.stdout:
         line = line.rstrip("\n")
         try:
             ev = json.loads(line)
         except ValueError:
             if stream:
-                print(line, flush=True)
+                show(line)
             continue
         e = ev.get("event")
         if e == "output" and stream and "-quiet" not in a.flags:
-            print(ev.get("line") or ev.get("text") or ev.get("data") or "", flush=True)
+            show(ev.get("line") or ev.get("text") or ev.get("data") or "")
         elif e == "scheme_action_output" and stream:
-            print(f"{ev.get('title', 'scheme action')}: {ev.get('message', '')}", flush=True)
+            show(f"{ev.get('title', 'scheme action')}: {ev.get('message', '')}")
         elif e == "task" and stream and "-quiet" not in a.flags:
-            print(f"{ev.get('kind', 'task')} {ev.get('name', '')}".rstrip(), flush=True)
+            show(f"{ev.get('kind', 'task')} {ev.get('name', '')}".rstrip())
         elif e == "diagnostic":
+            LAST_BUILD["diagnostics"].append(dict(ev, time=time.time()))   # when (the issue's Timestamp)
             msg = f"{ev.get('severity', 'note')}: {ev.get('message', '')}"
             loc = ev.get("location")
             if isinstance(loc, dict) and loc.get("path"):
                 msg = f"{loc['path']}:{loc.get('line', 0)}:{loc.get('column', 0)}: " + msg
+            elif isinstance(loc, str) and loc:   # sweetpad: "path:line:column"
+                msg = f"{loc}: " + msg
             diags.append(msg)
             if stream:
-                print(msg, flush=True)
+                show(msg)
         elif e == "result":
             result = ev
     p.wait()
+    LAST_BUILD["ended"] = time.time()
     ok = bool(result and result.get("ok")) and p.returncode == 0
     if result and not ok:
         err = result.get("error") or {}
@@ -353,6 +641,10 @@ def deployment_retry(a, diags):
 
 
 LAST_DIAGS = [""]
+# while set, the build's own output lines are kept here instead of printed (build_console() prints Xcode's)
+HELD = None
+# the last sweetpad build: its wall-clock start and end, sweetpad's diagnostic events (the result bundle's build log)
+LAST_BUILD = {"started": None, "ended": None, "diagnostics": []}
 
 
 def build_with_retries(cmd, a, before=None):
@@ -525,16 +817,108 @@ def x86sim():
     return None
 
 
+SIM_OS = {"iOS": "iOS Simulator", "tvOS": "tvOS Simulator", "watchOS": "watchOS Simulator", "visionOS": "visionOS Simulator"}
+
+
+def x86sim_devices():
+    """The x86Sim devices as Xcode's simulators: [{name, model, platform ("iOS Simulator"), os ("27.2"), udid,
+    path, running}] (x86sim-aot sim status; the UDID is the one result bundles give the device)"""
+    x = x86sim()
+    if not x:
+        return []
+    root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
+    aot = os.path.join(root, "tools/launcher/target/release/x86sim-aot")
+    try:
+        r = subprocess.run([aot, "--json", "sim", "status"], capture_output=True, text=True, timeout=60)
+        rows = json.loads(r.stdout or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    out = []
+    for d in rows:
+        osname, _, ver = (d.get("ios") or "").partition(" ")
+        if osname not in SIM_OS or not d.get("installed", True) or (d.get("id") or "").endswith("-template"):
+            continue   # (a device pool's template is the pool's, not a destination)
+        out.append({"name": d.get("name"), "model": d.get("model"), "platform": SIM_OS[osname], "os": ver,
+                    "udid": str(uuid.uuid5(uuid.NAMESPACE_URL, os.path.abspath(d["path"]))).upper(),
+                    "path": d["path"], "id": d.get("id"), "running": d.get("state") not in (None, "off")})
+    return out
+
+
+def destination_line(d):
+    return "{ platform:%s, arch:arm64, id:%s, OS:%s, name:%s }" % (d["platform"], d["udid"], d["os"], d["name"])
+
+
+def version_key(v):
+    return [int(x) if x.isdigit() else 0 for x in re.split(r"[.]", v or "0")]
+
+
+def match_destination(kv, devs):
+    """The device a simulator destination names, as Xcode matches it: platform, OS (a version, or latest), id (the
+    UDID; here also the device's folder or name), name (the device's name; here, as Apple's simulators are named after
+    their model, also a model name): a running one first. None when none matches."""
+    c = [d for d in devs if not kv.get("platform") or d["platform"] == kv["platform"]]
+    want = kv.get("OS")
+    if want and want != "latest":
+        c = [d for d in c if d["os"] == want or d["os"].startswith(want + ".")]
+    elif c:
+        top = max(version_key(d["os"]) for d in c)
+        c = [d for d in c if version_key(d["os"]) == top]
+    if kv.get("id"):
+        i = kv["id"]
+        c = [d for d in c if i.upper() == d["udid"] or i in (d["id"], d["name"], d["path"])]
+    if kv.get("name"):
+        c = [d for d in c if d["name"] == kv["name"]] or [d for d in c if d["model"] == kv["name"]]
+    c.sort(key=lambda d: not d["running"])
+    return c[0] if c else None
+
+
+def phones_of(a, boot=True):
+    """the x86Sim devices the destinations name, in order ($XCODEBUILD_PHONE first), as Xcode finds its simulators
+    (match_destination): a device that is off is booted, as Xcode boots a simulator; none matching is xcodebuild's
+    error (exit 70)"""
+    out = [os.environ["XCODEBUILD_PHONE"]] if os.environ.get("XCODEBUILD_PHONE") else []
+    devs = None
+    for dest in a.destinations:
+        kv = dict(x.split("=", 1) for x in dest.split(",") if "=" in x)
+        if dest.startswith("generic/") or not (kv.get("name") or kv.get("id")):
+            continue
+        devs = x86sim_devices() if devs is None else devs
+        d = match_destination(kv, devs)
+        if not d:
+            spec = dict(kv)
+            if "id" not in spec:
+                spec.setdefault("OS", "latest")
+            print("xcodebuild: error: Unable to find a device matching the provided destination specifier:\n\t\t{ %s }\n\n"
+                  "\tThe requested device could not be found because no available devices matched the request.\n\n"
+                  "\tDestinations compatible with the \"%s\" scheme:\n%s" % (
+                      ", ".join("%s:%s" % (k, spec[k]) for k in ("platform", "id", "OS", "name") if k in spec),
+                      a.opts.get("-scheme") or (xctestrun_scheme(a.opts["-xctestrun"]) if a.opts.get("-xctestrun") else "")
+                      or "", "".join("\t\t%s\n" % destination_line(x)
+                                                        for x in sorted(devs, key=lambda x: x["name"]))),
+                  file=sys.stderr)
+            sys.exit(70)
+        if boot and not d["running"]:
+            boot_device(d)
+            d["running"] = True
+        if d["path"] not in out:
+            out.append(d["path"])
+    return out
+
+
+def boot_device(d):
+    """Start an x86Sim device that is off and wait for its home screen, as Xcode boots a simulator for a run"""
+    x = x86sim()
+    root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
+    say("booting %s (%s %s)" % (d["name"], d["platform"], d["os"]))
+    subprocess.run([os.path.join(root, "tools/launcher/target/release/x86sim-aot"), "--device", d["path"], "sim", "start"],
+                   stdout=subprocess.DEVNULL)
+    if subprocess.run([x, "--phone", d["path"], "wait", "home", "900"], stdout=subprocess.DEVNULL).returncode:
+        die("%s did not reach its home screen" % d["name"], 70)
+
+
 def phone_of(a):
-    if os.environ.get("XCODEBUILD_PHONE"):
-        return os.environ["XCODEBUILD_PHONE"]
-    for d in a.destinations:
-        kv = dict(x.split("=", 1) for x in d.split(",") if "=" in x)
-        if kv.get("name"):
-            return kv["name"]
-        if kv.get("id"):
-            return kv["id"]
-    return None
+    p = phones_of(a)
+    return p[0] if p else None
 
 
 def newest_xctestrun(a):
@@ -546,7 +930,9 @@ def newest_xctestrun(a):
         name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
         roots = glob.glob(os.path.expanduser(f"~/Library/Developer/Xcode/DerivedData/{name}-*"))
     runs = [r for root in roots for r in glob.glob(os.path.join(root, "Build/Products/*.xctestrun"))]
-    return max(runs, key=os.path.getmtime) if runs else None
+    scheme = a.opts.get("-scheme")
+    mine = [r for r in runs if scheme and re.match(re.escape(scheme) + r"[-_]", os.path.basename(r))]
+    return max(mine or runs, key=os.path.getmtime) if runs else None
 
 
 def sweetpad_settings(a, target=None):
@@ -658,8 +1044,28 @@ def write_xctestrun(a):
 def test(a, run=True, build=True):
     """build-for-testing (sweetpad test build: the .xctestrun), then the tests on an x86Sim phone"""
     xctestrun = a.opts.get("-xctestrun")
+    rb = a.opts.get("-resultBundlePath", "").rstrip("/") or None
+    if rb and os.path.exists(rb):
+        die(f"{rb} already exists (xcodebuild refuses to write over a result bundle too)", 65)
+    build_log = None
+    if rb and a.opts.get("-resultBundlePath") and "-quiet" not in a.flags:
+        print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
     if build:
-        ok, data = build_with_retries(["test", "build"], a)
+        with plan_for_sweetpad(a):
+            ok, data, build_log = logged_build(["test", "build"], a, rb, keep=run)
+        if not ok and not rb and a.opts.get("-derivedDataPath") and run:
+            rb = default_result_bundle(a, a.opts["-derivedDataPath"], None)
+            build_log = write_build_log(a, ok, None, rb + ".x86sim")
+        if not ok and rb and build_log:
+            # Xcode writes the bundle of a test action whose build failed: the build's log and errors, testing
+            # cancelled (x86sim test --build-log without running anything)
+            x = x86sim()
+            if x:
+                subprocess.run([x, "test", "--build-log", build_log, "--result-bundle", rb,
+                                "--out", rb + ".x86sim", "--quiet"])
+        if not ok and run and "-quiet" not in a.flags:
+            failed_test_build(a, rb, build_log)
+            return 65
         if not ok:
             # UI-test targets are copies of Xcode's XCTRunner.app: SDKs built before install-toolchain.sh kept it lack it
             plat = SIM_PLATFORM_DIR.get(sdk_of(a))
@@ -676,39 +1082,286 @@ def test(a, run=True, build=True):
             if xctestrun:
                 data.pop("xctestrunNote", None)
         xctestrun = xctestrun or newest_xctestrun(a)
+        if xctestrun and plan_any_extra(a):
+            data.pop("xctestrunNote", None)   # (sweetpad's refusal of those options: handled here)
+        order_xctestrun(a, xctestrun)
+        plan_extras(a, xctestrun)
         if data.get("xctestrunNote"):
             say(data["xctestrunNote"])
         if not run:
             print("** TEST BUILD SUCCEEDED **")
             return 0
+    if not xctestrun and not build:   # test-without-building -scheme: the scheme's from its build-for-testing, as Xcode
+        xctestrun = newest_xctestrun(a)
     if not xctestrun:
-        die("no .xctestrun to run (build-for-testing made none)")
+        die("no .xctestrun to run (build-for-testing made none)" if build else
+            "no .xctestrun for the scheme (run build-for-testing first, or give -xctestrun)")
     x = x86sim()
     if not x:
         die("tests run on an x86Sim phone: x86sim is not on PATH (set X86SIM or X86SIM_ROOT)")
-    phone = phone_of(a)
-    cmd = [x, "test"] + ([phone] if phone else []) + ["--xctestrun", xctestrun]
+    phones = phones_of(a)
+    try:
+        return run_x86sim_test(a, x, phones, ["--xctestrun", xctestrun], build, build_log, rb, xctestrun)
+    finally:   # (a build log written for this run's default bundle: x86sim test has read it)
+        if build_log and not a.opts.get("-resultBundlePath") and "/xcodebuild-%d.x86sim/" % os.getpid() in build_log:
+            shutil.rmtree(os.path.dirname(build_log), ignore_errors=True)
+
+
+def run_x86sim_test(a, x, phones, source, build, build_log, rb, xctestrun):
+    """x86sim test with xcodebuild's test options (source: --xctestrun F or --spm DIR), its exit status as
+    xcodebuild's"""
+    cmd = [x, "test"] + phones[:1] + source
+    for p in phones[1:]:   # several -destination: the devices at once, one result bundle (an action each)
+        cmd += ["--also-on", p]
+    if a.opts.get("-parallel-testing-enabled"):   # Xcode's parallel test workers
+        cmd.append("--parallel-testing=%s" % a.opts["-parallel-testing-enabled"].upper())
+    if a.opts.get("-parallel-testing-worker-count"):
+        cmd += ["--parallel-workers", a.opts["-parallel-testing-worker-count"]]
+    if "-disable-concurrent-destination-testing" in a.flags:
+        cmd.append("--serial-destinations")
+    if a.opts.get("-maximum-concurrent-test-simulator-destinations"):
+        cmd += ["--max-concurrent-destinations", a.opts["-maximum-concurrent-test-simulator-destinations"]]
     for t in a.only_testing:
         cmd += ["--only-testing", t]
     for t in a.skip_testing:
         cmd += ["--skip-testing", t]
+    if "-verbose" in a.flags:
+        cmd.append("--verbose")
+    # a test plan's configurations (each runs, as xcodebuild runs them)
+    for o in ("-only-test-configuration", "-skip-test-configuration"):
+        if a.opts.get(o):
+            cmd += ["-" + o, a.opts[o]]
+    # repetitions and time limits, as xcodebuild hands them to XCTest
+    if a.opts.get("-collect-test-diagnostics"):   # on-failure (Xcode's default) / never: the failure's diagnostics
+        cmd += ["--collect-test-diagnostics", a.opts["-collect-test-diagnostics"]]
+    # -enumerate-tests: the tests the run would run, listed (x86sim test --enumerate-tests), none run
+    if "-enumerate-tests" in a.flags:
+        cmd.append("--enumerate-tests")
+        for o, f in (("-test-enumeration-style", "--enumeration-style"), ("-test-enumeration-format", "--enumeration-format"),
+                     ("-test-enumeration-output-path", "--enumeration-output")):
+            if a.opts.get(o):
+                v = a.opts[o]
+                cmd += [f, os.path.abspath(v) if o.endswith("-path") and v != "-" else v]
+    # -testLanguage / -testRegion: Xcode applies them to a scheme's run, not to an -xctestrun given on the command line
+    if not a.opts.get("-xctestrun"):
+        if a.opts.get("-testLanguage"):
+            cmd += ["--test-language", a.opts["-testLanguage"]]
+        if a.opts.get("-testRegion"):
+            cmd += ["--test-region", a.opts["-testRegion"]]
+    if a.opts.get("-test-iterations"):
+        cmd += ["--test-iterations", a.opts["-test-iterations"]]
+    if "-retry-tests-on-failure" in a.flags:
+        cmd.append("--retry-tests-on-failure")
+    if "-run-tests-until-failure" in a.flags:
+        cmd.append("--run-tests-until-failure")
+    if (a.opts.get("-test-repetition-relaunch-enabled") or "").upper() == "YES":
+        cmd.append("--test-repetition-relaunch")   # each repetition a new test process
+    for o in ("-test-timeouts-enabled", "-default-test-execution-time-allowance", "-maximum-test-execution-time-allowance"):
+        if a.opts.get(o):
+            cmd += ["-" + o, a.opts[o]]
     if coverage_on(a):
         cmd.append("--coverage")
-    if a.opts.get("-resultBundlePath"):
+    # Xcode's "Set Baseline" (the test report's button; xcodebuild has no flag for it): X86SIM_RECORD_BASELINES=YES
+    # sets the performance tests' baselines from this run, into the project's xcshareddata/xcbaselines
+    if (os.environ.get("X86SIM_RECORD_BASELINES") or "").upper() in ("YES", "1", "TRUE"):
+        cmd.append("--record-baselines")
+        if a.opts.get("-project"):
+            cmd += ["--baselines-project", os.path.abspath(a.opts["-project"])]
+    if build_log:
+        cmd += ["--build-log", build_log]   # the result bundle's build action: its log and issues
+    elif build:
+        cmd.append("--built")   # the result bundle's build action: succeeded (test-without-building: not requested)
+    # xcodebuild's closing lines (the bundle, "Failing tests:", ** TEST [EXECUTE ]SUCCEEDED / FAILED **)
+    cmd += ["--xcodebuild", "test" if build else "test-without-building"]
+    if not rb:
+        # without -resultBundlePath xcodebuild writes one in the derived data: Logs/Test/Test-<Scheme>-<time>.xcresult
+        derived = a.opts.get("-derivedDataPath") or (os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(xctestrun)), "..", ".."))
+                                                     if xctestrun else os.path.join(os.getcwd(), ".build"))
+        rb = default_result_bundle(a, derived, xctestrun)
+    if rb:
         # an Xcode result bundle, as xcodebuild writes it (xcresulttool / xccov / CI tools read it); x86sim test's own
         # output (logs, junit.xml, results.json, coverage/) next to it in <bundle>.x86sim/
-        rb = a.opts["-resultBundlePath"].rstrip("/")
-        if os.path.exists(rb):
-            die(f"{rb} already exists (xcodebuild refuses to write over a result bundle too)", 65)
         side = rb + ".x86sim"
         cmd += ["--result-bundle", rb, "--out", side, "--junit", os.path.join(side, "junit.xml"),
                 "--json", os.path.join(side, "results.json")]
-    say("run: " + " ".join(shlex.quote(c) for c in cmd))
+    if "-verbose" in a.flags:
+        say("run: " + " ".join(shlex.quote(c) for c in cmd))
     r = subprocess.run(cmd)
+    if r.returncode == 70:   # xcodebuild's refusal (an -only-testing of no test target): its error line said it
+        return 70
     # x86sim test's report ends with xcodebuild's closing line (exit 0 / 1); say it only when it stopped before one
     if r.returncode not in (0, 1):
-        print("** TEST FAILED **")
+        print("** TEST %sFAILED **" % ("" if build else "EXECUTE "))
     return 0 if r.returncode == 0 else 65
+
+
+
+def package_test(a, argv):
+    """xcodebuild test / test-without-building / build-for-testing in a Swift package's directory, as on a Mac:
+    "Resolve Package Graph" / "Resolved source packages:", then the package's tests on the phone (x86sim test --spm:
+    SwiftPM builds them for its simulator; build-for-testing only builds)"""
+    if "-quiet" not in a.flags:
+        print("Command line invocation:\n    %s %s\n" % (XCODEBUILD_PATH, " ".join(invocation_arg(x) for x in argv)),
+              flush=True)
+    m = re.search(r'Package\s*\(\s*name\s*:\s*"([^"]+)"', open("Package.swift", encoding="utf-8").read())
+    name = m.group(1) if m else os.path.basename(os.getcwd())
+    if "-quiet" not in a.flags:
+        print("Resolve Package Graph\n\n\nResolved source packages:\n  %s: %s\n" % (name, os.getcwd()), flush=True)
+    x = x86sim()
+    if not x:
+        die("tests run on an x86Sim phone: x86sim is not on PATH (set X86SIM or X86SIM_ROOT)")
+    phones = phones_of(a)
+    if set(a.actions) == {"build-for-testing"}:
+        r = subprocess.run([x, "test"] + phones[:1] + ["--spm", os.getcwd(), "--build-only"] +
+                           (["--coverage"] if coverage_on(a) else []))
+        print("** TEST BUILD %s **" % ("SUCCEEDED" if r.returncode == 0 else "FAILED"))
+        return 0 if r.returncode == 0 else 65
+    build = "test" in a.actions
+    rb = a.opts.get("-resultBundlePath", "").rstrip("/") or None
+    if rb and os.path.exists(rb):
+        die(f"{rb} already exists (xcodebuild refuses to write over a result bundle too)", 65)
+    if rb and "-quiet" not in a.flags:
+        print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
+    return run_x86sim_test(a, x, phones, ["--spm", os.getcwd()], build, None, rb, None)
+
+
+def default_result_bundle(a, derived, xctestrun):
+    """where xcodebuild writes a test action's bundle without -resultBundlePath:
+    <derived data>/Logs/Test/Test-<Scheme>-<YYYY.MM.DD_HH-MM-SS-zzzz>.xcresult"""
+    scheme = a.opts.get("-scheme") or (xctestrun_scheme(xctestrun) if xctestrun else None) or "Tests"
+    rb = os.path.join(os.path.abspath(derived), "Logs", "Test",
+                      "Test-%s-%s.xcresult" % (scheme, time.strftime("%Y.%m.%d_%H-%M-%S-%z")))
+    os.makedirs(os.path.dirname(rb), exist_ok=True)
+    return rb
+
+
+def failed_test_build(a, rb, build_log):
+    """xcodebuild test's closing lines when the build failed (Xcode 27.2): the bundle, "Testing failed:" with the
+    errors and Xcode's cancel, ** TEST FAILED **, and "The following build commands failed:" (each failed step's
+    command, the test action itself, the count)"""
+    try:
+        with open(build_log) as f:
+            b = json.load(f)
+    except (TypeError, OSError, ValueError):
+        b = {}
+    log = b.get("log") or {}
+    errors = [i.get("message") for i in b.get("issues") or [] if i.get("severity") == "error"]
+    failed = []
+
+    def walk(n):
+        c = n.get("commandInvocationDetails")
+        if c and n.get("result") == "failed":
+            failed.append((c.get("commandDetails") or "").split("\n")[0])
+        for x in n.get("subsections") or []:
+            walk(x)
+    for n in log.get("subsections") or []:
+        walk(n)
+    print()
+    if rb:
+        print("Test session results, code coverage, and logs:\n\t%s\n" % rb)
+    print("Testing failed:")
+    for e in errors:
+        print("\t%s" % e)
+    print("\tTesting cancelled because the build failed.\n")
+    print("** TEST FAILED **\n\n")
+    print("The following build commands failed:")
+    for f in failed:
+        print("\t%s" % f)
+    if log.get("title"):
+        print("\t%s" % log["title"])
+    n = len(failed) + 1
+    print("(%d failure%s)" % (n, "" if n == 1 else "s"), flush=True)
+
+
+def logged_build(cmd, a, rb=None, keep=False):
+    """A build as xcodebuild prints it: Swift Build's lines held back, Xcode's log printed instead (build_console());
+    the log also written for a result bundle (<rb>.x86sim/build-log.json). Returns (ok, data, build-log.json or None)."""
+    global HELD
+    HELD = [] if "-quiet" not in a.flags and "-verbose" not in a.flags else None
+    try:
+        ok, data = build_with_retries(cmd, a)
+    finally:
+        held, HELD = HELD, None
+    build_log = None
+    if rb or held is not None:
+        side = (rb or os.path.join(os.environ.get("TMPDIR") or "/tmp", "xcodebuild-%d" % os.getpid())) + ".x86sim"
+        build_log = write_build_log(a, ok, data.get("xctestrunPath"), side)
+    if held is not None:
+        build_console(build_log, held)
+        if not rb and build_log and not keep:   # (keep: the test run's bundle takes it next; its caller removes it)
+            shutil.rmtree(os.path.dirname(build_log), ignore_errors=True)
+    return ok, data, build_log
+
+
+def build_console(build_log, held):
+    """What xcodebuild prints for a build: its log, task by task (Xcode's commands, their output: buildlog.console());
+    the build's own lines when there is no log to print"""
+    text = None
+    if build_log:
+        try:
+            sys.path.insert(0, os.path.join(FORK, "swiftbuild"))
+            import buildlog
+            with open(build_log) as f:
+                text = buildlog.console(json.load(f).get("log") or {})
+        except (ImportError, OSError, ValueError):
+            text = None
+    if text:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    else:
+        for x in held:
+            print(x, flush=True)
+
+
+def xctestrun_scheme(path):
+    """the scheme an .xctestrun was built from (its __xctestrun_metadata__ ContainerInfo)"""
+    try:
+        with open(path, "rb") as f:
+            d = plistlib.load(f)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
+    ci = (d.get("__xctestrun_metadata__") or {}).get("ContainerInfo") or d.get("ContainerInfo") or {}
+    return ci.get("SchemeName")
+
+
+def write_build_log(a, ok, xctestrun, out_dir):
+    """The build as Xcode keeps it in a result bundle (swiftbuild/buildlog.py: Swift Build's tasks as the activity log's
+    sections, sweetpad's diagnostics as its issues), written to <out_dir>/build-log.json for x86sim test --build-log;
+    its path, None when there is nothing to read"""
+    sys.path.insert(0, os.path.join(FORK, "swiftbuild"))
+    try:
+        import buildlog
+    except ImportError as e:
+        say(f"xcodebuild: no build log for the result bundle ({e})")
+        return None
+    kind, path = container(a)
+    name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
+    if xctestrun:
+        data = os.path.join(os.path.dirname(os.path.abspath(xctestrun)), "..", "Intermediates.noindex", "XCBuildData")
+    else:
+        roots = [a.opts["-derivedDataPath"]] if a.opts.get("-derivedDataPath") else \
+            glob.glob(os.path.expanduser(f"~/Library/Developer/Xcode/DerivedData/{name}-*"))
+        cands = [os.path.join(r, "Build/Intermediates.noindex/XCBuildData") for r in roots]
+        cands = [c for c in cands if os.path.isdir(c)]
+        data = max(cands, key=os.path.getmtime) if cands else ""
+    what = "workspace" if kind == "--workspace" else "project"
+    title = f"Testing {what} {name} with scheme {a.opts.get('-scheme', name)}"
+    diags = LAST_BUILD["diagnostics"]
+    try:
+        log = buildlog.build_log(os.path.normpath(data), name, title, diags, LAST_BUILD["started"],
+                                 LAST_BUILD["ended"], ok)
+    except (OSError, ValueError) as e:
+        say(f"xcodebuild: no build log for the result bundle ({e})")
+        return None
+    # Xcode's issue types: the compilers' categories in their serialized diagnostics (.dia, this build's)
+    cats = buildlog.dia_categories(os.path.dirname(os.path.normpath(data)), LAST_BUILD["started"] or 0) if data else {}
+    issues = [i for i in (buildlog.issue(d, cats) for d in diags) if i]
+    os.makedirs(out_dir, exist_ok=True)
+    f = os.path.join(out_dir, "build-log.json")
+    with open(f, "w") as fh:
+        json.dump({"status": "succeeded" if ok else "failed", "project": name, "scheme": a.opts.get("-scheme"),
+                   "issues": issues, "log": log}, fh, indent=1)
+    return f
 
 
 def archive(a):
@@ -789,6 +1442,16 @@ def xcbuild_engine(argv):
     os.execv(sys.executable, [sys.executable, os.path.join(FORK, "tools/xcbuild.py")] + argv)
 
 
+# where xcodebuild is on a Mac: its "Command line invocation:" line names it
+XCODEBUILD_PATH = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild"
+
+
+def invocation_arg(x):
+    """an argument as xcodebuild's "Command line invocation:" line writes it: in double quotes when it has more than
+    letters, digits and -_./=,@+ (Xcode 27.2: "-only-testing:T/C/t", -destination id=...)"""
+    return x if re.fullmatch(r"[A-Za-z0-9_./=,@+-]+", x) else '"%s"' % x.replace('"', '\\"')
+
+
 def main(argv):
     if not argv or "-help" in argv or "-h" in argv or "--help" in argv:
         print(__doc__)
@@ -803,6 +1466,9 @@ def main(argv):
         show_sdks("-json" in a.flags)
         return 0
     kind, path = container(a)
+    tests = {"test", "test-without-building", "build-for-testing"}
+    if not path and os.path.exists("Package.swift") and set(a.actions) & tests and os.environ.get("XCODEBUILD_ENGINE") != "xcbuild":
+        return package_test(a, argv)   # a package's tests: x86sim test --spm (xcodebuild test -scheme <Package>)
     if os.environ.get("XCODEBUILD_ENGINE") == "xcbuild" or (not path and os.path.exists("Package.swift")):
         xcbuild_engine(argv)
     if "-resolvePackageDependencies" in a.flags:
@@ -813,16 +1479,30 @@ def main(argv):
         return export_archive(a)
     if "-list" in a.flags:
         return list_project(a)
-    if not path:
+    if not path and not (a.opts.get("-xctestrun") and set(a.actions) == {"test-without-building"}):
+        # (test-without-building -xctestrun F needs no project, as on a Mac)
         die("the directory does not contain an Xcode project, workspace or package", 66)
     if "-showBuildSettings" in a.flags:
         return show_build_settings(a)
     if "-showdestinations" in a.flags:
         sdk = sdk_of(a)
-        print(f"\n\tAvailable destinations for the \"{a.opts.get('-scheme', '')}\" scheme:")
-        print(f"\t\t{{ platform:{GENERIC[sdk].split('=', 1)[1]}, id:generic, name:Any {GENERIC[sdk].split('=', 1)[1]} Device }}")
+        # as Xcode 27.2: the placeholders, then every simulator (here: the x86Sim devices), by name
+        print("Command line invocation:\n    %s %s\n" % (XCODEBUILD_PATH, " ".join(invocation_arg(x) for x in argv)))
+        print(f"\n\n\tDestinations compatible with the \"{a.opts.get('-scheme', '')}\" scheme:")
+        for plat, ph in (("iOS", "DVTiPhonePlaceholder-iphoneos"), ("iOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-iphonesimulator"),
+                         ("tvOS", "DVTiOSDevicePlaceholder-appletvos"), ("tvOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-appletvsimulator"),
+                         ("visionOS", "DVTiOSDevicePlaceholder-xros"), ("visionOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-xrsimulator"),
+                         ("watchOS", "DVTiOSDevicePlaceholder-watchos"), ("watchOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-watchsimulator")):
+            print("\t\t{ platform:%s, id:dvtdevice-%s:placeholder, name:Any %s Device }" % (plat, ph, plat))
+        for d in sorted(x86sim_devices(), key=lambda d: d["name"]):
+            print("\t\t" + destination_line(d))
+        print()
         return 0
     actions = a.actions or ["build"]
+    if "-quiet" not in a.flags:
+        # xcodebuild's first lines (CI log parsers start a run there)
+        print("Command line invocation:\n    %s %s\n" % (XCODEBUILD_PATH, " ".join(invocation_arg(x) for x in argv)),
+              flush=True)
     for act in actions:
         if act == "clean":
             ok, _, _ = run_sweetpad(["clean"], a)
@@ -830,7 +1510,7 @@ def main(argv):
             if not ok:
                 return 65
         elif act in ("build", "analyze", "install", "docbuild"):
-            ok, data = build_with_retries(["build", "start"], a)
+            ok, data, _ = logged_build(["build", "start"], a)
             if ok and data.get("productPath"):
                 print(f"product: {data['productPath']}")
             print("** BUILD SUCCEEDED **" if ok else "** BUILD FAILED **")
