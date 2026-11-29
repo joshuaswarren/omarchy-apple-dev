@@ -43,7 +43,8 @@ SYSTEM_COLORS = {  # name -> built-in spec, preferred over document resources
     # synthesized table/clear colors (oracle: selectionStyle="none" cells)
     "tableCellPlainBackgroundColor": ("white", 1.0, 1.0),
     "clearColor": ("white", 0.0, 0.0),
-    "whiteColor": ("white", 1.0, 1.0),  # calibratedWhite white 1 (dotnet new ios LaunchScreen); opaque gamma 2.2 white (golden RDVTabBar LaunchScreen)
+    # calibratedWhite white 1 (dotnet new ios LaunchScreen) and opaque gamma 2.2 white (golden RDVTabBar LaunchScreen)
+    "whiteColor": ("white", 1.0, 1.0),
     "systemBackgroundColor": ("white", 1.0, 1.0),
     "labelColor": ("white", 0.0, 1.0),
     # not in document resources (gold Inspector tableView background)
