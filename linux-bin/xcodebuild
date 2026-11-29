@@ -162,12 +162,15 @@ def container(a):
     here = sorted(os.listdir("."))
     pj = [f for f in here if f.endswith(".xcodeproj")]
     ws = [f for f in here if f.endswith(".xcworkspace")]
-    if len(pj) == 1:
-        return "--project", pj[0]
-    if len(pj) > 1:
-        die("the directory contains several projects; say which with -project", 66)
+    # A workspace wins over the project next to it (CocoaPods: App.xcworkspace holds App.xcodeproj and Pods)
+    if len(ws) > 1:
+        die("the directory contains several workspaces; say which with -workspace", 66)
     if ws:
         return "--workspace", ws[0]
+    if len(pj) > 1:
+        die("the directory contains several projects; say which with -project", 66)
+    if pj:
+        return "--project", pj[0]
     return None, None
 
 
@@ -596,16 +599,16 @@ def main(argv):
     kind, path = container(a)
     if os.environ.get("XCODEBUILD_ENGINE") == "xcbuild" or (not path and os.path.exists("Package.swift")):
         xcbuild_engine(argv)
-    if "-resolvePackageDependencies" in a.flags:
-        # Swift Build resolves the project's packages when it builds; nothing to do ahead of it
-        print("resolved source packages: the build resolves them (Swift Build)")
-        return 0
     if "-exportArchive" in a.flags:
         return export_archive(a)
     if "-list" in a.flags:
         return list_project(a)
     if not path:
         die("the directory does not contain an Xcode project, workspace or package", 66)
+    if "-resolvePackageDependencies" in a.flags:
+        # Swift Build resolves the project's packages when it builds; nothing to do ahead of it
+        print("resolved source packages: the build resolves them (Swift Build)")
+        return 0
     if "-showBuildSettings" in a.flags:
         return show_build_settings(a)
     if "-showdestinations" in a.flags:
