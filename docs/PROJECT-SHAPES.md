@@ -40,7 +40,7 @@ Swift 6.4.2, SDK 27.2).
 | Storyboards / xibs | this repository's ibtool (byte-identical to Apple's) first, sweetpad's for what it refuses | Charts (26 xibs), Shimmer, RDVTabBarController |
 | Localized storyboards (`--companion-strings-file`) | sweetpad's ibtool | EspBlufi |
 | App Intents | metadata when the Linux processor handles them; else built without it (said) | NextSunnyDay (`AppIntentsPackage`), Cronica (phrase parameters) |
-| Unit tests (XCTest, Swift Testing) | `xcodebuild test` / fastlane scan run them on a phone | clean-architecture-swiftui: 76 tests, per-test results |
+| Unit tests (XCTest, Swift Testing) | `xcodebuild build-for-testing` builds them and writes the `.xctestrun`; running them needs a simulator | clean-architecture-swiftui |
 | UI-test targets | not yet: need Xcode's XCTRunner.app, which xtool's SDK does not carry | Cronica |
 | Archive (`xcodebuild archive`, fastlane gym) | unsigned archive; `-exportArchive` through sweetpad | NextSunnyDay, clean-architecture-swiftui |
 
