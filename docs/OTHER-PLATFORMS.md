@@ -10,7 +10,7 @@ iPhoneOS; an SDK built before this (stamp `epoch=4`) is rebuilt by the installer
 | Apple TV | `arm64-apple-tvos` | `Release-appletvos` |
 | Apple Watch | `arm64_32-apple-watchos` | universal arm64_32 + arm64, like Xcode; `XTOOL_WATCHOS_ARM64=0` keeps arm64_32 only |
 | Vision Pro | `arm64-apple-xros` | `Release-xros` |
-| Simulators | `arm64-apple-{ios,tvos,watchos,xros}-simulator` | for Xcode's simulators or x86Sim (`tests/simulators/run.sh`) |
+| Simulators | `arm64-apple-{ios,tvos,watchos,xros}-simulator` | for Xcode's simulators (`tests/simulators/run.sh` checks the builds) |
 
 Declare the platform in `Package.swift` and build with its triple:
 
