@@ -116,5 +116,28 @@ class ParsePbxproj(unittest.TestCase):
             self.assertEqual(doc["objectVersion"], "56")  # unquoted tokens stay strings
 
 
+class QuotedEscapes(unittest.TestCase):
+    """pbxproj strings as Xcode and CocoaPods write them (shell script phases use \\n and \\t)"""
+
+    def parsed(self, quoted):
+        return xt.PlistParser(quoted).parse()
+
+    def test_newline_and_tab(self):
+        self.assertEqual(self.parsed(r'"a\nb"'), "a\nb")
+        self.assertEqual(self.parsed(r'"a\tb"'), "a\tb")
+        self.assertEqual(self.parsed(r'"set -e\n\"${PODS_ROOT}/x.sh\"\n"'), 'set -e\n"${PODS_ROOT}/x.sh"\n')
+
+    def test_unicode_escape(self):
+        self.assertEqual(self.parsed(r'"\U0041"'), "A")
+        self.assertEqual(self.parsed(r'"\U00e9t\U00e9"'), "\u00e9t\u00e9")
+
+    def test_incomplete_unicode_escape_keeps_its_text(self):
+        self.assertEqual(self.parsed(r'"\U00"'), "U00")
+        self.assertEqual(self.parsed(r'"\Uzz41"'), "Uzz41")
+
+    def test_quote_and_backslash(self):
+        self.assertEqual(self.parsed(r'"a\"b\\c"'), 'a"b\\c')
+
+
 if __name__ == "__main__":
     unittest.main()
