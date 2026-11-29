@@ -295,7 +295,9 @@ def plan_path(a):
 def plan_coverage(a):
     """(on, target names or None: every product) of the test plan's code coverage (defaultOptions.codeCoverage:
     true / false, or {"targets": [...]}: on for those targets), None without a plan or coverage"""
-    cc = (plan_options(a) or {}).get("codeCoverage")
+    plan_options(a)
+    ccs = [o.get("codeCoverage") for o in [plan_options(a) or {}] + list(getattr(a, "_plan_configs", {}).values())]
+    cc = next((c for c in ccs if isinstance(c, dict)), None) or next((c for c in ccs if c), None)
     if isinstance(cc, dict):
         return True, [t.get("name") for t in cc.get("targets") or [] if t.get("name")] or None
     return (True, None) if cc else None
@@ -327,18 +329,29 @@ def plan_options(a):
     if not hasattr(a, "_plan_options"):
         try:
             with open(plan_path(a)) as f:
-                a._plan_options = json.load(f).get("defaultOptions") or {}
+                plan = json.load(f)
+            a._plan_options = plan.get("defaultOptions") or {}
+            # each configuration's own options over the defaults (a configuration's codeCoverage, order, ...)
+            a._plan_configs = {c.get("name"): dict(a._plan_options, **(c.get("options") or {}))
+                               for c in plan.get("configurations") or []}
         except (OSError, TypeError, ValueError):
-            a._plan_options = None
+            a._plan_options, a._plan_configs = None, {}
     return a._plan_options
+
+
+def plan_any_extra(a):
+    """the plan, or one of its configurations, sets an option sweetpad refuses (PLAN_EXTRA_OPTIONS)"""
+    base = plan_options(a)
+    if base is None:
+        return False
+    return any(k in o for o in [base] + list(getattr(a, "_plan_configs", {}).values()) for k in PLAN_EXTRA_OPTIONS)
 
 
 class plan_for_sweetpad:
     """While Swift Build (sweetpad) writes a test plan's .xctestrun: the plan without the options it refuses
     (PLAN_EXTRA_OPTIONS); the file is put back after"""
     def __init__(self, a):
-        opts = plan_options(a) or {}
-        self.path = plan_path(a) if any(k in opts for k in PLAN_EXTRA_OPTIONS) else None
+        self.path = plan_path(a) if plan_any_extra(a) else None
         self.orig = None
 
     def __enter__(self):
@@ -368,8 +381,7 @@ def plan_extras(a, xctestrun):
     (each product, IncludeInReport for the plan's coverage targets or, without targets, every one), each target's
     TestExecutionOrdering ("random") and TestRepetitionPolicy (XCTRepetitionMode, XCTMaximumIterations,
     XCTRepeatInNewRunnerProcess)"""
-    opts = plan_options(a)
-    if not opts or not xctestrun or not any(k in opts for k in PLAN_EXTRA_OPTIONS):
+    if not xctestrun or not plan_any_extra(a):
         return
     try:
         with open(xctestrun, "rb") as f:
@@ -377,6 +389,7 @@ def plan_extras(a, xctestrun):
     except (OSError, ValueError, plistlib.InvalidFileException):
         return
     for c in d.get("TestConfigurations") or []:
+        opts = a._plan_configs.get(c.get("Name")) or plan_options(a) or {}   # (the configuration's own over the plan's)
         for t in c.get("TestTargets") or []:
             if opts.get("testExecutionOrdering"):
                 t["TestExecutionOrdering"] = opts["testExecutionOrdering"]
@@ -995,7 +1008,7 @@ def test(a, run=True, build=True):
             if xctestrun:
                 data.pop("xctestrunNote", None)
         xctestrun = xctestrun or newest_xctestrun(a)
-        if xctestrun and any(k in (plan_options(a) or {}) for k in PLAN_EXTRA_OPTIONS):
+        if xctestrun and plan_any_extra(a):
             data.pop("xctestrunNote", None)   # (sweetpad's refusal of those options: handled here)
         order_xctestrun(a, xctestrun)
         plan_extras(a, xctestrun)
