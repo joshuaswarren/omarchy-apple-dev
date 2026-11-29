@@ -99,7 +99,7 @@ def build_env():
     env["DARWIN_SDK_BUNDLE"] = env["SWEETPAD_DARWIN_SDK"]
     env["SWEETPAD_NONINTERACTIVE"] = "1"
     # ld (clang links that name no linker: Darwin ones to ld64.lld), then what Podfile scripts ask of a Mac
-    extra = [os.path.join(FORK, "swiftbuild/bin"), os.path.join(FORK, "cocoapods/shims")]
+    extra = [d for d in (os.path.join(FORK, "swiftbuild/bin"), os.path.join(FORK, "cocoapods/shims")) if os.path.isdir(d)]
     env["PATH"] = os.pathsep.join(extra + [p for p in env.get("PATH", "").split(os.pathsep) if p and p not in extra])
     if not env.get("TMPDIR"):
         # Swift Build stages files in TMPDIR; /tmp is often RAM
@@ -580,7 +580,10 @@ def export_archive(a):
 
 
 def xcbuild_engine(argv):
-    os.execv(sys.executable, [sys.executable, os.path.join(FORK, "tools/xcbuild.py")] + argv)
+    xcbuild = os.path.join(FORK, "tools/xcbuild.py")
+    if not os.path.exists(xcbuild):
+        die("Swift package directories and XCODEBUILD_ENGINE=xcbuild need tools/xcbuild.py (tools/build-project)", 64)
+    os.execv(sys.executable, [sys.executable, xcbuild] + argv)
 
 
 def main(argv):
