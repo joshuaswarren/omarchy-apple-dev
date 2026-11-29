@@ -19,6 +19,13 @@ if [ ! -x "$actool" ]; then
   echo "SKIP  actool-tvos-brandassets: build tools/darwin-tools first (swift build -c release --product actool)"
   exit 0
 fi
+# Brand assets compile with AssetKit's BrandAssetsCompiler (x86sim/AssetKit 604aad4); an actool
+# built against an AssetKit without it skips the set.
+ak=$repo/tools/darwin-tools/.build/checkouts/AssetKit
+if [ -z "${ACTOOL:-}" ] && [ -d "$ak" ] && [ ! -f "$ak/Sources/AssetKit/BrandAssets/BrandAssetsCompiler.swift" ]; then
+  echo "SKIP  actool-tvos-brandassets: the pinned AssetKit has no BrandAssetsCompiler (x86sim/AssetKit 604aad4)"
+  exit 0
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 python3 -I "$here/mkstack.py" "$tmp" >/dev/null
