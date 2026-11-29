@@ -400,8 +400,8 @@ def build_log(build_dir, project, title, diagnostics=(), started=None, ended=Non
         path = _loc(d).get("path") or ""
         # its file's compile ("Compiling A.swift"), else a task that names the file
         sec = next((s for s in sections if path and s["title"] == "Compiling " + os.path.basename(path)
-                    and path in s["commandInvocationDetails"]["commandDetails"]), None) or \
-            next((s for s in sections if path and path in s["commandInvocationDetails"]["commandDetails"]), None)
+                    and path in (s.get("commandInvocationDetails") or {}).get("commandDetails", "")), None) or \
+            next((s for s in sections if path and path in (s.get("commandInvocationDetails") or {}).get("commandDetails", "")), None)
         if sec is not None:
             sec["messages"].append(msg)
             if msg["type"] == "error":

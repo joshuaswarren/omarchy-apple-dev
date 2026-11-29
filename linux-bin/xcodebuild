@@ -303,6 +303,66 @@ def plan_coverage(a):
     return (True, None) if cc else None
 
 
+# -enable<Address|Thread|UndefinedBehavior>Sanitizer YES -> Xcode's build setting, the runtime's name infix
+SANITIZERS = {"-enableAddressSanitizer": ("ENABLE_ADDRESS_SANITIZER", "asan", "AddressSanitizer"),
+              "-enableThreadSanitizer": ("ENABLE_THREAD_SANITIZER", "tsan", "ThreadSanitizer"),
+              "-enableUndefinedBehaviorSanitizer": ("ENABLE_UNDEFINED_BEHAVIOR_SANITIZER", "ubsan", "UndefinedBehaviorSanitizer")}
+SIM_RT = {"iphonesimulator": "iossim", "appletvsimulator": "tvossim", "watchsimulator": "watchossim", "xrsimulator": "xrossim"}
+
+
+def sanitizer_clang():
+    """A clang for Swift Build's sanitizer builds: the toolchain's, with a resource directory that also has the Darwin
+    SDK's clang runtimes (lib/darwin: libclang_rt.*_iossim_dynamic.dylib, ...). Swift Build looks for a sanitizer's
+    library next to the clang it runs (<clang>/../../lib/clang/<version>/lib/darwin), which on Linux has none."""
+    real = shutil.which("clang", path="/usr/lib/swift/usr/bin") or shutil.which("clang")
+    darwin = os.path.join(sdk_bundle(), "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang/lib/darwin")
+    if not real or not os.path.isdir(darwin):
+        return None, None
+    res = subprocess.run([real, "-print-resource-dir"], capture_output=True, text=True).stdout.strip()
+    ver = re.search(r"clang version (\d+(?:\.\d+)*)", subprocess.run([real, "--version"], capture_output=True,
+                                                                       text=True).stdout or "")
+    root = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+                        "omarchy-apple-dev/swiftbuild/sanitizer-clang")
+    rd = os.path.join(root, "usr/lib/clang", os.path.basename(res))
+    os.makedirs(os.path.join(rd, "lib"), exist_ok=True)
+    os.makedirs(os.path.join(root, "usr/bin"), exist_ok=True)
+    for e in os.listdir(res):   # the toolchain's own (headers, Linux runtimes) ...
+        if e != "lib" and not os.path.lexists(os.path.join(rd, e)):
+            os.symlink(os.path.join(res, e), os.path.join(rd, e))
+    for e in os.listdir(os.path.join(res, "lib")) + ["darwin"]:   # ... and the SDK's Darwin runtimes
+        dst = os.path.join(rd, "lib", e)
+        if not os.path.lexists(dst):
+            os.symlink(darwin if e == "darwin" else os.path.join(res, "lib", e), dst)
+    if ver and ver.group(1) != os.path.basename(res) and not os.path.lexists(os.path.join(root, "usr/lib/clang", ver.group(1))):
+        os.symlink(os.path.basename(res), os.path.join(root, "usr/lib/clang", ver.group(1)))   # (its full version)
+    for t in ("clang", "clang++"):
+        w = os.path.join(root, "usr/bin", t)
+        with open(w, "w") as f:
+            f.write('#!/bin/sh\nexec "%s" -resource-dir "%s" "$@"\n' % (os.path.join(os.path.dirname(real), t), rd))
+        os.chmod(w, 0o755)
+    return os.path.join(root, "usr/bin/clang"), os.path.join(rd, "lib/darwin")
+
+
+def sanitizer_settings(a, out):
+    """Xcode's sanitizer options as build settings. UndefinedBehaviorSanitizer runs as on a Mac (its runtime from
+    the Darwin SDK, linked and copied into the products; x86sim test inserts it into the test process). Address- and
+    ThreadSanitizer start but their shadow memory does not map under x86Sim's translator yet: refused here"""
+    on = [v for k, v in SANITIZERS.items() if (a.opts.get(k) or "").upper() == "YES"]
+    on += [v for v in SANITIZERS.values() if any(x == v[0] + "=YES" for x in out) and v not in on]
+    if not on:
+        return []
+    bad = [v[2] for v in on if v[1] != "ubsan"]
+    if bad:
+        die("%s: its runtime starts but its shadow memory does not map under x86Sim's translator yet "
+            "(-enableUndefinedBehaviorSanitizer YES works)" % " and ".join(bad), 65)
+    cc, darwin = sanitizer_clang()
+    if not cc:
+        die("UndefinedBehaviorSanitizer needs the Darwin SDK's clang runtimes (lib/darwin in its toolchain): "
+            "x86sim dev setup sdk --xip Xcode.xip", 65)
+    rt = os.path.join(darwin, "libclang_rt.ubsan_%s_dynamic.dylib" % SIM_RT.get(sdk_of(a), "iossim"))
+    return ["ENABLE_UNDEFINED_BEHAVIOR_SANITIZER=YES", "CC=" + cc, "OTHER_LDFLAGS=$(inherited) -Wl," + rt]
+
+
 def coverage_on(a):
     """-enableCodeCoverage YES / NO, else what the test plan or the scheme says (xcodebuild test follows them)"""
     v = a.opts.get("-enableCodeCoverage")
@@ -440,6 +500,7 @@ def passthrough_settings(a):
     # code coverage, as Xcode builds for it: instrumented Swift / C code (Swift Build's CLANG_COVERAGE_MAPPING)
     if coverage_on(a) and not any(x.startswith("CLANG_COVERAGE_MAPPING=") for x in out):
         out.append("CLANG_COVERAGE_MAPPING=YES")
+    out += sanitizer_settings(a, out)
     # x86Sim phones are arm64: a generic simulator build would also make an x86_64 slice nobody runs
     if sdk_of(a).endswith("simulator") and not any(x.startswith("ARCHS=") or x.startswith("ARCHS[") for x in out):
         out.append("ARCHS=arm64")
@@ -991,7 +1052,7 @@ def test(a, run=True, build=True):
         print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
     if build:
         with plan_for_sweetpad(a):
-            ok, data, build_log = logged_build(["test", "build"], a, rb)
+            ok, data, build_log = logged_build(["test", "build"], a, rb, keep=run)
         if not ok and not rb and a.opts.get("-derivedDataPath") and run:
             rb = default_result_bundle(a, a.opts["-derivedDataPath"], None)
             build_log = write_build_log(a, ok, None, rb + ".x86sim")
@@ -1039,7 +1100,11 @@ def test(a, run=True, build=True):
     if not x:
         die("tests run on an x86Sim phone: x86sim is not on PATH (set X86SIM or X86SIM_ROOT)")
     phones = phones_of(a)
-    return run_x86sim_test(a, x, phones, ["--xctestrun", xctestrun], build, build_log, rb, xctestrun)
+    try:
+        return run_x86sim_test(a, x, phones, ["--xctestrun", xctestrun], build, build_log, rb, xctestrun)
+    finally:   # (a build log written for this run's default bundle: x86sim test has read it)
+        if build_log and not a.opts.get("-resultBundlePath") and "/xcodebuild-%d.x86sim/" % os.getpid() in build_log:
+            shutil.rmtree(os.path.dirname(build_log), ignore_errors=True)
 
 
 def run_x86sim_test(a, x, phones, source, build, build_log, rb, xctestrun):
@@ -1208,7 +1273,7 @@ def failed_test_build(a, rb, build_log):
     print("(%d failure%s)" % (n, "" if n == 1 else "s"), flush=True)
 
 
-def logged_build(cmd, a, rb=None):
+def logged_build(cmd, a, rb=None, keep=False):
     """A build as xcodebuild prints it: Swift Build's lines held back, Xcode's log printed instead (build_console());
     the log also written for a result bundle (<rb>.x86sim/build-log.json). Returns (ok, data, build-log.json or None)."""
     global HELD
@@ -1223,7 +1288,7 @@ def logged_build(cmd, a, rb=None):
         build_log = write_build_log(a, ok, data.get("xctestrunPath"), side)
     if held is not None:
         build_console(build_log, held)
-        if not rb and build_log:
+        if not rb and build_log and not keep:   # (keep: the test run's bundle takes it next; its caller removes it)
             shutil.rmtree(os.path.dirname(build_log), ignore_errors=True)
     return ok, data, build_log
 
