@@ -323,11 +323,16 @@ survive_status() {
   else
     echo "pairing: no records yet (plug the iPhone once; nothing is lost here by a swap)"
   fi
-  # xtool keeps its sign-in in ~/.config/xtool/data (XTLAuthToken); older builds used ~/.local/share/xtool
-  if [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/xtool/data/XTLAuthToken" ] || [ -n "$(ls -A "$HOME/.local/share/xtool" 2>/dev/null)" ]; then
-    echo "auth: present (xtool auth status)"
+  # xtool reads its sign-in only from ~/.config/xtool/data/XTLAuthToken (XDG_CONFIG_HOME is not consulted).
+  # Older builds kept it in ~/.local/share/xtool, which the current xtool never reads: reported as leftover.
+  local token="$HOME/.config/xtool/data/XTLAuthToken"
+  if [ -e "$token" ]; then
+    echo "auth: token file at $token"
   else
     echo "auth: missing — run: $HOME/.local/bin/xtool auth"
+  fi
+  if [ -n "$(ls -A "$HOME/.local/share/xtool" 2>/dev/null)" ]; then
+    echo "auth: $HOME/.local/share/xtool is an older xtool's sign-in, not read by this one"
   fi
 }
 
