@@ -117,7 +117,8 @@ class ParsePbxproj(unittest.TestCase):
 
 
 class QuotedEscapes(unittest.TestCase):
-    """pbxproj strings as Xcode and CocoaPods write them (shell script phases use \\n and \\t)"""
+    """pbxproj strings as Xcode and CocoaPods write them (shell script phases use \\n and \\t); each case was
+    checked against CoreFoundation's old-style plist reader (plutil on macOS)"""
 
     def parsed(self, quoted):
         return xt.PlistParser(quoted).parse()
@@ -127,13 +128,27 @@ class QuotedEscapes(unittest.TestCase):
         self.assertEqual(self.parsed(r'"a\tb"'), "a\tb")
         self.assertEqual(self.parsed(r'"set -e\n\"${PODS_ROOT}/x.sh\"\n"'), 'set -e\n"${PODS_ROOT}/x.sh"\n')
 
-    def test_unicode_escape(self):
+    def test_unicode_escape_takes_one_to_four_hex_digits(self):
         self.assertEqual(self.parsed(r'"\U0041"'), "A")
-        self.assertEqual(self.parsed(r'"\U00e9t\U00e9"'), "\u00e9t\u00e9")
+        self.assertEqual(self.parsed(r'"\U00e9t\U00e9"'), "été")
+        self.assertEqual(self.parsed(r'"\U41"'), "A")
+        self.assertEqual(self.parsed(r'"\U00411"'), "A1")
 
-    def test_incomplete_unicode_escape_keeps_its_text(self):
-        self.assertEqual(self.parsed(r'"\U00"'), "U00")
-        self.assertEqual(self.parsed(r'"\Uzz41"'), "Uzz41")
+    def test_octal_escape_is_a_nextstep_byte(self):
+        self.assertEqual(self.parsed(r'"x\101y"'), "xAy")
+        self.assertEqual(self.parsed(r'"\1012"'), "A2")
+        self.assertEqual(self.parsed(r'"\351"'), "Ø")
+        self.assertEqual(len(xt.NEXTSTEP_HIGH), 0xFE - 0x80)
+
+    def test_control_and_plain_escapes(self):
+        self.assertEqual(self.parsed(r'"\a\b\f\v"'), "\a\b\f\v")
+        self.assertEqual(self.parsed(r'"\q\8"'), "q8")
+        self.assertEqual(self.parsed(r'"\u0041"'), "u0041")
+
+    def test_escapes_corefoundation_rejects(self):
+        for bad in (r'"\Uzz41"', r'"\U00"', r'"x\0y"', r'"\376"', r'"\777"'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.parsed(bad)
 
     def test_quote_and_backslash(self):
         self.assertEqual(self.parsed(r'"a\"b\\c"'), 'a"b\\c')
