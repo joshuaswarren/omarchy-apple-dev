@@ -1530,6 +1530,20 @@ def failed_test_build(a, rb, build_log):
     print("(%d failure%s)" % (n, "" if n == 1 else "s"), flush=True)
 
 
+def derived_data_layout(a):
+    """the derived data folder as Xcode leaves it after a build: its Logs folders (Xcode 27.2: Build, Launch,
+    Localization, Package, Test), without sweetpad's build lock (sweetpad keeps it there while it builds)"""
+    dd = a.opts.get("-derivedDataPath")
+    if not dd or not os.path.isdir(dd):
+        return
+    for d in ("Build", "Launch", "Localization", "Package", "Test"):
+        os.makedirs(os.path.join(dd, "Logs", d), exist_ok=True)
+    try:
+        os.unlink(os.path.join(dd, "sweetpad-build.lock"))
+    except OSError:
+        pass
+
+
 def logged_build(cmd, a, rb=None, keep=False):
     """A build as xcodebuild prints it: Swift Build's lines held back, Xcode's log printed instead (build_console());
     the log also written for a result bundle (<rb>.x86sim/build-log.json). Returns (ok, data, build-log.json or None)."""
@@ -1539,6 +1553,7 @@ def logged_build(cmd, a, rb=None, keep=False):
         ok, data = build_with_retries(cmd, a)
     finally:
         held, HELD = HELD, None
+        derived_data_layout(a)
     build_log = None
     if rb or held is not None:
         side = (rb or os.path.join(os.environ.get("TMPDIR") or "/tmp", "xcodebuild-%d" % os.getpid())) + ".x86sim"
