@@ -52,7 +52,9 @@ VALUE_OPTS = ("-workspace", "-project", "-scheme", "-target", "-configuration", 
               "-only-test-configuration", "-skip-test-configuration", "-test-iterations", "-test-repetition-relaunch-enabled",
               "-collect-test-diagnostics", "-parallel-testing-enabled", "-enableCodeCoverage", "-enableAddressSanitizer",
               "-enableThreadSanitizer", "-enableUndefinedBehaviorSanitizer", "-resultStreamPath", "-localizationPath",
-              "-exportLanguage", "-defaultPackageRegistryURL", "-packageDependencySCMToRegistryTransformation")
+              "-exportLanguage", "-defaultPackageRegistryURL", "-packageDependencySCMToRegistryTransformation",
+              "-maximum-parallel-testing-workers", "-enablePerformanceTestsDiagnostics",
+              "-maximum-concurrent-test-device-destinations")
 # SDK name -> sweetpad / xcodebuild generic destination
 GENERIC = {"iphonesimulator": "generic/platform=iOS Simulator", "iphoneos": "generic/platform=iOS",
            "appletvsimulator": "generic/platform=tvOS Simulator", "appletvos": "generic/platform=tvOS",
@@ -935,6 +937,14 @@ def newest_xctestrun(a):
     runs = [r for root in roots for r in glob.glob(os.path.join(root, "Build/Products/*.xctestrun"))]
     scheme = a.opts.get("-scheme")
     mine = [r for r in runs if scheme and re.match(re.escape(scheme) + r"[-_]", os.path.basename(r))]
+    # Xcode's names: <Scheme>_<Plan>_<sdk>... per test plan (-testPlan, else the scheme's default plan)
+    plan = a.opts.get("-testPlan") or next((n for n, dflt in scheme_plans(a) if dflt), None) if scheme else None
+    if plan:
+        named = [r for r in mine if os.path.basename(r).startswith("%s_%s_" % (scheme, plan))]
+        if named or a.opts.get("-testPlan"):
+            mine = named
+            if not named:
+                return None
     return max(mine or runs, key=os.path.getmtime) if runs else None
 
 
@@ -957,6 +967,179 @@ def sweetpad_settings(a, target=None):
         return {}
     return {t.get("target") or t.get("name") or (t.get("settings") or {}).get("TARGET_NAME", ""): t.get("settings") or {}
             for t in ts}
+
+
+def scheme_plans(a):
+    """[(name, is default)] of the scheme's TestPlanReferences, in the scheme's order"""
+    out = []
+    for m in re.finditer(r"<TestPlanReference\b([^>]*?)/?>", scheme_text(a) or ""):
+        r = re.search(r'reference\s*=\s*"container:([^"]+?)\.xctestplan"', m.group(1))
+        if r:
+            out.append((os.path.basename(r.group(1)), bool(re.search(r'default\s*=\s*"YES"', m.group(1)))))
+    return out
+
+
+def sdk_version(sdk):
+    """the SDK's version as Xcode names .xctestrun files (iPhoneSimulator27.2.sdk -> 27.2)"""
+    plat = SIM_PLATFORM_DIR.get(sdk)
+    d = os.path.join(sdk_bundle(), "Developer/Platforms", "%s.platform" % plat, "Developer/SDKs")
+    vs = []
+    for n in os.listdir(d) if plat and os.path.isdir(d) else []:
+        m = re.match(re.escape(plat) + r"(\d+(?:\.\d+)*)\.sdk$", n)
+        if m:
+            vs.append(m.group(1))
+    return max(vs, key=version_key) if vs else xcode_version()[0]
+
+
+RUNTIME_PREFIX = {"iphonesimulator": "ios", "appletvsimulator": "tvos", "watchsimulator": "watchos", "xrsimulator": "xros"}
+
+
+def runtime_root(a, sdk, version):
+    """the simulator runtime's RuntimeRoot (Xcode names the runtime's Main Thread Checker in the .xctestrun by its
+    path on the machine): the destination device's, else x86Sim's newest of the SDK's version"""
+    x = x86sim()
+    if not x:
+        return None
+    root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
+    for dest in a.destinations:
+        kv = dict(y.split("=", 1) for y in dest.split(",") if "=" in y)
+        if dest.startswith("generic/") or not (kv.get("name") or kv.get("id")):
+            continue
+        d = match_destination(kv, x86sim_devices())
+        try:
+            rt = open(os.path.join(d["path"], "runtime")).read().strip() if d else None
+        except OSError:
+            rt = None
+        if rt and os.path.isdir(os.path.join(root, "runtimes", rt, "RuntimeRoot")):
+            return os.path.join(root, "runtimes", rt, "RuntimeRoot")
+    hits = glob.glob(os.path.join(root, "runtimes", "%s-%s-*" % (RUNTIME_PREFIX.get(sdk, "ios"), version), "RuntimeRoot"))
+    hits.sort(key=lambda p: (not re.search(r"-\d+[A-Z]\d+-", p), p))   # a release build (24B8117) over a seed's (24B91016s)
+    return hits[0] if hits else None
+
+
+def target_sources(a, products_root):
+    """{product name: {"id": the target's GUID, "files": its Swift sources}} (pbxproj, Swift Build's SwiftFileLists)"""
+    ids = {}
+    for f in project_files(a):
+        if not f.endswith("project.pbxproj"):
+            continue
+        try:
+            text = open(f, encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        for m in re.finditer(r"\b([0-9A-Fa-f]{24})\s*(?:/\*[^*]*\*/\s*)?=\s*\{\s*isa = PBXNativeTarget;(.*?)\n\t\t\};", text, re.S):
+            n = re.search(r"\bproductName = \"?([^\";]+)\"?;", m.group(2)) or re.search(r"\bname = \"?([^\";]+)\"?;", m.group(2))
+            if n:
+                ids[n.group(1)] = m.group(1)
+    dd = os.path.dirname(os.path.dirname(os.path.abspath(products_root)))
+    files = {}
+    for fl in glob.glob(os.path.join(dd, "Build/Intermediates.noindex", "*.build", "*", "*.build", "Objects-normal", "*",
+                                     "*.SwiftFileList")):
+        try:
+            files[os.path.basename(fl)[:-len(".SwiftFileList")]] = [ln.strip() for ln in open(fl) if ln.strip()]
+        except OSError:
+            pass
+    return {t: {"id": ids.get(t, ""), "files": files.get(t, [])} for t in set(ids) | set(files)}
+
+
+def plan_xctestrun(a, plan):
+    """Swift Build's .xctestrun of another test plan of the scheme (the build itself is done: nothing rebuilds)"""
+    import copy
+    b = copy.copy(a)
+    b.opts = dict(a.opts, **{"-testPlan": plan})
+    b.flags = set(a.flags) | {"-quiet"}
+    for k in ("_plan_options", "_plan_configs", "_plan_tags"):
+        b.__dict__.pop(k, None)
+    with plan_for_sweetpad(b):
+        ok, data = build_with_retries(["test", "build"], b)
+    x = data.get("xctestrunPath") if ok else None
+    if x:
+        order_xctestrun(b, x)
+        plan_extras(b, x)
+    return x, b
+
+
+def xcode_xctestruns(a, xctestrun):
+    """Xcode's .xctestrun files in place of Swift Build's (swiftbuild/xctestrun.py: names, formats, keys): one per
+    test plan of the scheme (-testPlan: that one only), as Xcode's build-for-testing writes them, and the derived
+    data's info.plist (WorkspacePath). Returns the one this run uses."""
+    sdk = sdk_of(a)
+    if not xctestrun or not os.path.exists(xctestrun) or sdk not in SIM_PLATFORM_DIR:
+        return xctestrun
+    sys.path.insert(0, os.path.join(FORK, "swiftbuild"))
+    import xctestrun as XR
+    root = os.path.dirname(os.path.abspath(xctestrun))
+    kind, path = container(a)
+    projs = [os.path.dirname(f) for f in project_files(a) if f.endswith("project.pbxproj")]
+    pname = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
+    base = os.path.dirname(os.path.abspath(path or "."))
+    prel = os.path.relpath(os.path.abspath(projs[0]), base) if projs else (path or "")
+    with open(xctestrun, "rb") as f:
+        d = plistlib.load(f)
+    scheme = a.opts.get("-scheme") or (d.get("ContainerInfo") or {}).get("SchemeName") or pname
+    version = sdk_version(sdk)
+    plans = scheme_plans(a)
+    current = a.opts.get("-testPlan") or next((n for n, dflt in plans if dflt), None)
+    defaults = {n for n, dflt in plans if dflt}
+    common = dict(scheme=scheme, project_name=os.path.splitext(os.path.basename(projs[0]))[0] if projs else pname,
+                  project_rel=prel, root=root, runtime_root=runtime_root(a, sdk, version), deps=XR.built_products(root),
+                  source_files=target_sources(a, root))
+    # the installed toolchains Xcode lists for each product: its own and the Metal toolchain (x86Sim's sdks/metal-*,
+    # fetched from Apple: the same identifier)
+    x = x86sim()
+    common["toolchains"] = []
+    for tp in sorted(glob.glob(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(x))), "sdks", "metal-toolchain-*",
+                                            "root", "Metal.xctoolchain", "ToolchainInfo.plist"))) if x else []:
+        try:
+            with open(tp, "rb") as f:
+                common["toolchains"].append(plistlib.load(f)["Identifier"])
+        except (OSError, KeyError, ValueError, plistlib.InvalidFileException):
+            pass
+    # (read before other plans' builds: Swift Build re-makes the products of a plan's targets only)
+    common["identities"] = XR.identities_of(common["deps"], root)
+    cov = bool(coverage_on(a))
+    dd = os.path.dirname(os.path.dirname(root))
+    if path and os.path.basename(dd) and os.path.isdir(os.path.join(dd, "Build")):
+        try:
+            with open(os.path.join(dd, "info.plist"), "wb") as f:
+                plistlib.dump({"LastAccessedDate": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).replace(tzinfo=None),
+                               "WorkspacePath": os.path.abspath(path)}, f)
+        except OSError:
+            pass
+    if not plans or not current:
+        out = XR.rewrite(d, coverage=cov, **common)
+        out["__xctestrun_metadata__"]["ContainerInfo"]["ContainerName"] = pname
+        dst = os.path.join(root, XR.file_name(scheme, sdk, version))
+        with open(dst, "wb") as f:
+            plistlib.dump(out, f)
+        if os.path.abspath(dst) != os.path.abspath(xctestrun):
+            os.unlink(xctestrun)
+        return dst
+    def emit(name, data, src):
+        out = XR.rewrite(data, plan=name, plan_default=name in defaults, coverage=True, **common)
+        out["ContainerInfo"]["ContainerName"] = pname
+        dst = os.path.join(root, XR.file_name(scheme, sdk, version, plan=name))
+        with open(dst, "wb") as f:
+            plistlib.dump(out, f)
+        if src and os.path.abspath(dst) != os.path.abspath(src) and os.path.exists(src):
+            os.unlink(src)
+        return dst
+
+    others = [] if a.opts.get("-testPlan") else [n for n, _ in plans if n != current]
+    for name in others:
+        src, _ = plan_xctestrun(a, name)
+        if not src:
+            say("the .xctestrun of test plan %s: Swift Build wrote none" % name)
+            continue
+        with open(src, "rb") as f:
+            emit(name, plistlib.load(f), src)
+    if others:
+        # the run's own plan once more: Swift Build re-makes only a plan's targets' products (an app's PlugIns),
+        # Xcode's build-for-testing leaves every test target's
+        src, _ = plan_xctestrun(a, current)
+        if src and os.path.exists(src) and os.path.abspath(src) != os.path.abspath(xctestrun):
+            os.unlink(src)
+    return emit(current, d, xctestrun)
 
 
 # the simulators sweetpad writes no .xctestrun for (its generator knows iPhoneSimulator only): SDK -> platform dir
@@ -1089,6 +1272,7 @@ def test(a, run=True, build=True):
             data.pop("xctestrunNote", None)   # (sweetpad's refusal of those options: handled here)
         order_xctestrun(a, xctestrun)
         plan_extras(a, xctestrun)
+        xctestrun = xcode_xctestruns(a, xctestrun)
         if data.get("xctestrunNote"):
             say(data["xctestrunNote"])
         if not run:
@@ -1120,6 +1304,10 @@ def run_x86sim_test(a, x, phones, source, build, build_log, rb, xctestrun):
         cmd.append("--parallel-testing=%s" % a.opts["-parallel-testing-enabled"].upper())
     if a.opts.get("-parallel-testing-worker-count"):
         cmd += ["--parallel-workers", a.opts["-parallel-testing-worker-count"]]
+    elif a.opts.get("-maximum-parallel-testing-workers"):
+        # (Xcode: as many workers as the machine takes, at most this many; x86sim test's default is 2)
+        cmd += ["--parallel-workers", str(min(2, int(a.opts["-maximum-parallel-testing-workers"])))
+                if a.opts["-maximum-parallel-testing-workers"].isdigit() else "2"]
     if "-disable-concurrent-destination-testing" in a.flags:
         cmd.append("--serial-destinations")
     if a.opts.get("-maximum-concurrent-test-simulator-destinations"):
@@ -1490,6 +1678,17 @@ def main(argv):
         return 0
     if "-showBuildSettings" in a.flags:
         return show_build_settings(a)
+    if "-showTestPlans" in a.flags:
+        # as Xcode 27.2: the scheme's TestPlanReferences in its order
+        print("Command line invocation:\n    %s %s\n" % (XCODEBUILD_PATH, " ".join(invocation_arg(x) for x in argv)))
+        plans = scheme_plans(a)
+        if plans:
+            print('Test plans associated with the scheme "%s":' % a.opts.get("-scheme", ""))
+            for name, _ in plans:
+                print("        " + name)
+        else:
+            print('The scheme "%s" is not configured to use test plans.' % a.opts.get("-scheme", ""))
+        return 0
     if "-showdestinations" in a.flags:
         sdk = sdk_of(a)
         # as Xcode 27.2: the placeholders, then every simulator (here: the x86Sim devices), by name
