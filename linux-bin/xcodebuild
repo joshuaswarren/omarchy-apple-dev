@@ -16,8 +16,9 @@ What differs from the Mac:
     (or folder / name); OS= its version or latest; a device that is off is booted, as Xcode boots a simulator
     ($XCODEBUILD_PHONE: a device to use first).
   - a deployment target below what the SDK supports is an error (in Xcode 27 too): when every target of the project is
-    below, the build is retried with the SDK's minimum and says so, so old projects build without edits.
-    XCODEBUILD_STRICT=1 stops there as Xcode does.
+    below, a build is retried with the SDK's minimum and says so, so old projects build without edits. Test actions
+    (test, build-for-testing, test-without-building) stop there as Xcode does, so a project's tests fail as on a Mac;
+    XCODEBUILD_STRICT=0 / 1 says which for every action.
   - App Intents metadata: when the Linux App Intents processor refuses a construct it does not handle yet, the build is
     retried with LM_SKIP_METADATA_EXTRACTION=YES (said, not silent): the app runs, its App Shortcuts are not registered.
   - X86SIM_RECORD_BASELINES=YES on test / test-without-building is Xcode's "Set Baseline" (a button in Xcode, no
@@ -662,7 +663,9 @@ def build_with_retries(cmd, a, before=None):
         if ok:
             return True, data
         more = []
-        dt = deployment_retry(a, diags) if os.environ.get("XCODEBUILD_STRICT") != "1" else None
+        # (a test action is Apple's: tests are a project's check, and Xcode fails the build there)
+        strict = os.environ.get("XCODEBUILD_STRICT", "1" if set(a.actions) & {"test", "build-for-testing", "test-without-building"} else "0")
+        dt = deployment_retry(a, diags) if strict != "1" else None
         if dt and not set(dt) <= set(extra):
             say("raising deployment targets the SDK no longer supports (Xcode stops here; XCODEBUILD_STRICT=1 does too): "
                 + " ".join(dt))
@@ -1658,6 +1661,19 @@ def xcbuild_engine(argv):
 XCODEBUILD_PATH = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild"
 
 
+def command_line_settings(a):
+    """xcodebuild's "Build settings from command line:" (Xcode 27.2): each KEY=VALUE argument and -sdk's SDKROOT (an
+    SDK named without its version gets the version: iphonesimulator27.2), by name"""
+    out = {}
+    for x in a.settings:
+        k, _, v = x.partition("=")
+        out[k] = v
+    sdk = a.opts.get("-sdk")
+    if sdk:
+        out["SDKROOT"] = sdk if re.search(r"\d", sdk) or sdk not in SIM_PLATFORM_DIR else sdk + sdk_version(sdk)
+    return sorted(out.items())
+
+
 def invocation_arg(x):
     """an argument as xcodebuild's "Command line invocation:" line writes it: in double quotes when it has more than
     letters, digits and -_./=,@+ (Xcode 27.2: "-only-testing:T/C/t", -destination id=...)"""
@@ -1726,6 +1742,9 @@ def main(argv):
         # xcodebuild's first lines (CI log parsers start a run there)
         print("Command line invocation:\n    %s %s\n" % (XCODEBUILD_PATH, " ".join(invocation_arg(x) for x in argv)),
               flush=True)
+        cl = command_line_settings(a)
+        if cl:
+            print("Build settings from command line:\n%s\n" % "".join("    %s = %s\n" % kv for kv in cl), flush=True)
     for act in actions:
         if act == "clean":
             ok, _, _ = run_sweetpad(["clean"], a)
