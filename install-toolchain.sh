@@ -349,11 +349,14 @@ CURSES_COMPAT_DIR="${CURSES_COMPAT_DIR:-$HOME/.local/lib/curses-narrow-compat}"
 # appimage-run FHS has /usr/lib64/libncurses.so.6, but its ld.so.cache does not
 # list it and Nix's glibc has no default search directories, so the toolchain
 # failed exactly as on Arch while "no wide twin" was found.
-CURSES_LIB_DIRS="${CURSES_LIB_DIRS:-/usr/lib /usr/lib64 /usr/lib/x86_64-linux-gnu /lib64 /lib /lib/x86_64-linux-gnu}"
+# CURSES_LIB_DIRS: colon-separated, like PATH (a directory may contain spaces)
+CURSES_LIB_DIRS="${CURSES_LIB_DIRS:-/usr/lib:/usr/lib64:/usr/lib/x86_64-linux-gnu:/lib64:/lib:/lib/x86_64-linux-gnu}"
 
 curses_find() {   # first directory of CURSES_LIB_DIRS holding $1
-  for d in $CURSES_LIB_DIRS; do
-    if [ -e "$d/$1" ]; then echo "$d/$1"; return 0; fi
+  local d dirs
+  IFS=: read -r -a dirs <<< "$CURSES_LIB_DIRS"
+  for d in "${dirs[@]}"; do
+    if [ -n "$d" ] && [ -e "$d/$1" ]; then echo "$d/$1"; return 0; fi
   done
   return 1
 }
@@ -367,7 +370,7 @@ curses_compat() {
     narrow="lib${stem}.so.6"
     if have=$(curses_find "$narrow"); then
       # the host ships the narrow name: nothing to do when the loader finds it
-      if printf '%s\n' "$cache" | grep -q "^[[:space:]]*$narrow "; then continue; fi
+      if printf '%s\n' "$cache" | awk -v n="$narrow" '$1 == n { found = 1 } END { exit !found }'; then continue; fi
       target=$have
     elif target=$(curses_find "lib${stem}w.so.6"); then
       :
