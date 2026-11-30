@@ -2,6 +2,7 @@
 """xcrun on Linux, next to linux-bin/xcodebuild: `xcrun simctl list [devices|runtimes] [-j]` lists x86Sim's phones as
 simulators (fastlane scan picks its destination from that list; the name is the phone's), `simctl boot / shutdown`
 of a listed phone are answered as done (xcodebuild test starts nothing: the phone must be running), and everything
+`xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone), and everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
 import os
@@ -77,6 +78,13 @@ def simctl(args):
 def main(argv):
     if argv[:1] == ["simctl"]:
         return simctl(argv[1:])
+    if argv[:1] == ["xcresulttool"]:
+        # Apple's own xcresulttool, from the user's Xcode.xip, run in a booted x86Sim device (x86sim xcresulttool)
+        x = x86sim()
+        if not x:
+            sys.stderr.write("xcrun xcresulttool: needs x86Sim (x86sim xcresulttool)\n")
+            return 1
+        os.execv(x, [x, "xcresulttool"] + argv[1:])
     shim = os.path.join(FORK, "flutter/shims/xcrun")
     os.execv(shim, [shim] + argv)
 
