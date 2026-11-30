@@ -1244,24 +1244,39 @@ def repetition_note(a):
     return None
 
 
-def test(a, run=True, build=True):
-    """build-for-testing (sweetpad test build: the .xctestrun), then the tests on an x86Sim phone"""
+def test(a, run=True, build=True, chain=False):
+    """build-for-testing (sweetpad test build: the .xctestrun), then the tests on an x86Sim phone. chain:
+    build-for-testing test-without-building on one command line (Xcode 27.2: the build its own action, its bundle
+    line and verdict, then the run into the same bundle, which runs even when the build failed)"""
     xctestrun = a.opts.get("-xctestrun")
     rb = a.opts.get("-resultBundlePath", "").rstrip("/") or None
     if rb and os.path.exists(rb):
         die(f"{rb} already exists (xcodebuild refuses to write over a result bundle too)", 65)
     build_log = None
-    if run and repetition_note(a) and "-quiet" not in a.flags:
+    if (run or chain) and repetition_note(a) and "-quiet" not in a.flags:
         print(repetition_note(a) + "\n", flush=True)
     if rb and a.opts.get("-resultBundlePath") and "-quiet" not in a.flags:
         print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
     if build:
         with plan_for_sweetpad(a):
-            ok, data, build_log = logged_build(["test", "build"], a, rb, keep=run)
-        if not ok and not rb and a.opts.get("-derivedDataPath") and run:
+            ok, data, build_log = logged_build(["test", "build"], a, rb, keep=run or chain)
+        if chain:
+            os.environ["X86SIM_XCODEBUILD_BUILD_ACTION"] = "separate"   # (x86sim test: the bundle's two actions)
+            if "-quiet" not in a.flags and rb:
+                print("\nResult bundle written to path:\n\t%s\n" % rb, flush=True)
+            if not ok:
+                chained_build_failed(a, build_log)
+                xctestrun = xctestrun or newest_xctestrun(a)
+                if not xctestrun:
+                    print("** TEST EXECUTE FAILED **\n", file=sys.stderr)
+                    return 65
+                build = True
+        if not ok and chain:
+            pass
+        elif not ok and not rb and a.opts.get("-derivedDataPath") and run:
             rb = default_result_bundle(a, a.opts["-derivedDataPath"], None)
             build_log = write_build_log(a, ok, None, rb + ".x86sim")
-        if not ok and rb and build_log:
+        if not ok and rb and build_log and not chain:
             # Xcode writes the bundle of a test action whose build failed: the build's log and errors, testing
             # cancelled (x86sim test --build-log without running anything)
             x = x86sim()
@@ -1271,7 +1286,7 @@ def test(a, run=True, build=True):
         if not ok and run and "-quiet" not in a.flags:
             failed_test_build(a, rb, build_log)
             return 65
-        if not ok:
+        if not ok and not chain:
             # UI-test targets are copies of Xcode's XCTRunner.app: SDKs built before install-toolchain.sh kept it lack it
             plat = SIM_PLATFORM_DIR.get(sdk_of(a))
             if plat and not os.path.isdir(os.path.join(sdk_bundle(), "Developer/Platforms", f"{plat}.platform",
@@ -1294,7 +1309,9 @@ def test(a, run=True, build=True):
         xctestrun = xcode_xctestruns(a, xctestrun)
         if data.get("xctestrunNote"):
             say(data["xctestrunNote"])
-        if not run:
+        if chain and ok:
+            print("** TEST BUILD SUCCEEDED **\n", flush=True)
+        elif not run and not chain:
             print("** TEST BUILD SUCCEEDED **")
             return 0
     if not xctestrun and not build:   # test-without-building -scheme: the scheme's from its build-for-testing, as Xcode
@@ -1445,6 +1462,34 @@ def default_result_bundle(a, derived, xctestrun):
                       "Test-%s-%s.xcresult" % (scheme, time.strftime("%Y.%m.%d_%H-%M-%S-%z")))
     os.makedirs(os.path.dirname(rb), exist_ok=True)
     return rb
+
+
+def chained_build_failed(a, build_log):
+    """build-for-testing's failure when test-without-building follows on the command line (Xcode 27.2, stderr): its
+    verdict and "The following build commands failed:" (each failed step, the build-for-testing itself, the count)"""
+    try:
+        with open(build_log) as f:
+            log = json.load(f).get("log") or {}
+    except (TypeError, OSError, ValueError):
+        log = {}
+    failed = []
+
+    def walk(n):
+        c = n.get("commandInvocationDetails")
+        if c and n.get("result") == "failed":
+            failed.append((c.get("commandDetails") or "").split("\n")[0])
+        for x in n.get("subsections") or []:
+            walk(x)
+    for n in log.get("subsections") or []:
+        walk(n)
+    kind, path = container(a)
+    name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
+    failed.append("Building %s %s for testing with scheme %s" % ("workspace" if kind == "--workspace" else "project",
+                                                                  name, a.opts.get("-scheme", name)))
+    sys.stdout.flush()
+    print("** TEST BUILD FAILED **\n\n\nThe following build commands failed:\n%s\n(%d failure%s)" % (
+        "".join("\t%s\n" % f for f in failed).rstrip("\n"), len(failed), "" if len(failed) == 1 else "s"),
+        file=sys.stderr, flush=True)
 
 
 def failed_test_build(a, rb, build_log):
@@ -1760,6 +1805,8 @@ def main(argv):
                 return 65
         elif act == "test":
             return test(a)
+        elif act == "build-for-testing" and actions[actions.index(act) + 1:actions.index(act) + 2] == ["test-without-building"]:
+            return test(a, run=False, chain=True)
         elif act == "build-for-testing":
             return test(a, run=False)
         elif act == "test-without-building":
