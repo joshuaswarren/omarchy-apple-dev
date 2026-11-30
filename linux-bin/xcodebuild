@@ -921,7 +921,13 @@ def failed_start_bundle(a, message, title=None):
     xr = a.opts.get("-xctestrun") or newest_xctestrun(a)
     if xr:
         cmd += ["--xctestrun", xr]
-    subprocess.run(cmd, stdout=subprocess.DEVNULL)
+    kind, path = container(a)
+    env = dict(os.environ, X86SIM_XCODEBUILD_PROJECT=os.path.splitext(os.path.basename((path or "").rstrip("/")))[0],
+               X86SIM_XCODEBUILD_SCHEME=a.opts.get("-scheme", ""), X86SIM_XCODEBUILD_SOURCE=os.getcwd())
+    default = next((n for n, d in scheme_plans(a) if d), None) if a.opts.get("-scheme") else None
+    if default:   # (a scheme with test plans: the bundle names its default plan, as Xcode's)
+        env["X86SIM_XCODEBUILD_PLAN"] = default
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, env=env)
 
 
 def phones_of(a, boot=True):
