@@ -9,9 +9,14 @@ import os
 import stat
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from path_helpers import path_without  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CC = ROOT / "sdk-free/cc.sh"
@@ -338,7 +343,7 @@ esac
     def test_no_swiftc_on_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             e, home, res, _ = self._rig(tmp)
-            e["PATH"] = "/usr/bin:/bin"
+            e["PATH"] = path_without("swiftc", "/usr/bin:/bin", Path(tmp))
             r = subprocess.run(
                 ["bash", str(ROOT / "sdk-free/swift/build-stdlib.sh")],
                 env=e, capture_output=True, text=True)

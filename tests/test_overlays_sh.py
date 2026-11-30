@@ -23,6 +23,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from path_helpers import path_without  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "sdk-free" / "swift" / "overlays.sh"
 
@@ -290,11 +294,9 @@ class OverlaysSh(unittest.TestCase):
     def test_missing_swiftc_refused(self):
         env = build_env(self.t)
         (self.t / "bin/swiftc").unlink()
-        # A runner may carry a real Swift toolchain: drop every PATH entry
-        # that resolves a swiftc so "not on PATH" actually holds.
-        env["PATH"] = os.pathsep.join(
-            d for d in env["PATH"].split(os.pathsep)
-            if not (Path(d) / "swiftc").exists())
+        # A runner may carry a real Swift toolchain: hide every swiftc on PATH
+        # so "not on PATH" actually holds (and bash is still found).
+        env["PATH"] = path_without("swiftc", env["PATH"], self.t)
         r = self.run_script(env)
         self.assertEqual(r.returncode, 1)
         self.assertIn("swiftc is not on PATH", r.stderr)

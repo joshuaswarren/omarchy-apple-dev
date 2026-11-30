@@ -5,6 +5,9 @@ set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
 repo=$here/..
 cd "$repo" || exit 1
+# The ibtool tests check what tools/ibtool itself refuses: on a machine with Swift Build installed
+# (swiftbuild/install.sh) it would hand those inputs to sweetpad's ibtool instead and succeed.
+export OAD_IBTOOL_STRICT=1
 fail=0
 tmp_selftest=$(mktemp)
 trap 'rm -f "$tmp_selftest"' EXIT
