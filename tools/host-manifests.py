@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Answer as on a Mac the manifests of direct dependencies that test the build host.
+"""Answer as on a Mac the manifests of dependencies that test the build host.
 
     host-manifests.py <package dir>      (an xtool package, e.g. omarchy-xtool)
     host-manifests.py --self-test
@@ -13,13 +13,19 @@ for iOS. On a Mac the same manifest answers for macOS, which is what the iOS
 build expects.
 
 The tool resolves the package (swift package resolve: it fetches the
-dependencies, as xtool dev build does next), finds the direct dependencies
-whose manifest has an #if / #elseif on canImport(Darwin), os(macOS) or
-os(Linux), copies each into <package>/.host-manifests/<name> with those tests
-answered as on a Mac (true, true, false), declares it by path in place of its
-URL, and resolves again. A dependency of a dependency is reported and left as
-is: xtool builds the app from a package of its own, where a path declared
-here does not replace it. Running it twice changes nothing more.
+dependencies, as xtool dev build does next), finds the dependencies whose
+manifest has an #if / #elseif on canImport(Darwin), os(macOS) or os(Linux),
+copies each into <package>/.host-manifests/<name> with those tests answered
+as on a Mac (true, true, false), and declares it by path, then resolves
+again. A direct dependency's URL declaration is replaced in place. A
+dependency of a dependency gets a new .package(path:) declaration in the
+root manifest's dependencies array: a path declared at the root overrides a
+remote dependency of the same identity anywhere in the graph, the same
+override `swift package edit` writes down, so its copy answers its manifest
+too — its binary URLs and checksums kept. The second resolve rebinds the
+dependency to the copy (its remote checkout stays as the resolved remote's
+cache, as under `swift package edit`). Running it twice changes nothing
+more.
 
 A refusal leaves the package as it was: the root manifest and the host copies
 are put back as they were when a step refuses, and a dependency identity
@@ -238,15 +244,89 @@ def declare_by_path(package_swift, call, name):
         f.write(text)
 
 
+def declare_transitive_by_path(package_swift, name):
+    """A dependency of a dependency declared by path in the root manifest:
+    .package(path: "{COPIES}/name") is added to the dependencies: array of
+    the top-level Package( call. The array is found with the same scanner
+    the rest of the tool uses — comments, nested block comments, string
+    literals — and the label is read at the call's own depth, so a target's
+    dependencies: inside targets: is not the argument. A declaration of an
+    earlier run is kept; anything the scanner cannot read exactly is
+    refused rather than guessed at."""
+    text = open(package_swift).read()
+    mark = f'.package(path: "{COPIES}/{name}")'
+    if mark in text:
+        return
+    label = re.compile(r"(?<![\w.])dependencies\s*:")
+    call = re.compile(r"(?<![\w.])Package\s*\(")
+    i, package = 0, None
+    while i < len(text) and package is None:
+        if text.startswith(("//", "/*"), i):
+            i = skip_comment(text, i)
+        elif text[i] == '"':
+            i = skip_string(text, i)
+        elif text.startswith('#"', i):
+            sys.exit("host-manifests: Package.swift has a raw string (#\"...\"), not supported, left as is")
+        elif (m := call.match(text, i)):
+            package = m
+        else:
+            i += 1
+    if package is None:
+        sys.exit(f"host-manifests: Package.swift has no Package( call, "
+                 f"the dependency of a dependency {name} cannot be declared, left as is")
+    depth, i, insert = 1, package.end(), None
+    while depth:
+        if i >= len(text):
+            sys.exit("host-manifests: Package.swift has a Package( call without its "
+                     "closing parenthesis, left as is")
+        if text.startswith(("//", "/*"), i):
+            i = skip_comment(text, i)
+        elif text[i] == '"':
+            i = skip_string(text, i)
+        elif text.startswith('#"', i):
+            sys.exit("host-manifests: Package.swift has a raw string (#\"...\"), not supported, left as is")
+        elif text[i] in "()":
+            depth += 1 if text[i] == "(" else -1
+            i += 1
+        elif depth == 1 and (m := label.match(text, i)):
+            if insert is not None:
+                sys.exit("host-manifests: Package.swift has a second dependencies: argument, "
+                         f"the dependency of a dependency {name} cannot be declared, left as is")
+            j = m.end()
+            while True:  # past whitespace and comments, the argument must start there
+                while j < len(text) and text[j].isspace():
+                    j += 1
+                if text.startswith(("//", "/*"), j):
+                    j = skip_comment(text, j)
+                else:
+                    break
+            if j >= len(text) or text[j] != "[":
+                sys.exit("host-manifests: the dependencies: argument is not an array literal, "
+                         f"the dependency of a dependency {name} cannot be declared, left as is")
+            insert = j + 1
+            i = j + 1
+        else:
+            i += 1
+    if insert is None:
+        sys.exit("host-manifests: Package.swift has no dependencies: argument, "
+                 f"the dependency of a dependency {name} cannot be declared, left as is")
+    text = text[:insert] + f'\n        .package(path: "{COPIES}/{name}"),' + text[insert:]
+    with open(package_swift, "w") as f:
+        f.write(text)
+
+
 def resolve(package):
     print("swift package resolve (fetches the dependencies)")
     subprocess.run(["swift", "package", "resolve"], cwd=package, check=True)
 
 
 def rewrite(package, checkouts, direct):
-    """The rewrite phase: the direct dependencies whose manifest tests the
-    build host are copied into .host-manifests with their host tests answered
-    as on a Mac, and declared by path in the root manifest.
+    """The rewrite phase: the dependencies whose manifest tests the build
+    host are copied into .host-manifests with their host tests answered as
+    on a Mac, and declared by path in the root manifest — a direct
+    dependency's URL declaration replaced in place, a dependency of a
+    dependency overridden by a new path declaration (what `swift package
+    edit` writes down).
 
     The phase is a transaction: when a step refuses, the root manifest and the
     host copies are put back as they were, and the copies this run created are
@@ -264,11 +344,6 @@ def rewrite(package, checkouts, direct):
             source = os.path.join(checkouts, name)
             if not os.path.isdir(source) or not tests_host(source):
                 continue
-            call = direct.get(name.lower())
-            if not call:
-                said.append(f"{name}: its manifest tests the build host; left as is "
-                            "(a dependency of a dependency)")
-                continue
             copy = os.path.join(copies, name)
             os.makedirs(copies, exist_ok=True)
             if os.path.exists(copy):
@@ -285,9 +360,16 @@ def rewrite(package, checkouts, direct):
             shutil.copytree(source, copy, symlinks=True, ignore=shutil.ignore_patterns(".git"))
             writable(copy)
             lines = answer_as_mac(copy)
-            declare_by_path(package_swift, call, name)
-            said.append(f"{name}: {lines} host test(s) answered as on a Mac, "
-                        f"declared by path ({COPIES}/{name})")
+            call = direct.get(name.lower())
+            if call:
+                declare_by_path(package_swift, call, name)
+                said.append(f"{name}: {lines} host test(s) answered as on a Mac, "
+                            f"declared by path ({COPIES}/{name})")
+            else:
+                declare_transitive_by_path(package_swift, name)
+                said.append(f"{name}: {lines} host test(s) answered as on a Mac, "
+                            f"declared by path override ({COPIES}/{name}; "
+                            "a dependency of a dependency)")
     except BaseException:
         for copy in created:
             force_rmtree(copy)
@@ -322,7 +404,7 @@ def run(package, resolve_fn=resolve):
     if rewrite(package, checkouts, direct):
         resolve_fn(package)
     else:
-        print("no direct dependency tests the build host")
+        print("no dependency tests the build host")
 
 
 def _exits(f, *args):
@@ -457,6 +539,54 @@ def self_test():
         resolved = []
         duplicate_refusal = _refusal(run, duplicate, lambda package: resolved.append(package))
         duplicate_after = open(duplicate_pkg, "rb").read()
+        # A dependency of a dependency is overridden by path as well: the
+        # copy is taken at its resolved checkout with its host tests
+        # answered, the override is declared in the root dependencies array
+        # — a target's own dependencies: is not the argument.
+        trans = os.path.join(root, "trans")
+        checkout = os.path.join(trans, ".build", "checkouts", "Turf")
+        os.makedirs(checkout)
+        with open(os.path.join(checkout, "Package.swift"), "w") as f:
+            f.write("#if canImport(Darwin)\n"
+                    '.binaryTarget(url: "https://example.test/turf.xcframework.zip", '
+                    'checksum: "abc123")\n'
+                    "#endif\n")
+        trans_pkg = os.path.join(trans, "Package.swift")
+        with open(trans_pkg, "w") as f:
+            f.write('let package = Package(\n'
+                    '  name: "app",\n'
+                    '  dependencies: [\n'
+                    '    .package(url: "https://github.com/a/Alpha.git", from: "1.0.0"),\n'
+                    '  ],\n'
+                    '  targets: [\n'
+                    '    .target(name: "app", dependencies: []),\n'
+                    '  ]\n'
+                    ')\n')
+        trans_resolved = []
+        run(trans, lambda package: trans_resolved.append(package))
+        trans_after = open(trans_pkg).read()
+        trans_copy = open(os.path.join(trans, COPIES, "Turf", "Package.swift")).read()
+        trans_checkout = os.path.exists(checkout)
+        # A second run changes nothing more: the copy is remade the same
+        # and the declaration of the earlier run is kept.
+        run(trans, lambda package: trans_resolved.append("again"))
+        trans_again = open(trans_pkg).read()
+        # A root manifest without a dependencies: array literal refuses to
+        # declare the override, and leaves the package as it was.
+        nodeps = os.path.join(root, "nodeps")
+        nodeps_checkout = os.path.join(nodeps, ".build", "checkouts", "Turf")
+        os.makedirs(nodeps_checkout)
+        with open(os.path.join(nodeps_checkout, "Package.swift"), "w") as f:
+            f.write("#if os(macOS)\nlet x = 1\n#endif\n")
+        nodeps_pkg = os.path.join(nodeps, "Package.swift")
+        with open(nodeps_pkg, "w") as f:
+            f.write('let package = Package(\n'
+                    '  name: "app",\n'
+                    '  targets: []\n'
+                    ')\n')
+        nodeps_before = open(nodeps_pkg, "rb").read()
+        nodeps_refusal = _refusal(run, nodeps, lambda package: None)
+        nodeps_after = open(nodeps_pkg, "rb").read()
         checks = [
             ("finds a host test", found),
             ("no host test left", not tests_host(lib)),
@@ -501,6 +631,24 @@ def self_test():
             ("the refusal counts the declarations", "2 times" in str(duplicate_refusal)),
             ("a duplicate identity is refused before anything is written",
              duplicate_after == duplicate_before and not resolved),
+            ("a dependency of a dependency declared by path override",
+             f'dependencies: [\n        .package(path: "{COPIES}/Turf"),' in trans_after),
+            ("the override keeps the direct declarations",
+             '.package(url: "https://github.com/a/Alpha.git", from: "1.0.0")' in trans_after),
+            ("a target's dependencies: is not the argument",
+             '.target(name: "app", dependencies: []),' in trans_after),
+            ("the transitive copy answers as on a Mac", "#if true" + MARK in trans_copy),
+            ("the transitive copy keeps the binary URL and checksum",
+             'url: "https://example.test/turf.xcframework.zip"' in trans_copy
+             and 'checksum: "abc123"' in trans_copy),
+            ("the remote checkout stays, bound out by the override", trans_checkout),
+            ("the override resolves again", trans_resolved == [trans, trans, "again", "again"]),
+            ("a second run changes nothing more", trans_again == trans_after),
+            ("a root manifest without dependencies: refuses",
+             "dependencies:" in str(nodeps_refusal)),
+            ("the refusal leaves the manifest and the copies as they were",
+             nodeps_after == nodeps_before
+             and not os.path.exists(os.path.join(nodeps, COPIES))),
         ]
         failed = [n for n, ok in checks if not ok]
         if failed:

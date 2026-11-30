@@ -43,6 +43,19 @@ import xml.etree.ElementTree as ET
 TOK_STOP = set('=;,"{}()')
 
 
+# NeXTSTEP bytes 0x80-0xFD as Unicode (CoreFoundation's table; 0xFE and 0xFF are not characters)
+NEXTSTEP_HIGH = (
+    "\xa0\xc0\xc1\xc2\xc3\xc4\xc5\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf"
+    "\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd9\xda\xdb\xdc\xdd\xde\xb5\xd7\xf7"
+    "\xa9\xa1\xa2\xa3\u2044\xa5\u0192\xa7\xa4\u2019\u201c\xab\u2039\u203a\ufb01\ufb02"
+    "\xae\u2013\u2020\u2021\xb7\xa6\xb6\u2022\u201a\u201e\u201d\xbb\u2026\u2030\xac\xbf"
+    "\xb9\u02cb\xb4\u02c6\u02dc\xaf\u02d8\u02d9\xa8\xb2\u02da\xb8\xb3\u02dd\u02db\u02c7"
+    "\u2014\xb1\xbc\xbd\xbe\xe0\xe1\xe2\xe3\xe4\xe5\xe7\xe8\xe9\xea\xeb"
+    "\xec\xc6\xed\xaa\xee\xef\xf0\xf1\u0141\xd8\u0152\xba\xf2\xf3\xf4\xf5"
+    "\xf6\xe6\xf9\xfa\xfb\u0131\xfc\xfd\u0142\xf8\u0153\xdf\xfe\xff"
+)
+
+
 class PlistParser:
     """Parses the OpenStep ASCII plist used by project.pbxproj."""
 
@@ -89,14 +102,34 @@ class PlistParser:
             return self.array()
         return self.bare()
 
+    def escape(self, i):
+        """The character a backslash escape at s[i:] stands for and its length, as CoreFoundation's old-style
+        plist reader takes them (checked with plutil on macOS): \\n \\t \\r \\a \\b \\f \\v; \\U and one to four
+        hex digits; one to three octal digits, a byte in the NeXTSTEP encoding; any other character stands for
+        itself. Xcode writes shell scripts with \\n and \\t and other characters as \\Uxxxx."""
+        e = self.s[i]
+        if e == "U":
+            m = re.match(r"[0-9a-fA-F]{1,4}", self.s[i + 1 : i + 5])
+            if not m or int(m.group(0), 16) == 0:
+                self.error("bad \\U escape")
+            return chr(int(m.group(0), 16)), 1 + len(m.group(0))
+        m = re.match(r"[0-7]{1,3}", self.s[i : i + 3])
+        if m:
+            b = int(m.group(0), 8)
+            if b == 0 or b > 0xFD:
+                self.error("bad octal escape")
+            return (chr(b) if b < 0x80 else NEXTSTEP_HIGH[b - 0x80]), len(m.group(0))
+        return {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}.get(e, e), 1
+
     def quoted(self):
         self.i += 1
         out = []
         while self.i < len(self.s):
             c = self.s[self.i]
             if c == "\\" and self.i + 1 < len(self.s):
-                out.append(self.s[self.i + 1])
-                self.i += 2
+                ch, n = self.escape(self.i + 1)
+                out.append(ch)
+                self.i += 1 + n
                 continue
             if c == '"':
                 self.i += 1
