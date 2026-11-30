@@ -23,6 +23,8 @@
 #                      the same app layout as --device, built for the iOS Simulator
 #                      (arm64-apple-ios-simulator); install it into a booted simulator.
 #
+# TRIPLE builds for another target, e.g. arm64-apple-tvos, arm64_32-apple-watchos or
+# arm64-apple-xros (default: xtool's, arm64-apple-ios); see docs/OTHER-PLATFORMS.md.
 # BUILD_NUMBER sets CFBundleVersion (default: UTC yyyymmddHHMM, always increasing).
 # XCODE_VERSION/XCODE_BUILD stamp DTXcode when the SDK came from a .xip.
 set -euo pipefail
@@ -75,6 +77,8 @@ fi
 # actool's --platform: the app's own platform (the iOS car schema either way)
 platform=iphoneos
 [ "$simulator" = 1 ] && platform=iphonesimulator
+# TRIPLE builds for another platform: the icon step reads it from the built app
+[ -n "${TRIPLE:-}" ] && platform=
 if [ "$upload" = 1 ]; then
   : "${ASC_KEY_ID:?--upload needs ASC_KEY_ID}" "${ASC_ISSUER_ID:?--upload needs ASC_ISSUER_ID}"
   : "${ASC_KEY_PATH:?--upload needs ASC_KEY_PATH (the .p8 file)}"
@@ -85,9 +89,10 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 echo "== 1. Release build =="
 if [ "$simulator" = 1 ]; then
-  xtool dev build --configuration "${CONFIGURATION:-release}" --triple arm64-apple-ios-simulator
+  # TRIPLE picks another simulator (arm64-apple-tvos-simulator, ...); the iOS Simulator by default
+  xtool dev build --configuration "${CONFIGURATION:-release}" --triple "${TRIPLE:-arm64-apple-ios-simulator}"
 else
-  xtool dev build --configuration "${CONFIGURATION:-release}"
+  xtool dev build --configuration "${CONFIGURATION:-release}" ${TRIPLE:+--triple "$TRIPLE"}
 fi
 app=$(find xtool -maxdepth 1 -name '*.app' -print -quit)
 [ -n "$app" ] || { echo "no .app under xtool/" >&2; exit 1; }
