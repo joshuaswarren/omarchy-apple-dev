@@ -1,6 +1,62 @@
 # Changelog
 
-## Unreleased
+## v0.4.9 - 2026-11-30
+
+### `asc.py` enables the capabilities the app requests
+
+- `asc.py identity` now grants, on the bundle ID, every capability the
+  app's entitlements request — Sign in with Apple, push, Associated
+  Domains — instead of only App Groups, matching what Xcode's automatic
+  signing does on the first build. An app that needs more than App
+  Groups no longer stops in `capability_entitlements` for a manual
+  portal visit (#192).
+- The offline TEST identity profile gets the same grants, so `ship.sh`
+  and `flutter/ship.sh` validation without `ASC_KEY_ID` no longer stops
+  an app that requests push, Sign in with Apple or Associated Domains
+  (#191).
+
+### flutter: the Runner resources phase is packaged, and the no-extension ghost is gone
+
+- `xcode_settings.py` gains `--resources` (every Copy Bundle Resources
+  phase file, not only storyboards), and `build.sh` copies each into the
+  bundle at its project path, keeping `X.lproj` directories so localized
+  `InfoPlist.strings` land in their locale directory as Xcode assembles
+  them (#186, #193).
+- A plan with no extensions left a bare newline in `exts`, which created
+  an empty PlugIns directory and leaked the platform string into the
+  dSYM pass ("no dSYM for 15.0.appex"). The parsed extension list is
+  whitespace-stripped so the empty case is truly empty (#187, #193).
+- `build.sh` detects the transitive Linux-manifest failure mode (a
+  package gating its target on `canImport(Darwin)` picks the Linux
+  branch on the build host) and prints the editable-copy override hint;
+  the README documents the verified flow (#185, #193).
+
+### host-manifests: transitive checkouts get the build-host rewrite too
+
+- A transitive dependency whose `Package.swift` tests the build host
+  (Turf 4.0.0 under MapboxCommon selects its binary target under
+  `#if canImport(Darwin)`) was reported and left as is, so the manifest
+  still answered for Linux on the cross-build host and the Darwin
+  branch was never selected. The rewrite phase now copies a resolved
+  transitive checkout into `.host-manifests/<name>` and answers its host
+  tests as on a Mac — binary URLs and checksums kept — and declares it
+  by path in the root manifest (#215, fixes #185).
+
+### kmp: Compose resources of dependency modules are bundled
+
+- `ios-kmp.init.gradle` takes Compose resources from
+  `<target>AggregateResources`, which also collects those of the modules
+  and libraries the project depends on, instead of
+  `assemble<Target>MainResources`, which has only the project's own.
+  When the plugin has no aggregate task, the previous task and
+  directory are used (#190, fixes #189).
+
+### ibtool: the `retina6_12` storyboard device is known
+
+- `tools/ibtool` gains `retina6_12` (393×852 pt): Xcode's storyboard
+  device ID for the 6.1" iPhone 14 Pro / 15 / 15 Pro / 16, emitted by
+  default in Expo's `SplashScreen.storyboard`. Without it `ibtool`
+  aborts with `device 'retina6_12' unsupported` (#188).
 
 ### Fedora 45 install notes: libxml2 2.13 and an LLD `ld`
 
@@ -15,6 +71,27 @@
   Making Fedora's `ld.lld` the `ld` alternative fixes it, and `.build/out`
   must be deleted after a failed run because SwiftBuild caches the result.
   Receipt: `receipts/2026-11-23-fedora-45-asahi-distrobox.md`.
+
+### Stale doc pointers removed
+
+- The docs no longer point at the removed `FINDINGS.md`; each fact it
+  referenced is stated where it is used (#178).
+
+### Offline test coverage across the sdk-free tools
+
+- A run of PRs fills the suite so a host with no Xcode SDK still checks
+  most of the tree: `xcodeproj2xtool`'s pure helpers plus a gate on its
+  self-test (#194), the flutter tool helpers and sdk-free plist tools
+  (#195), `gen-shell-package` over a fixture app plus a gate on
+  macho-align's self-test (#197), the ungated golden self-checks plus
+  `keyorder` and `simview` (#198), macho-lint's per-image checks and
+  host-manifests' helpers (#199), the `install_name_tool` shim over
+  synthetic Mach-O (#200), the sdk-free overlay tools and `mkapp`
+  (#201), `fill-team-prefix` (#202), the swift gen drivers, dumpgen
+  parsers and `first_use_order` (#203), the sdk-free shims and small
+  tools (#204), and the sdk-free shell entry points over stub tools
+  (#205).
+
 ## v0.4.8 - 2026-11-24
 
 ### `p`, `po` and `expression` work in `device-run.sh --lldb`
