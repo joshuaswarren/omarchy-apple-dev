@@ -880,6 +880,45 @@ def match_destination(kv, devs):
     return c[0] if c else None
 
 
+def compatible_destinations(scheme, devs=None):
+    """xcodebuild's list of a scheme's destinations (Xcode 27.2): the placeholders, then every simulator (here: the
+    x86Sim devices), by name"""
+    out = ["\tDestinations compatible with the \"%s\" scheme:" % scheme]
+    for plat, ph in (("iOS", "DVTiPhonePlaceholder-iphoneos"), ("iOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-iphonesimulator"),
+                     ("tvOS", "DVTiOSDevicePlaceholder-appletvos"), ("tvOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-appletvsimulator"),
+                     ("visionOS", "DVTiOSDevicePlaceholder-xros"), ("visionOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-xrsimulator"),
+                     ("watchOS", "DVTiOSDevicePlaceholder-watchos"), ("watchOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-watchsimulator")):
+        out.append("\t\t{ platform:%s, id:dvtdevice-%s:placeholder, name:Any %s Device }" % (plat, ph, plat))
+    for d in sorted(x86sim_devices() if devs is None else devs, key=lambda d: d["name"]):
+        out.append("\t\t" + destination_line(d))
+    # (then Xcode's incompatible ones: on a Mac, the Mac itself for an iOS scheme; x86Sim has no Mac to list)
+    out += ["", "\tDestinations incompatible with the \"%s\" scheme:" % scheme]
+    return "\n".join(out)
+
+
+def first_testable(a):
+    """the scheme's first test bundle ("XCTestDemoTests.xctest"): Xcode's name for a run it refused, or None"""
+    m = re.search(r"<Testables>.*?<BuildableReference\b[^>]*?BuildableName\s*=\s*\"([^\"]+)\"", scheme_text(a) or "", re.S)
+    return m.group(1) if m else None
+
+
+def failed_start_bundle(a, message, title=None):
+    """the result bundle Xcode writes for a test run it refused before starting (-resultBundlePath): the action failed
+    to start, the error its issue (x86sim test --start-error)"""
+    rb = a.opts.get("-resultBundlePath", "").rstrip("/")
+    x = x86sim()
+    if not rb or not x or os.path.exists(rb):
+        return
+    cmd = [x, "test", "--start-error", message, "--result-bundle", rb, "--out", rb + ".x86sim", "--quiet"]
+    title = title or first_testable(a)
+    if title:
+        cmd += ["--start-title", title]
+    xr = a.opts.get("-xctestrun") or newest_xctestrun(a)
+    if xr:
+        cmd += ["--xctestrun", xr]
+    subprocess.run(cmd, stdout=subprocess.DEVNULL)
+
+
 def phones_of(a, boot=True):
     """the x86Sim devices the destinations name, in order ($XCODEBUILD_PHONE first), as Xcode finds its simulators
     (match_destination): a device that is off is booted, as Xcode boots a simulator; none matching is xcodebuild's
@@ -893,17 +932,14 @@ def phones_of(a, boot=True):
         devs = x86sim_devices() if devs is None else devs
         d = match_destination(kv, devs)
         if not d:
-            spec = dict(kv)
-            if "id" not in spec:
-                spec.setdefault("OS", "latest")
-            print("xcodebuild: error: Unable to find a device matching the provided destination specifier:\n\t\t{ %s }\n\n"
-                  "\tThe requested device could not be found because no available devices matched the request.\n\n"
-                  "\tDestinations compatible with the \"%s\" scheme:\n%s" % (
-                      ", ".join("%s:%s" % (k, spec[k]) for k in ("platform", "id", "OS", "name") if k in spec),
-                      a.opts.get("-scheme") or (xctestrun_scheme(a.opts["-xctestrun"]) if a.opts.get("-xctestrun") else "")
-                      or "", "".join("\t\t%s\n" % destination_line(x)
-                                                        for x in sorted(devs, key=lambda x: x["name"]))),
-                  file=sys.stderr)
+            # Xcode 27.2: the error (no echo of the specifier), the scheme's destinations, the bundle of a run that
+            # failed to start with that error as its issue; exit 70
+            scheme = a.opts.get("-scheme") or (xctestrun_scheme(a.opts["-xctestrun"]) if a.opts.get("-xctestrun") else "") or ""
+            msg = ("Unable to find a device matching the provided destination specifier:\n\n"
+                   "\tThe requested device could not be found because no available devices matched the request.\n\n"
+                   + compatible_destinations(scheme, devs))
+            print("xcodebuild: error: " + msg, file=sys.stderr, flush=True)
+            failed_start_bundle(a, msg)
             sys.exit(70)
         if boot and not d["running"]:
             boot_device(d)
@@ -1257,6 +1293,18 @@ def test(a, run=True, build=True, chain=False):
         print(repetition_note(a) + "\n", flush=True)
     if rb and a.opts.get("-resultBundlePath") and "-quiet" not in a.flags:
         print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
+    plan = a.opts.get("-testPlan")
+    plans = [n for n, _ in scheme_plans(a)] if plan and a.opts.get("-scheme") else []
+    if plans and plan not in plans:
+        # Xcode 27.2: refused before anything builds or runs (exit 64), the bundle's action failed to start
+        kind, path = container(a)
+        name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
+        scheme = a.opts["-scheme"]
+        msg = "Scheme \u201c%s\u201d does not have an associated test plan named \u201c%s\u201d." % (scheme, plan)
+        print("xcodebuild: error: Failed to build %s %s with scheme %s.: %s" % (
+            "workspace" if kind == "--workspace" else "project", name, scheme, msg), file=sys.stderr, flush=True)
+        failed_start_bundle(a, msg, title=scheme)
+        return 64
     if build:
         with plan_for_sweetpad(a):
             ok, data, build_log = logged_build(["test", "build"], a, rb, keep=run or chain)
@@ -1415,6 +1463,8 @@ def run_x86sim_test(a, x, phones, source, build, build_log, rb, xctestrun):
         say("run: " + " ".join(shlex.quote(c) for c in cmd))
     # (xcodebuild's messages name the container as given: "project X" for -project, else "workspace X")
     env = dict(os.environ, X86SIM_XCODEBUILD_CONTAINER="project" if container(a)[0] == "--project" else "workspace")
+    if first_testable(a):   # (the title of a run's bundle when x86sim test refuses it: -only-testing of no target)
+        env["X86SIM_XCODEBUILD_FIRST_TESTABLE"] = first_testable(a)
     r = subprocess.run(cmd, env=env)
     if r.returncode == 70:   # xcodebuild's refusal (an -only-testing of no test target): its error line said it
         return 70
@@ -1787,15 +1837,7 @@ def main(argv):
         sdk = sdk_of(a)
         # as Xcode 27.2: the placeholders, then every simulator (here: the x86Sim devices), by name
         print("Command line invocation:\n    %s %s\n" % (XCODEBUILD_PATH, " ".join(invocation_arg(x) for x in argv)))
-        print(f"\n\n\tDestinations compatible with the \"{a.opts.get('-scheme', '')}\" scheme:")
-        for plat, ph in (("iOS", "DVTiPhonePlaceholder-iphoneos"), ("iOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-iphonesimulator"),
-                         ("tvOS", "DVTiOSDevicePlaceholder-appletvos"), ("tvOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-appletvsimulator"),
-                         ("visionOS", "DVTiOSDevicePlaceholder-xros"), ("visionOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-xrsimulator"),
-                         ("watchOS", "DVTiOSDevicePlaceholder-watchos"), ("watchOS Simulator", "DVTiOSDeviceSimulatorPlaceholder-watchsimulator")):
-            print("\t\t{ platform:%s, id:dvtdevice-%s:placeholder, name:Any %s Device }" % (plat, ph, plat))
-        for d in sorted(x86sim_devices(), key=lambda d: d["name"]):
-            print("\t\t" + destination_line(d))
-        print()
+        print("\n\n" + compatible_destinations(a.opts.get("-scheme", "")))
         return 0
     actions = a.actions or ["build"]
     if "-quiet" not in a.flags:
