@@ -5119,12 +5119,6 @@ SB_SELF_TEST = (
     ("dotnet HelloNet LaunchScreen.storyboardc",
      "HelloNet/LaunchScreen.storyboard",
      "HelloNet/LaunchScreen.storyboardc"),
-    # The splash screen .NET MAUI's Resizetizer writes (dotnet new maui): a
-    # frame-based image view and an sRGB background whose components need
-    # -Double values. Golden from Xcode 27.2 (27B52).
-    ("MAUI HelloMaui MauiSplash.storyboardc",
-     "HelloMaui/MauiSplash.storyboard",
-     "HelloMaui/MauiSplash.storyboardc"),
     # Shimmer's example (facebookarchive/Shimmer, BSD): an iPad-only document from Xcode 5
     # (targetRuntime iOS.CocoaTouch.iPad). Golden from Xcode 27.2 (27B52).
     # RDVTabBarController's example (MIT): an opaque white in the gamma 2.2 gray space (UIColor.whiteColor).
@@ -5135,6 +5129,12 @@ SB_SELF_TEST = (
     ("Shimmer Logo Main_iPad.storyboardc",
      "ShimmerLogo/Base.lproj/Main_iPad.storyboard",
      "ShimmerLogo/Base.lproj/Main_iPad.storyboardc"),
+    # The splash screen .NET MAUI's Resizetizer writes (dotnet new maui): a
+    # frame-based image view and an sRGB background whose components need
+    # -Double values. Golden from Xcode 27.2 (27B52).
+    ("MAUI HelloMaui MauiSplash.storyboardc",
+     "HelloMaui/MauiSplash.storyboard",
+     "HelloMaui/MauiSplash.storyboardc"),
 )
 # (label, source, golden nib, --minimum-deployment-target): one scene nib that
 # Apple's ibtool writes differently below iOS 17 (tests/ibtool/golden-pre17,

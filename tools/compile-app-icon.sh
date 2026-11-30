@@ -7,8 +7,8 @@
 #
 # usage: tools/compile-app-icon.sh APP
 # PY and ACTOOL override the python and actool used (defaults as in ship.sh).
-# PLATFORM is actool's --platform (default iphoneos; ship.sh --simulator passes
-# iphonesimulator).
+# PLATFORM is actool's --platform (default: from the app's CFBundleSupportedPlatforms;
+# ship.sh --simulator passes iphonesimulator).
 set -euo pipefail
 app=${1:?usage: compile-app-icon.sh APP}
 [ -d "$app" ] || { echo "no app at $app" >&2; exit 1; }
@@ -31,7 +31,19 @@ trap 'rm -rf "$stage"' EXIT
 # ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES / _INCLUDE_ALL_APPICON_ASSETS) add the
 # --alternate-app-icon / --include-all-app-icons flags and every icon-bearing catalog of the
 # target to the same invocation, like Xcode compiles all of a target's catalogs in one call.
+# The platform comes from the built app (CFBundleSupportedPlatforms): a tvOS app's icon is a
+# .brandassets set (layered App Icon + Top Shelf images), compiled for --target-device tv.
 icon=${APP_ICON:-AppIcon}
+read -r platform device < <("$PY" -c 'import plistlib,sys
+p = (plistlib.load(open(sys.argv[1], "rb")).get("CFBundleSupportedPlatforms") or ["iPhoneOS"])[0]
+print({"AppleTVOS": "appletvos tv", "AppleTVSimulator": "appletvsimulator tv",
+       "WatchOS": "watchos watch", "WatchSimulator": "watchsimulator watch",
+       "XROS": "xros vision", "XRSimulator": "xrsimulator vision",
+       "iPhoneSimulator": "iphonesimulator -"}.get(p, "iphoneos -"))' "$app/Info.plist")
+# PLATFORM, when set, wins over the app's own platform.
+platform=${PLATFORM:-$platform}
+device_args=()
+[ "$device" = - ] || device_args=(--target-device "$device")
 alt_args=()
 alt_names=${ALTERNATE_APP_ICONS:-}
 if [ -n "$alt_names" ]; then
@@ -49,13 +61,13 @@ for src in "Sources/$(basename "$app" .app)" .; do
   depth=; [ "$src" = . ] && depth="-maxdepth 4"
   # shellcheck disable=SC2086
   mapfile -t found < <(find -L "$src" $depth \( -name .build -o -name xtool \) -prune -o \
-    \( -name "*.appiconset" -type d -o -name "*.icon" -type d \) -print)
+    \( -name "*.appiconset" -type d -o -name "*.brandassets" -type d -o -name "*.icon" -type d \) -print)
   for f in "${found[@]}"; do
     # Every icon-bearing catalog and .icon of the target joins the call, as Xcode passes all
     # of a target's catalogs; actool selects by --app-icon / --alternate-app-icon /
     # --include-all-app-icons and drops the rest silently, like Apple's.
     case "$f" in
-      *.appiconset) catalogs+=("$(dirname "$f")") ;;
+      *.appiconset|*.brandassets) catalogs+=("$(dirname "$f")") ;;
       *.icon) catalogs+=("$f") ;;
     esac
   done
@@ -66,10 +78,10 @@ for f in ./*.icon; do [ -d "$f" ] && catalogs+=("$f"); done
 mapfile -t catalogs < <(for c in "${catalogs[@]}"; do readlink -f "$c"; done | sort -u)
 min=$("$PY" -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["MinimumOSVersion"])' "$app/Info.plist")
 case "${#catalogs[@]}" in
-  0) echo "no $icon.appiconset or $icon.icon in the project; App Store upload needs an app icon" ;;
+  0) echo "no $icon.appiconset, $icon.brandassets (tvOS) or $icon.icon in the project; App Store upload needs an app icon (APP_ICON in xtool.env names the set)" ;;
   *)
-    "$ACTOOL" "${catalogs[@]}" --compile "$app" --platform "${PLATFORM:-iphoneos}" --app-icon "$icon" \
-      "${alt_args[@]}" \
+    "$ACTOOL" "${catalogs[@]}" --compile "$app" --platform "$platform" --app-icon "$icon" \
+      "${device_args[@]}" "${alt_args[@]}" \
       --minimum-deployment-target "$min" --output-partial-info-plist "$stage/icon.plist" \
       --output-format human-readable-text
     "$PY" -c 'import plistlib,sys; p=sys.argv[1]; d=plistlib.load(open(p,"rb")); d.update(plistlib.load(open(sys.argv[2],"rb")))
@@ -94,7 +106,7 @@ for appex in "$app"/PlugIns/*.appex; do
     echo "  $exname: $exicon.appiconset is an empty placeholder; nothing to compile"
     continue
   fi
-  "$ACTOOL" "${exsets[0]}" --compile "$appex" --platform "${PLATFORM:-iphoneos}" --app-icon "$exicon" \
+  "$ACTOOL" "${exsets[0]}" --compile "$appex" --platform "$platform" --app-icon "$exicon" "${device_args[@]}" \
     --minimum-deployment-target "$min" --output-partial-info-plist "$stage/$exname-icon.plist" \
     --output-format human-readable-text
   "$PY" -c 'import plistlib,sys; p=sys.argv[1]; d=plistlib.load(open(p,"rb")); d.update(plistlib.load(open(sys.argv[2],"rb")))

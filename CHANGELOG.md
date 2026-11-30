@@ -1,7 +1,104 @@
 # Changelog
 
-## Unreleased
+## v0.4.9 - 2026-11-30
 
+### `asc.py` enables the capabilities the app requests
+
+- `asc.py identity` now grants, on the bundle ID, every capability the
+  app's entitlements request — Sign in with Apple, push, Associated
+  Domains — instead of only App Groups, matching what Xcode's automatic
+  signing does on the first build. An app that needs more than App
+  Groups no longer stops in `capability_entitlements` for a manual
+  portal visit (#192).
+- The offline TEST identity profile gets the same grants, so `ship.sh`
+  and `flutter/ship.sh` validation without `ASC_KEY_ID` no longer stops
+  an app that requests push, Sign in with Apple or Associated Domains
+  (#191).
+
+### flutter: the Runner resources phase is packaged, and the no-extension ghost is gone
+
+- `xcode_settings.py` gains `--resources` (every Copy Bundle Resources
+  phase file, not only storyboards), and `build.sh` copies each into the
+  bundle at its project path, keeping `X.lproj` directories so localized
+  `InfoPlist.strings` land in their locale directory as Xcode assembles
+  them (#186, #193).
+- A plan with no extensions left a bare newline in `exts`, which created
+  an empty PlugIns directory and leaked the platform string into the
+  dSYM pass ("no dSYM for 15.0.appex"). The parsed extension list is
+  whitespace-stripped so the empty case is truly empty (#187, #193).
+- `build.sh` detects the transitive Linux-manifest failure mode (a
+  package gating its target on `canImport(Darwin)` picks the Linux
+  branch on the build host) and prints the editable-copy override hint;
+  the README documents the verified flow (#185, #193).
+
+### host-manifests: transitive checkouts get the build-host rewrite too
+
+- A transitive dependency whose `Package.swift` tests the build host
+  (Turf 4.0.0 under MapboxCommon selects its binary target under
+  `#if canImport(Darwin)`) was reported and left as is, so the manifest
+  still answered for Linux on the cross-build host and the Darwin
+  branch was never selected. The rewrite phase now copies a resolved
+  transitive checkout into `.host-manifests/<name>` and answers its host
+  tests as on a Mac — binary URLs and checksums kept — and declares it
+  by path in the root manifest (#215, fixes #185).
+
+### kmp: Compose resources of dependency modules are bundled
+
+- `ios-kmp.init.gradle` takes Compose resources from
+  `<target>AggregateResources`, which also collects those of the modules
+  and libraries the project depends on, instead of
+  `assemble<Target>MainResources`, which has only the project's own.
+  When the plugin has no aggregate task, the previous task and
+  directory are used (#190, fixes #189).
+
+### ibtool: the `retina6_12` storyboard device is known
+
+- `tools/ibtool` gains `retina6_12` (393×852 pt): Xcode's storyboard
+  device ID for the 6.1" iPhone 14 Pro / 15 / 15 Pro / 16, emitted by
+  default in Expo's `SplashScreen.storyboard`. Without it `ibtool`
+  aborts with `device 'retina6_12' unsupported` (#188).
+
+### tvOS, watchOS and visionOS (pins not included)
+
+- These entries need commits in forks that `install-toolchain.sh` does not pin here: x86sim/xtool branch `omarchy-platforms` (`b0ab538`, on top of `7cc56c3`), x86sim/darwin-tools-linux-llvm `v1.1.0-x86sim.2` (lld arm64_32 chained fixups, x86sim/llvm-project `2a0358b`) and x86sim/AssetKit `604aad4` (on top of `d797d6e`). With the current pins the SDK has iOS only and these tests skip or fail.
+
+### Simulator builds for tvOS, watchOS and visionOS; watch-only apps
+
+- The SDK carries the AppleTVSimulator, WatchSimulator and XRSimulator platforms, and xtool builds for `arm64-apple-tvos-simulator`, `arm64-apple-watchos-simulator` and `arm64-apple-xros-simulator` (needs x86sim/xtool `b0ab538`, SDK stamp `epoch=6`). The installer puts actool, ibtool, xcstringstool and momc into every simulator platform; the iPhone simulator had none before.
+- A watch app with no companion iPhone app gets `WKWatchOnly` and not `WKRunsIndependentlyOfCompanionApp` (installd refuses both together); signing one embedded as `Watch/<Name>.app` sets its `WKCompanionAppBundleIdentifier` to the iPhone app's final identifier and swaps `WKWatchOnly` for `WKRunsIndependentlyOfCompanionApp`. xtool wrote `WKRunsIndependentlyOfCompanionApp`, and installd refused the app ("must specify the key WKCompanionAppBundleIdentifier").
+- `xtool sign --udid UDID [--device-name NAME]` registers a device with the team before signing, for devices reached only over the network; signing provisions a companion watch app (`Watch/<Name>.app`) like an extension.
+- `tests/simulators/run.sh` builds one SwiftUI app for the four simulator targets and checks the platform keys.
+
+### tvOS app icons and Top Shelf; `xtool sign`; Apple TV installs without sudo
+
+- The Linux `actool` compiles tvOS `.brandassets`: the layered App Icon (image stack with its layer images, flattened image and radiosity image), the App Store icon (idiom `marketing`) and the Top Shelf images, and writes `CFBundlePrimaryIcon` and `TVTopShelfImage` into the partial Info.plist. Needs x86sim/AssetKit `604aad4` (branch `omarchy/tvos-brandassets`, a fast-forward of `d797d6e`). Before, the set was skipped ("not supported by AssetKit") and tvOS apps had a blank icon and no Top Shelf image.
+  - Compared with Apple's actool 27.2: the same renditions, keys, CSI headers and metadata blocks, byte for byte; pixel bodies and identifier values differ (AssetKit hashes names differently). Apple's `assetutil --validate-file` accepts the output. The radiosity image is a blurred, padded copy of the flattened image in AssetKit's encoding, not Apple's.
+  - `tests/actool-tvos-brandassets/run.sh` compiles a two-layer stack and compares it with Apple's output.
+  - A layer image AssetKit cannot decode (JPEG, HEIC) keeps the stack and layers but gets no flattened or radiosity image, instead of failing the catalog; `CFBundlePrimaryIcon` only names a stack that was written; brand assets compile for tvOS only, as Apple's actool.
+- `tools/compile-app-icon.sh` (ship.sh step 3, device-run.sh) takes the platform from the built app, so tvOS, watchOS and visionOS icons compile for their platform, and it finds `.brandassets` sets. `ship.sh` takes `TRIPLE` (e.g. `arm64-apple-tvos`).
+- `xtool sign APP` (x86sim/xtool `b957645`) signs a built app for development without a device connection, for apps installed another way.
+- `tools/systemd/pymobiledevice3-tunneld.service.in` and docs/OTHER-PLATFORMS.md: a root `tunneld` service so Apple TV installs and launches run without sudo.
+- Checked on an Apple TV 4K (tvOS 27): SmartTube built with `TRIPLE=arm64-apple-tvos ship.sh --device`, signed with `xtool sign` as `com.designgears.smarttube`, installed over the Xcode-built app through `tunneld` as a normal user (its sign-in and history stayed) and launched with `developer dvt launch`. The home-screen icon was not checked on screen.
+
+### Bundle IDs as written; tvOS actool flags
+
+- xtool (x86sim/xtool `6a0f696`) registers bundle IDs as the project writes them, as Xcode does. Before, every ID got xtool's `XTL-<id>.` prefix, so a Linux build of an app installed next to the Xcode-built one, as a second app with its own data, instead of replacing it. The app decides once and its extensions follow: the exact ID when the team has it (for example registered by Xcode) or has neither form; the prefixed ID when only that one is registered (an app installed by xtool before keeps its identity); the prefix when Apple says the exact ID is not available (another team has it); other refusals, such as the free-team App ID limit, are reported with Apple's text. App groups follow the app: as written when registered or creatable, else an earlier xtool group (matched loosely, as before), else prefixed. An app that switches to the exact ID installs as a new app; the old `XTL-` one stays on the device with its data. `XTOOL_PREFIX_IDS=1` restores the old behavior.
+- The Linux `actool` takes `--leaderboard-identifier-prefix` and `--leaderboard-set-identifier-prefix`, which SwiftBuild passes for tvOS targets. It read the prefix as a catalog path and crashed, so tvOS apps with an asset catalog did not build. Test: `tests/actool-tvos-flags/run.sh`.
+- Checked: a tvOS release build of an app whose ID the free team registered through Xcode signed as `com.designgears.smarttube` with a tvOS development profile, without revoking a certificate.
+
+### arm64_32 chained fixups for watchOS
+
+- The SDK toolset comes from `x86sim/darwin-tools-linux-llvm` `v1.1.0-x86sim.2`: xtool-org's 1.1.0 with lld writing chained fixups (`DYLD_CHAINED_PTR_32`) for arm64_32, as ld64 does for watchOS 7 and later. Before, the arm64_32 slice of a watchOS app used dyld opcode fixups and lazy-binding stubs. Long gaps between pointers start a new chain in the page (multi-start pages); bind addends above 63 or below 0 go into the imports table. A segment with more chain starts than the 15-bit start index holds is an error that suggests `-no_fixup_chains`, as in ld64.
+- Needs x86sim/xtool `5f9b29a` (SDK stamp `darwinTools=1.1.0-x86sim.2`).
+- `tests/watchos-chained-fixups/run.sh` links two C tests (long gaps and addends; five pages with 124- and 128-byte spacing) with the SDK's lld and compares the decoded chains with ld64 27106.1's (Xcode 27.2). Apple's `dyld_info -fixups` reads both outputs identically. No watchOS app was run on a watch.
+
+### tvOS, watchOS and visionOS apps in full mode
+
+- `xtool dev build --triple arm64-apple-tvos`, `arm64_32-apple-watchos` and `arm64-apple-xros` build, package and (`--sign`) sign apps on Linux. Before, the SDK held only iPhoneOS, iPhoneSimulator and MacOSX, and xtool packaged everything as an iPhone app.
+- Needs x86sim/xtool branch `omarchy-platforms` (`2c545ff`, on top of the pin `7cc56c3`): it copies the AppleTVOS, WatchOS and XROS platforms into the SDK, registers their triples, and packages each platform with the Info.plist keys, `DT*` keys and `PkgInfo` Xcode 27 writes. watchOS binaries are universal arm64_32 + arm64 like Xcode's (`llvm-lipo`). Apple TV apps get `TVOS_APP_DEVELOPMENT` profiles.
+- The `ld64.lld` trampoline takes the SDK version for `LC_BUILD_VERSION` from `-syslibroot` (it recorded the deployment target before, on iOS too) and drops the Linux toolchain's back-deploy rpath.
+- With that xtool the SDK stamp is `epoch=5`, so the installer rebuilds an older SDK from `XCODE_XIP` or `Xcode.app`. `install-toolchain.sh` installs actool, ibtool, xcstringstool and momc into the new platforms and applies the same build-setting patches as for iPhoneOS.
+- Compared with Xcode 27.2 builds of the same app: [receipt](receipts/2026-11-18-tvos-watchos-visionos-parity.md). No app was installed on an Apple TV, Watch or Vision Pro.
 ### Fedora 45 install notes: libxml2 2.13 and an LLD `ld`
 
 - `docs/DISTROS.md` gains a Fedora 45 (aarch64, Asahi) section: a full-mode
@@ -15,6 +112,27 @@
   Making Fedora's `ld.lld` the `ld` alternative fixes it, and `.build/out`
   must be deleted after a failed run because SwiftBuild caches the result.
   Receipt: `receipts/2026-11-23-fedora-45-asahi-distrobox.md`.
+
+### Stale doc pointers removed
+
+- The docs no longer point at the removed `FINDINGS.md`; each fact it
+  referenced is stated where it is used (#178).
+
+### Offline test coverage across the sdk-free tools
+
+- A run of PRs fills the suite so a host with no Xcode SDK still checks
+  most of the tree: `xcodeproj2xtool`'s pure helpers plus a gate on its
+  self-test (#194), the flutter tool helpers and sdk-free plist tools
+  (#195), `gen-shell-package` over a fixture app plus a gate on
+  macho-align's self-test (#197), the ungated golden self-checks plus
+  `keyorder` and `simview` (#198), macho-lint's per-image checks and
+  host-manifests' helpers (#199), the `install_name_tool` shim over
+  synthetic Mach-O (#200), the sdk-free overlay tools and `mkapp`
+  (#201), `fill-team-prefix` (#202), the swift gen drivers, dumpgen
+  parsers and `first_use_order` (#203), the sdk-free shims and small
+  tools (#204), and the sdk-free shell entry points over stub tools
+  (#205).
+
 ## v0.4.8 - 2026-11-24
 
 ### `p`, `po` and `expression` work in `device-run.sh --lldb`
