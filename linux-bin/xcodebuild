@@ -1227,6 +1227,20 @@ def write_xctestrun(a):
     return out
 
 
+def repetition_note(a):
+    """what xcodebuild 27.2 says of its repetition options, before "Writing result bundle at path:" """
+    n = a.opts.get("-test-iterations")
+    if "-retry-tests-on-failure" in a.flags:
+        return ("Retrying tests on failure. Running tests repeatedly up to %s times.%s" %
+                (n or 3, "" if n else " Pass -test-iterations also to override the default of running up to 3 times."))
+    if "-run-tests-until-failure" in a.flags:
+        return ("Running tests multiple times until a failure occurs. Running tests repeatedly up to %s times.%s" %
+                (n or 100, "" if n else " Pass -test-iterations also to override the default of running up to 100 times."))
+    if n:
+        return "Running tests repeatedly %s times." % n
+    return None
+
+
 def test(a, run=True, build=True):
     """build-for-testing (sweetpad test build: the .xctestrun), then the tests on an x86Sim phone"""
     xctestrun = a.opts.get("-xctestrun")
@@ -1234,6 +1248,8 @@ def test(a, run=True, build=True):
     if rb and os.path.exists(rb):
         die(f"{rb} already exists (xcodebuild refuses to write over a result bundle too)", 65)
     build_log = None
+    if run and repetition_note(a) and "-quiet" not in a.flags:
+        print(repetition_note(a) + "\n", flush=True)
     if rb and a.opts.get("-resultBundlePath") and "-quiet" not in a.flags:
         print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
     if build:
@@ -1377,12 +1393,14 @@ def run_x86sim_test(a, x, phones, source, build, build_log, rb, xctestrun):
                 "--json", os.path.join(side, "results.json")]
     if "-verbose" in a.flags:
         say("run: " + " ".join(shlex.quote(c) for c in cmd))
-    r = subprocess.run(cmd)
+    # (xcodebuild's messages name the container as given: "project X" for -project, else "workspace X")
+    env = dict(os.environ, X86SIM_XCODEBUILD_CONTAINER="project" if container(a)[0] == "--project" else "workspace")
+    r = subprocess.run(cmd, env=env)
     if r.returncode == 70:   # xcodebuild's refusal (an -only-testing of no test target): its error line said it
         return 70
     # x86sim test's report ends with xcodebuild's closing line (exit 0 / 1); say it only when it stopped before one
     if r.returncode not in (0, 1):
-        print("** TEST %sFAILED **" % ("" if build else "EXECUTE "))
+        print("** TEST %sFAILED **\n" % ("" if build else "EXECUTE "), file=sys.stderr)   # (Xcode: on stderr)
     return 0 if r.returncode == 0 else 65
 
 
