@@ -301,12 +301,17 @@ def plan_path(a):
 def plan_coverage(a):
     """(on, target names or None: every product) of the test plan's code coverage (defaultOptions.codeCoverage:
     true / false, or {"targets": [...]}: on for those targets), None without a plan or coverage"""
-    plan_options(a)
+    if plan_options(a) is None:
+        return None
     ccs = [o.get("codeCoverage") for o in [plan_options(a) or {}] + list(getattr(a, "_plan_configs", {}).values())]
     cc = next((c for c in ccs if isinstance(c, dict)), None) or next((c for c in ccs if c), None)
     if isinstance(cc, dict):
         return True, [t.get("name") for t in cc.get("targets") or [] if t.get("name")] or None
-    return (True, None) if cc else None
+    # a plan that does not say: Xcode 27.2 collects coverage (its runs of a plan whose options are empty have it);
+    # only "codeCoverage": false turns it off
+    if cc or all(c is None for c in ccs):
+        return True, None
+    return None
 
 
 # -enable<Address|Thread|UndefinedBehavior>Sanitizer YES -> Xcode's build setting, the runtime's name infix
