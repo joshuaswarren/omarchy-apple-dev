@@ -559,7 +559,9 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
         say("run: " + " ".join(shlex.quote(x) for x in full))
     env = build_env()
     # Swift Build's build events (swiftbuild/swbuild-events between sweetpad and swbuild): Xcode's build log and console
-    events = os.path.join(env["TMPDIR"], "xcodebuild-%d-swbuild-events.jsonl" % os.getpid())
+    # (XCODEBUILD_SWBUILD_EVENTS: kept there, for a look at what Swift Build reported)
+    keep = os.environ.get("XCODEBUILD_SWBUILD_EVENTS")
+    events = keep or os.path.join(env["TMPDIR"], "xcodebuild-%d-swbuild-events.jsonl" % os.getpid())
     try:
         os.unlink(events)
     except OSError:
@@ -567,7 +569,7 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
     if env.get("SWEETPAD_SWBUILD") and env["SWEETPAD_SWBUILD"] != SWBUILD_EVENTS:
         env["X86SIM_SWBUILD_REAL"] = env["SWEETPAD_SWBUILD"]
     env.update(SWEETPAD_SWBUILD=SWBUILD_EVENTS, X86SIM_SWBUILD_EVENTS=events)
-    if not LAST_BUILD.get("events"):
+    if not LAST_BUILD.get("events") and not keep:
         atexit.register(lambda: os.path.exists(events) and os.unlink(events))
     p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     result = None
@@ -1418,7 +1420,10 @@ def test(a, run=True, build=True, chain=False):
                 say(f"xcodebuild: the Darwin SDK has no {plat}.platform/Developer/Library/Xcode/Agents/XCTRunner.app, "
                     "which UI-test targets are made from: rebuild it from Xcode.xip (install-toolchain.sh with "
                     "XCODE_XIP=..., or x86sim dev setup sdk --xip PATH)")
-            print("** TEST BUILD FAILED **")
+            if "-quiet" in a.flags:
+                print("** TEST BUILD FAILED **")
+            else:   # (Xcode 27.2, stderr: the verdict, each failed command, the build itself, the count)
+                chained_build_failed(a, build_log)
             return 65
         xctestrun = data.get("xctestrunPath") or xctestrun
         if not xctestrun and sdk_of(a) in OTHER_SIMULATORS:
@@ -1590,21 +1595,21 @@ def default_result_bundle(a, derived, xctestrun):
     return rb
 
 
-def chained_build_failed(a, build_log):
+def chained_build_failed(a, build_log, verdict="TEST BUILD", doing="for testing "):
     """build-for-testing's failure when test-without-building follows on the command line (Xcode 27.2, stderr): its
     verdict and "The following build commands failed:" (each failed step, the build-for-testing itself, the count)"""
     try:
         with open(build_log) as f:
             failed = list(json.load(f).get("failed") or [])
     except (TypeError, OSError, ValueError):
-        failed = []
+        failed = list(LAST_BUILD.get("failed") or [])
     kind, path = container(a)
     name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
-    failed.append("Building %s %s for testing with scheme %s" % ("workspace" if kind == "--workspace" else "project",
-                                                                  name, a.opts.get("-scheme", name)))
+    failed.append("Building %s %s %swith scheme %s" % ("workspace" if kind == "--workspace" else "project",
+                                                       name, doing, a.opts.get("-scheme", name)))
     sys.stdout.flush()
-    print("** TEST BUILD FAILED **\n\n\nThe following build commands failed:\n%s\n(%d failure%s)" % (
-        "".join("\t%s\n" % f for f in failed).rstrip("\n"), len(failed), "" if len(failed) == 1 else "s"),
+    print("** %s FAILED **\n\n\nThe following build commands failed:\n%s\n(%d failure%s)" % (
+        verdict, "".join("\t%s\n" % f for f in failed).rstrip("\n"), len(failed), "" if len(failed) == 1 else "s"),
         file=sys.stderr, flush=True)
 
 
@@ -1726,6 +1731,7 @@ def write_build_log(a, ok, xctestrun, out_dir):
                                "locationContext": {"locationType": "global"},
                                "location": dict(loc, locationType="path") if loc.get("path") else {"locationType": "unknown"}})
     log = buildlog.build_log(events, title, LAST_BUILD["started"], LAST_BUILD["ended"], ok)
+    LAST_BUILD["failed"] = buildlog.failed_commands(events)
     os.makedirs(out_dir, exist_ok=True)
     f = os.path.join(out_dir, "build-log.json")
     with open(f, "w") as fh:
@@ -1905,7 +1911,10 @@ def main(argv):
             ok, data, _ = logged_build(["build", "start"], a)
             if ok and data.get("productPath"):
                 print(f"product: {data['productPath']}")
-            print("** BUILD SUCCEEDED **" if ok else "** BUILD FAILED **")
+            if ok or "-quiet" in a.flags:
+                print("** BUILD SUCCEEDED **" if ok else "** BUILD FAILED **")
+            else:   # (Xcode 27.2, stderr: the verdict, each failed command, the build itself, the count)
+                chained_build_failed(a, None, "BUILD", "")
             if not ok:
                 return 65
         elif act == "test":

@@ -23,9 +23,18 @@ def main():
         os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
         "omarchy-apple-dev/swiftbuild/current/libexec/sweetpad/swbuild")
     out = os.environ.get("X86SIM_SWBUILD_EVENTS")
+    argv = sys.argv[1:]
+    if os.environ.get("X86SIM_SWBUILD_CONTINUE") and "--buildRequestFile" in argv:
+        i = argv.index("--buildRequestFile") + 1
+        with open(argv[i]) as f:
+            req = json.load(f)
+        req["continueBuildingAfterErrors"] = True
+        argv[i] = argv[i] + ".continue.json"
+        with open(argv[i], "w") as f:
+            json.dump(req, f)
     if not out:
-        os.execv(real, [real] + sys.argv[1:])
-    p = subprocess.Popen([real] + sys.argv[1:], stdout=subprocess.PIPE)
+        os.execv(real, [real] + argv)
+    p = subprocess.Popen([real] + argv, stdout=subprocess.PIPE)
     sink = sys.stdout.buffer
     expect = False   # (the line after a length line is an event)
     with open(out, "a", encoding="utf-8") as log:
