@@ -1249,16 +1249,19 @@ SIM_PLATFORM_DIR = dict(OTHER_SIMULATORS, iphonesimulator="iPhoneSimulator")
 
 
 def plan_targets(a, plan):
-    """the test targets of <plan>.xctestplan in the project's directories (None: no such file)"""
+    """(test targets, configuration names) of <plan>.xctestplan in the project's directories, in its order (None, None:
+    no such file)"""
     for root in project_dirs(a):
         hits = glob.glob(os.path.join(root, "**", plan + ".xctestplan"), recursive=True)
         if hits:
             try:
                 with open(hits[0]) as f:
-                    return [x["target"]["name"] for x in json.load(f).get("testTargets") or []]
+                    d = json.load(f)
+                return ([x["target"]["name"] for x in d.get("testTargets") or []],
+                        [c.get("name") for c in d.get("configurations") or [] if c.get("name")])
             except (OSError, ValueError, KeyError, TypeError):
-                return None
-    return None
+                return None, None
+    return None, None
 
 
 def write_xctestrun(a, plan=None):
@@ -1323,10 +1326,13 @@ def write_xctestrun(a, plan=None):
                           "TestingEnvironmentVariables": dict(env, XCInjectBundleInto="unused", DYLD_INSERT_LIBRARIES=
                                                               "__TESTHOST__/Frameworks/libXCTestBundleInject.dylib:/usr/lib/libRPAC.dylib")})
             targets.append(t)
-    if plan:   # another test plan of the scheme: its own test targets (Xcode's .xctestrun of that plan)
-        want = plan_targets(a, plan)
+    names = [cfg]
+    if plan:   # a test plan's run: its own test targets in its order, one configuration per plan configuration (Xcode's
+        # .xctestrun of that plan; one unnamed configuration is Xcode's "Test Scheme Action")
+        want, cfgs = plan_targets(a, plan)
         if want is not None:
-            targets = [t for t in targets if t["BlueprintName"] in want]
+            targets = sorted((t for t in targets if t["BlueprintName"] in want), key=lambda t: want.index(t["BlueprintName"]))
+            names = cfgs or ["Test Scheme Action"]
     if not targets:
         return None
     for t in targets:
@@ -1335,7 +1341,8 @@ def write_xctestrun(a, plan=None):
     kind, path = container(a)
     cname = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
     run = {"ContainerInfo": {"ContainerName": cname, "SchemeName": a.opts.get("-scheme", "")},
-           "TestConfigurations": [{"IsEnabled": True, "Name": cfg, "TestTargets": targets}],
+           "TestConfigurations": [{"IsEnabled": True, "Name": n, "TestTargets": __import__("copy").deepcopy(targets)}
+                                  for n in names],
            "__xctestrun_metadata__": {"FormatVersion": 2, "SweetPadProductsRoot": root,
                                       "SweetPadSourceRoot": os.path.dirname(os.path.abspath(path or "."))}}
     out = os.path.join(root, f"{a.opts.get('-scheme') or cname}{'-' + plan if plan else ''}-{cfg}{eff}.xctestrun")
