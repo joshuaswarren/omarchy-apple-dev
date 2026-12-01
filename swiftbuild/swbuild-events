@@ -37,6 +37,10 @@ def main():
                     json.dump(r, f)
         except (OSError, ValueError, IndexError):
             pass
+    # Apple's tools' own lines around sweetpad's stand-ins (apple-tool-lines/): first on swbuild's PATH
+    lines = os.path.join(os.path.dirname(os.path.realpath(__file__)), "apple-tool-lines")
+    if os.path.isdir(lines) and os.environ.get("X86SIM_SWBUILD_TOOL_LINES", "1") == "1":
+        os.environ["PATH"] = lines + os.pathsep + os.environ.get("PATH", "")
     out = os.environ.get("X86SIM_SWBUILD_EVENTS")
     if not out:
         os.execv(real, [real] + sys.argv[1:])
