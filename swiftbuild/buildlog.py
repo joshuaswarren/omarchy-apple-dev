@@ -24,6 +24,42 @@ import re
 REFERENCE_DATE = 978307200   # 2001-01-01 (Swift Build's task metrics count microseconds from it)
 
 
+
+_PLAIN = re.compile(r"^[A-Za-z0-9_$]+$")
+
+
+def _q(tok):
+    return tok if tok.startswith('"') or _PLAIN.match(tok) else '"%s"' % tok.replace('\\', '\\\\').replace('"', '\\"')
+
+
+def apple_entitlements_text(text):
+    """A product packaging task's "Entitlements:" dictionary as Apple's Foundation prints it (old-style plist: a key
+    or string with anything but letters, digits, _ and $ quoted: "application-identifier" = "T.com.example.App";);
+    swift-corelibs-foundation prints those bare"""
+    if "Entitlements:" not in text:
+        return text
+    out = []
+    inside = False
+    for ln in text.split("\n"):
+        st = ln.strip()
+        if st == "Entitlements:":
+            inside = True
+        elif inside and st.startswith(("builtin-", "/")):
+            inside = False
+        if inside:
+            m = re.match(r"^(\s*)([^\s=]+) = (.*?)(;?)$", ln)
+            if m and not m.group(3).strip().startswith(("(", "{")):
+                ln = "%s%s = %s%s" % (m.group(1), _q(m.group(2)), _q(m.group(3)), m.group(4))
+            elif m:
+                ln = "%s%s = %s%s" % (m.group(1), _q(m.group(2)), m.group(3), m.group(4))
+            else:
+                m = re.match(r"^(\s*)([^\s(){},;]+)(,?)$", ln)
+                if m and st not in ("Entitlements:",):
+                    ln = "%s%s%s" % (m.group(1), _q(m.group(2)), m.group(3))
+        out.append(ln)
+    return "\n".join(out)
+
+
 def read_events(path):
     """the events swbuild-events wrote ([] when there are none)"""
     out = []
@@ -116,7 +152,7 @@ def build_log(events, title, started=None, ended=None, ok=True):
         if k == "taskStarted":
             details = e.get("ruleInfo", "") + suffix(e)
             if e.get("commandLineDisplayString"):
-                details += "\n" + e["commandLineDisplayString"]
+                details += "\n" + apple_entitlements_text(e["commandLineDisplayString"])
             at = e.get("_t", started)
             s = _section(e.get("executionDescription", ""), at, at, details)
             if e.get("interestingPath"):

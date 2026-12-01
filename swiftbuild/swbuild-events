@@ -41,6 +41,12 @@ def main():
     lines = os.path.join(os.path.dirname(os.path.realpath(__file__)), "apple-tool-lines")
     if os.path.isdir(lines) and os.environ.get("X86SIM_SWBUILD_TOOL_LINES", "1") == "1":
         os.environ["PATH"] = lines + os.pathsep + os.environ.get("PATH", "")
+    # Xcode's provisioning answers (provisioning/xcode-provisioning between swbuild and sweetpad's tool)
+    prov = os.path.join(os.path.dirname(os.path.realpath(__file__)), "provisioning", "xcode-provisioning")
+    if os.environ.get("SWEETPAD_PROVISIONING") and os.path.isfile(prov) and \
+            os.environ["SWEETPAD_PROVISIONING"] != prov and os.environ.get("X86SIM_SWBUILD_XCODE_PROVISIONING", "1") == "1":
+        os.environ["X86SIM_PROVISIONING_REAL"] = os.environ["SWEETPAD_PROVISIONING"]
+        os.environ["SWEETPAD_PROVISIONING"] = prov
     out = os.environ.get("X86SIM_SWBUILD_EVENTS")
     if not out:
         os.execv(real, [real] + sys.argv[1:])
