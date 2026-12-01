@@ -36,6 +36,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -1645,6 +1646,12 @@ def package_test(a, argv):
     name = m.group(1) if m else os.path.basename(os.getcwd())
     if "-quiet" not in a.flags:
         print("Resolve Package Graph\n\n\nResolved source packages:\n  %s: %s\n" % (name, os.getcwd()), flush=True)
+    # (Xcode 27.2 on a package's scheme, stderr: its run destination lookup finds no platforms in the buildables)
+    now = time.time()
+    sys.stderr.write("%s.%03d xcodebuild[%d:%d] [MT] IDERunDestination: Supported platforms for the buildables in the "
+                     "current scheme is empty.\n" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                                                      int(now % 1 * 1000), os.getpid(), threading.get_native_id()))
+    sys.stderr.flush()
     x = x86sim()
     if not x:
         die("tests run on an x86Sim phone: x86sim is not on PATH (set X86SIM or X86SIM_ROOT)")
@@ -1719,7 +1726,8 @@ def package_swiftbuild(a, name, x, phones):
         print("** TEST BUILD SUCCEEDED **\n" if "-quiet" not in a.flags else "** TEST BUILD SUCCEEDED **", flush=True)
         return 0
     prod = pkgbuild.products(dd, a.opts.get("-configuration", "Debug"), sdk_of(a))
-    bundles = sorted(glob.glob(os.path.join(prod, "*.xctest")))
+    # (in the scheme's order as Xcode runs a package's test targets: by name, last first)
+    bundles = sorted(glob.glob(os.path.join(prod, "*.xctest")), reverse=True)
     if not bundles:
         die("the package built no test bundle (%s)" % prod, 65)
     phones = phones_of(a)   # (booted now, as Xcode boots its simulator for the run)
