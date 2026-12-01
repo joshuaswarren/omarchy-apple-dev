@@ -1473,9 +1473,17 @@ def test(a, run=True, build=True, chain=False):
             # Xcode writes the bundle of a test action whose build failed: the build's log and errors, testing
             # cancelled (x86sim test --build-log without running anything)
             x = x86sim()
-            if x:
-                subprocess.run([x, "test", "--build-log", build_log, "--result-bundle", rb,
-                                "--out", rb + ".x86sim", "--quiet"])
+            if x:   # (the destination's device: the bundle's run destination, as Xcode records it; not booted)
+                # the test targets the run would have run (-only-testing's, else the scheme's): Xcode's bundle has a
+                # cancelled scheduling.log for each
+                only = list(dict.fromkeys(t.split("/")[0] for t in a.only_testing))
+                names = only or [re.sub(r"\.xctest$", "", n) for n in re.findall(
+                    r"<TestableReference\b(?![^>]*skipped\s*=\s*\"YES\")[^>]*>.*?BuildableName\s*=\s*\"([^\"]+)\"",
+                    scheme_text(a) or "", re.S)]
+                skip = {t for t in a.skip_testing if "/" not in t}
+                env = dict(os.environ, X86SIM_XCODEBUILD_TESTABLES=",".join(n for n in names if n not in skip))
+                subprocess.run([x, "test"] + phones_of(a, boot=False)[:1] + ["--build-log", build_log, "--result-bundle",
+                                                                             rb, "--out", rb + ".x86sim", "--quiet"], env=env)
         if not ok and run and "-quiet" not in a.flags:
             failed_test_build(a, rb, build_log)
             return 65
