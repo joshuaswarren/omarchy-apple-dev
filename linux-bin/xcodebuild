@@ -1674,9 +1674,9 @@ def package_test(a, argv):
 
 
 def package_engine():
-    """how a package builds: "swiftbuild" (as Xcode: SwiftPM's package PIF built by Swift Build, swiftbuild/pkgbuild.py)
-    or "swiftpm" (x86sim test --spm: SwiftPM's own build); $XCODEBUILD_PACKAGE_ENGINE"""
-    return os.environ.get("XCODEBUILD_PACKAGE_ENGINE", "swiftpm")
+    """how a package builds: "swiftbuild" (default: as Xcode, SwiftPM's package PIF built by Swift Build,
+    swiftbuild/pkgbuild.py) or "swiftpm" (x86sim test --spm: SwiftPM's own build); $XCODEBUILD_PACKAGE_ENGINE"""
+    return os.environ.get("XCODEBUILD_PACKAGE_ENGINE", "swiftbuild")
 
 
 def package_swiftbuild(a, name, x, phones):
