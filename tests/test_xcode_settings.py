@@ -18,6 +18,10 @@ Rows (expected results written before the code):
   10 qa -> exit 1: Release-qa-a and Release-qa-b both match
   11 nocfg -> exit 1, no Release configuration; missing -> exit 1, lists the schemes
   12 the stock template (no schemes but Runner) with dev -> exit 1, lists Runner
+The phase listings, from the command line as flutter/build.sh calls them:
+  13 --resources and --storyboards on the stock template -> exit 0, the Copy Bundle
+     Resources files (storyboards, AppFrameworkInfo.plist, Assets.xcassets) and the
+     storyboards among them; <ios dir> Release with no NAME -> exit 1, usage
 Mutants (each must fail its row; checked by hand when the test was written):
   M1  look the levels up lowest first (drop reversed) -> row 2
   M2  leave $(inherited) as written -> row 3
@@ -25,6 +29,7 @@ Mutants (each must fail its row; checked by hand when the test was written):
   M4  drop the fuzzy configuration match -> row 9
   M5  take the first of several configurations -> row 10
   M6  print FLAVOR instead of the scheme -> row 8
+  M7  the argument check lets only --storyboards through with no NAME (as before the fix) -> row 13
 """
 import re
 import subprocess
@@ -140,6 +145,17 @@ class FlavorTest(SettingsCase):
         proc = self.pick(STOCK, "dev")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("schemes: Runner", proc.stderr)
+
+
+class PhaseListTest(SettingsCase):
+    def test_row13_resources_and_storyboards_from_the_command_line(self):
+        boards = ["Runner/Base.lproj/LaunchScreen.storyboard", "Runner/Base.lproj/Main.storyboard"]
+        self.assertEqual(self.values(STOCK, "--storyboards"), boards)
+        self.assertEqual(sorted(self.values(STOCK, "--resources")),
+                         sorted(boards + ["Flutter/AppFrameworkInfo.plist", "Runner/Assets.xcassets"]))
+        proc = self.run_tool(STOCK, "Release")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("usage:", proc.stderr)
 
 
 if __name__ == "__main__":
