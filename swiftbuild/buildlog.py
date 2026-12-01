@@ -377,7 +377,10 @@ def build_log(build_dir, project, title, diagnostics=(), started=None, ended=Non
                 details += "    \n" + "".join("    %s\n" % x for x in extra) + "    \n"
             if t[F_SHOWCMD]:
                 details += "    %s\n" % " ".join(_escape(a) for a in _args(t[F_CMD]))
-            sections.append(_section(_text(t[F_DESC]), when[0], when[1], details))
+            # a copy's section names the file it copied (Xcode 27.2: "Copy <dst> <src>" tasks, not CopySwiftLibs /
+            # CopyPlistFile)
+            loc = rule[2] if rule[:1] == ["Copy"] and len(rule) >= 3 else None
+            sections.append(_section(_text(t[F_DESC]), when[0], when[1], details, loc))
         when = _JobClock(jobs, started, ended)
         intermediates = os.path.dirname(os.path.normpath(build_dir))
         mods, pruned = _explicit_modules(os.path.dirname(os.path.dirname(intermediates)), intermediates,
