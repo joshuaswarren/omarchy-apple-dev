@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Swift Build's swbuild, with its build events kept: what Xcode builds its log from.
+
+sweetpad runs Swift Build's command-line client (`swbuild build ...`, SwiftBuild/ConsoleCommands), which prints every
+build operation message (SwiftBuildMessage: task started / output / diagnostic / completed with its metrics, target
+started, the build's end) as JSON, each preceded by its length, and reads them to show the build. The xcodebuild
+stand-in points sweetpad here (SWEETPAD_SWBUILD): the stream passes through unchanged, and each event is also written,
+with the time it arrived ("_t", Unix seconds), as one JSON line to $X86SIM_SWBUILD_EVENTS. swiftbuild/buildlog.py
+turns them into Xcode's build log and console.
+
+    X86SIM_SWBUILD_REAL     the swbuild to run (default: the one installed with sweetpad)
+    X86SIM_SWBUILD_EVENTS   where the events go (none: plain pass-through)
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+
+def main():
+    real = os.environ.get("X86SIM_SWBUILD_REAL") or os.path.join(
+        os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+        "omarchy-apple-dev/swiftbuild/current/libexec/sweetpad/swbuild")
+    out = os.environ.get("X86SIM_SWBUILD_EVENTS")
+    if not out:
+        os.execv(real, [real] + sys.argv[1:])
+    p = subprocess.Popen([real] + sys.argv[1:], stdout=subprocess.PIPE)
+    sink = sys.stdout.buffer
+    expect = False   # (the line after a length line is an event)
+    with open(out, "a", encoding="utf-8") as log:
+        for line in p.stdout:
+            sink.write(line)
+            sink.flush()
+            s = line.strip()
+            if expect and s.startswith(b"{"):
+                try:
+                    ev = json.loads(s)
+                except ValueError:
+                    ev = None
+                if isinstance(ev, dict):
+                    ev["_t"] = time.time()
+                    log.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                    log.flush()
+            expect = s.isdigit()
+    rc = p.wait()
+    sys.exit(rc if rc >= 0 else 128 - rc)
+
+
+if __name__ == "__main__":
+    main()
