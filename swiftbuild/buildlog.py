@@ -144,7 +144,7 @@ def _llbuild_times(db_path):
                           "where r.built_at = ?", (it,)).fetchall()
         db.close()
     except (sqlite3.Error, TypeError):
-        return {}, []
+        return {}, [], {}
     cmds = [(_text(k)[1:], s, e) for k, s, e in rows if k[:1] == b"C" and s and e]
     jobs = [(s, e) for k, s, e in rows if k[:1] == b"X" and b"swift-driver-job-execution" in k and s and e]
     if not cmds:
