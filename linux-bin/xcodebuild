@@ -1648,7 +1648,10 @@ def package_test(a, argv):
     x = x86sim()
     if not x:
         die("tests run on an x86Sim phone: x86sim is not on PATH (set X86SIM or X86SIM_ROOT)")
-    phones = phones_of(a)
+    phones = phones_of(a, boot=False) if package_engine() == "swiftbuild" and set(a.actions) & {"test", "build-for-testing"} \
+        else phones_of(a)
+    if package_engine() == "swiftbuild" and set(a.actions) & {"test", "build-for-testing"}:
+        return package_swiftbuild(a, name, x, phones)
     if set(a.actions) == {"build-for-testing"}:
         r = subprocess.run([x, "test"] + phones[:1] + ["--spm", os.getcwd(), "--build-only"] +
                            (["--coverage"] if coverage_on(a) else []))
@@ -1661,6 +1664,69 @@ def package_test(a, argv):
     if rb and "-quiet" not in a.flags:
         print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
     return run_x86sim_test(a, x, phones, ["--spm", os.getcwd()], build, None, rb, None)
+
+
+def package_engine():
+    """how a package builds: "swiftbuild" (as Xcode: SwiftPM's package PIF built by Swift Build, swiftbuild/pkgbuild.py)
+    or "swiftpm" (x86sim test --spm: SwiftPM's own build); $XCODEBUILD_PACKAGE_ENGINE"""
+    return os.environ.get("XCODEBUILD_PACKAGE_ENGINE", "swiftpm")
+
+
+def package_swiftbuild(a, name, x, phones):
+    """xcodebuild test / build-for-testing of a package as Xcode builds one: Swift Build on SwiftPM's package PIF, the
+    build log and console from its events, then each test target's bundle (one .xctest per target, Xcode's layout)
+    run on the phone"""
+    sys.path.insert(0, os.path.join(FORK, "swiftbuild"))
+    import pkgbuild
+    a.package_name = name
+    os.environ["X86SIM_XCODEBUILD_PACKAGE"] = name   # (x86sim test: the result bundle's project)
+    dd = a.opts.get("-derivedDataPath") or os.path.expanduser("~/Library/Developer/Xcode/DerivedData/%s-x86sim" % name)
+    rb = a.opts.get("-resultBundlePath", "").rstrip("/") or None
+    run = "test" in a.actions
+    if rb and os.path.exists(rb):
+        die(f"{rb} already exists (xcodebuild refuses to write over a result bundle too)", 65)
+    if rb and run and "-quiet" not in a.flags:
+        print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
+    env = build_env()
+    events = os.path.join(env["TMPDIR"], "xcodebuild-%d-swbuild-events.jsonl" % os.getpid())
+    try:
+        os.unlink(events)
+    except OSError:
+        pass
+    LAST_BUILD.update(started=time.time(), diagnostics=[], ended=None, events=events)
+    try:
+        rc = pkgbuild.build(os.getcwd(), dd, destination(a), sweetpad(), env, events, settings=passthrough_settings(a),
+                            configuration=a.opts.get("-configuration", "Debug"))
+    except RuntimeError as e:
+        say(str(e))
+        rc = 1
+    LAST_BUILD["ended"] = time.time()
+    ok = rc == 0
+    side = (rb or os.path.join(env["TMPDIR"], "xcodebuild-%d" % os.getpid())) + ".x86sim"
+    build_log = write_build_log(a, ok, None, side)
+    if "-quiet" not in a.flags:
+        build_console(build_log, [])
+    if not ok:
+        if run and rb and build_log:
+            subprocess.run([x, "test"] + phones[:1] + ["--build-log", build_log, "--result-bundle", rb,
+                                                       "--out", rb + ".x86sim", "--quiet"])
+        if run and "-quiet" not in a.flags:
+            failed_test_build(a, rb, build_log)
+        else:
+            chained_build_failed(a, build_log)
+        return 65
+    if not run:
+        print("** TEST BUILD SUCCEEDED **\n" if "-quiet" not in a.flags else "** TEST BUILD SUCCEEDED **", flush=True)
+        return 0
+    prod = pkgbuild.products(dd, a.opts.get("-configuration", "Debug"), sdk_of(a))
+    bundles = sorted(glob.glob(os.path.join(prod, "*.xctest")))
+    if not bundles:
+        die("the package built no test bundle (%s)" % prod, 65)
+    phones = phones_of(a)   # (booted now, as Xcode boots its simulator for the run)
+    src = []
+    for b in bundles:
+        src += ["--test-bundle", b]
+    return run_x86sim_test(a, x, phones, src, True, build_log, rb, None)
 
 
 def default_result_bundle(a, derived, xctestrun):
@@ -1792,7 +1858,7 @@ def write_build_log(a, ok, xctestrun, out_dir):
     except ImportError as e:
         say(f"xcodebuild: no build log for the result bundle ({e})")
         return None
-    kind, path = container(a)
+    kind, path = container(a) if not getattr(a, "package_name", None) else ("--workspace", a.package_name)
     name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
     what = "workspace" if kind == "--workspace" else "project"
     # (build-for-testing's own action, with test-without-building after it on the command line: its build's title)
