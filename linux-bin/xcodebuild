@@ -26,6 +26,7 @@ What differs from the Mac:
   - XCODEBUILD_ENGINE=xcbuild uses the fork's older ninja builder (tools/xcbuild.py) instead; a Swift package
     directory (no project) always does (CocoaPods' Expo scripts build packages that way).
 """
+import atexit
 import glob
 import json
 import os
@@ -556,10 +557,22 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
     full += ["--non-interactive", "--"] + passthrough_settings(a) + list(extra_settings)
     if "-verbose" in a.flags:
         say("run: " + " ".join(shlex.quote(x) for x in full))
-    p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=build_env())
+    env = build_env()
+    # Swift Build's build events (swiftbuild/swbuild-events between sweetpad and swbuild): Xcode's build log and console
+    events = os.path.join(env["TMPDIR"], "xcodebuild-%d-swbuild-events.jsonl" % os.getpid())
+    try:
+        os.unlink(events)
+    except OSError:
+        pass
+    if env.get("SWEETPAD_SWBUILD") and env["SWEETPAD_SWBUILD"] != SWBUILD_EVENTS:
+        env["X86SIM_SWBUILD_REAL"] = env["SWEETPAD_SWBUILD"]
+    env.update(SWEETPAD_SWBUILD=SWBUILD_EVENTS, X86SIM_SWBUILD_EVENTS=events)
+    if not LAST_BUILD.get("events"):
+        atexit.register(lambda: os.path.exists(events) and os.unlink(events))
+    p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     result = None
     diags = []
-    LAST_BUILD.update(started=time.time(), diagnostics=[], ended=None)
+    LAST_BUILD.update(started=time.time(), diagnostics=[], ended=None, events=events)
     glue = [False]
 
     def show(x):
@@ -664,7 +677,8 @@ LAST_DIAGS = [""]
 # while set, the build's own output lines are kept here instead of printed (build_console() prints Xcode's)
 HELD = None
 # the last sweetpad build: its wall-clock start and end, sweetpad's diagnostic events (the result bundle's build log)
-LAST_BUILD = {"started": None, "ended": None, "diagnostics": []}
+LAST_BUILD = {"started": None, "ended": None, "diagnostics": [], "events": None}
+SWBUILD_EVENTS = os.path.join(FORK, "swiftbuild", "swbuild-events")
 
 
 def build_with_retries(cmd, a, before=None):
@@ -1581,19 +1595,9 @@ def chained_build_failed(a, build_log):
     verdict and "The following build commands failed:" (each failed step, the build-for-testing itself, the count)"""
     try:
         with open(build_log) as f:
-            log = json.load(f).get("log") or {}
+            failed = list(json.load(f).get("failed") or [])
     except (TypeError, OSError, ValueError):
-        log = {}
-    failed = []
-
-    def walk(n):   # (a failed step's own failed steps first: Xcode lists them as they failed)
-        for x in n.get("subsections") or []:
-            walk(x)
-        c = n.get("commandInvocationDetails")
-        if c and n.get("result") == "failed":
-            failed.append((c.get("commandDetails") or "").split("\n")[0])
-    for n in log.get("subsections") or []:
-        walk(n)
+        failed = []
     kind, path = container(a)
     name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
     failed.append("Building %s %s for testing with scheme %s" % ("workspace" if kind == "--workspace" else "project",
@@ -1615,16 +1619,7 @@ def failed_test_build(a, rb, build_log):
         b = {}
     log = b.get("log") or {}
     errors = [i.get("message") for i in b.get("issues") or [] if i.get("severity") == "error"]
-    failed = []
-
-    def walk(n):   # (a failed step's own failed steps first: Xcode lists them as they failed)
-        for x in n.get("subsections") or []:
-            walk(x)
-        c = n.get("commandInvocationDetails")
-        if c and n.get("result") == "failed":
-            failed.append((c.get("commandDetails") or "").split("\n")[0])
-    for n in log.get("subsections") or []:
-        walk(n)
+    failed = list(b.get("failed") or [])   # (Swift Build's failed tasks, as they failed)
     print()
     if rb:
         print("Test session results, code coverage, and logs:\n\t%s\n" % rb)
@@ -1705,9 +1700,9 @@ def xctestrun_scheme(path):
 
 
 def write_build_log(a, ok, xctestrun, out_dir):
-    """The build as Xcode keeps it in a result bundle (swiftbuild/buildlog.py: Swift Build's tasks as the activity log's
-    sections, sweetpad's diagnostics as its issues), written to <out_dir>/build-log.json for x86sim test --build-log;
-    its path, None when there is nothing to read"""
+    """The build as Xcode keeps it in a result bundle (swiftbuild/buildlog.py: Swift Build's build events as the
+    activity log, its errors and warnings as the issues, the commands that failed), written to <out_dir>/build-log.json
+    for x86sim test --build-log; its path, None when there is nothing to read"""
     sys.path.insert(0, os.path.join(FORK, "swiftbuild"))
     try:
         import buildlog
@@ -1716,31 +1711,26 @@ def write_build_log(a, ok, xctestrun, out_dir):
         return None
     kind, path = container(a)
     name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
-    if xctestrun:
-        data = os.path.join(os.path.dirname(os.path.abspath(xctestrun)), "..", "Intermediates.noindex", "XCBuildData")
-    else:
-        roots = [a.opts["-derivedDataPath"]] if a.opts.get("-derivedDataPath") else \
-            glob.glob(os.path.expanduser(f"~/Library/Developer/Xcode/DerivedData/{name}-*"))
-        cands = [os.path.join(r, "Build/Intermediates.noindex/XCBuildData") for r in roots]
-        cands = [c for c in cands if os.path.isdir(c)]
-        data = max(cands, key=os.path.getmtime) if cands else ""
     what = "workspace" if kind == "--workspace" else "project"
     title = f"Testing {what} {name} with scheme {a.opts.get('-scheme', name)}"
-    diags = LAST_BUILD["diagnostics"]
-    try:
-        log = buildlog.build_log(os.path.normpath(data), name, title, diags, LAST_BUILD["started"],
-                                 LAST_BUILD["ended"], ok)
-    except (OSError, ValueError) as e:
-        say(f"xcodebuild: no build log for the result bundle ({e})")
-        return None
-    # Xcode's issue types: the compilers' categories in their serialized diagnostics (.dia, this build's)
-    cats = buildlog.dia_categories(os.path.dirname(os.path.normpath(data)), LAST_BUILD["started"] or 0) if data else {}
-    issues = [i for i in (buildlog.issue(d, cats) for d in diags) if i]
+    events = buildlog.read_events(LAST_BUILD.get("events"))
+    if not any(e.get("kind") in ("error", "warning") for e in events):
+        # sweetpad's own errors when the build stopped before Swift Build had a word (the project, its packages)
+        for d in LAST_BUILD["diagnostics"]:
+            loc = d.get("location")
+            m = re.match(r"^(.*?):(\d+)(?::(\d+))?$", loc) if isinstance(loc, str) else None
+            loc = {"path": m.group(1), "line": int(m.group(2)), "column": int(m.group(3) or 0) or None} if m else \
+                (loc if isinstance(loc, dict) else {})
+            if d.get("severity") in ("error", "warning"):
+                events.append({"kind": d["severity"], "message": d.get("message") or "", "_t": d.get("time"),
+                               "locationContext": {"locationType": "global"},
+                               "location": dict(loc, locationType="path") if loc.get("path") else {"locationType": "unknown"}})
+    log = buildlog.build_log(events, title, LAST_BUILD["started"], LAST_BUILD["ended"], ok)
     os.makedirs(out_dir, exist_ok=True)
     f = os.path.join(out_dir, "build-log.json")
     with open(f, "w") as fh:
         json.dump({"status": "succeeded" if ok else "failed", "project": name, "scheme": a.opts.get("-scheme"),
-                   "issues": issues, "log": log}, fh, indent=1)
+                   "issues": buildlog.issues(events), "failed": buildlog.failed_commands(events), "log": log}, fh, indent=1)
     return f
 
 
