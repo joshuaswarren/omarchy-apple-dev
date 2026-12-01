@@ -169,9 +169,9 @@ class Settings:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or len(sys.argv) < 4 and sys.argv[2] != "--storyboards":
+    if len(sys.argv) < 3 or len(sys.argv) < 4 and sys.argv[2] not in ("--storyboards", "--resources"):
         sys.exit("usage: xcode_settings.py <ios dir> <configuration> NAME... | <ios dir> --flavor FLAVOR"
-                 " | <ios dir> --storyboards")
+                 " | <ios dir> --storyboards | <ios dir> --resources")
     if sys.argv[2] == "--storyboards":
         print("\n".join(storyboards(sys.argv[1])))
         sys.exit()
