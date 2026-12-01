@@ -1112,6 +1112,8 @@ def plan_xctestrun(a, plan):
     with plan_for_sweetpad(b):
         ok, data = build_with_retries(["test", "build"], b)
     x = data.get("xctestrunPath") if ok else None
+    if ok and not x and sdk_of(b) in OTHER_SIMULATORS:   # (sweetpad's generator is iOS-only: as for the run's own plan)
+        x = write_xctestrun(b, plan=plan)
     if x:
         order_xctestrun(b, x)
         plan_extras(b, x)
@@ -1207,7 +1209,20 @@ OTHER_SIMULATORS = {"appletvsimulator": "AppleTVSimulator", "watchsimulator": "W
 SIM_PLATFORM_DIR = dict(OTHER_SIMULATORS, iphonesimulator="iPhoneSimulator")
 
 
-def write_xctestrun(a):
+def plan_targets(a, plan):
+    """the test targets of <plan>.xctestplan in the project's directories (None: no such file)"""
+    for root in project_dirs(a):
+        hits = glob.glob(os.path.join(root, "**", plan + ".xctestplan"), recursive=True)
+        if hits:
+            try:
+                with open(hits[0]) as f:
+                    return [x["target"]["name"] for x in json.load(f).get("testTargets") or []]
+            except (OSError, ValueError, KeyError, TypeError):
+                return None
+    return None
+
+
+def write_xctestrun(a, plan=None):
     """The .xctestrun Xcode's build-for-testing writes, for a tvOS / watchOS / visionOS simulator build (sweetpad's
     generator is iOS-only), in the shape sweetpad writes for iOS. The test targets are the .xctest bundles the build
     made: next to the apps (logic tests: Xcode's xctest tool hosts them), in an app's PlugIns (hosted unit tests) or
@@ -1269,6 +1284,10 @@ def write_xctestrun(a):
                           "TestingEnvironmentVariables": dict(env, XCInjectBundleInto="unused", DYLD_INSERT_LIBRARIES=
                                                               "__TESTHOST__/Frameworks/libXCTestBundleInject.dylib:/usr/lib/libRPAC.dylib")})
             targets.append(t)
+    if plan:   # another test plan of the scheme: its own test targets (Xcode's .xctestrun of that plan)
+        want = plan_targets(a, plan)
+        if want is not None:
+            targets = [t for t in targets if t["BlueprintName"] in want]
     if not targets:
         return None
     for t in targets:
@@ -1280,7 +1299,7 @@ def write_xctestrun(a):
            "TestConfigurations": [{"IsEnabled": True, "Name": cfg, "TestTargets": targets}],
            "__xctestrun_metadata__": {"FormatVersion": 2, "SweetPadProductsRoot": root,
                                       "SweetPadSourceRoot": os.path.dirname(os.path.abspath(path or "."))}}
-    out = os.path.join(root, f"{a.opts.get('-scheme') or cname}-{cfg}{eff}.xctestrun")
+    out = os.path.join(root, f"{a.opts.get('-scheme') or cname}{'-' + plan if plan else ''}-{cfg}{eff}.xctestrun")
     with open(out, "wb") as f:
         plistlib.dump(run, f)
     return out
@@ -1366,7 +1385,7 @@ def test(a, run=True, build=True, chain=False):
             return 65
         xctestrun = data.get("xctestrunPath") or xctestrun
         if not xctestrun and sdk_of(a) in OTHER_SIMULATORS:
-            xctestrun = write_xctestrun(a)
+            xctestrun = write_xctestrun(a, plan=a.opts.get("-testPlan") or next((n for n, d in scheme_plans(a) if d), None))
             if xctestrun:
                 data.pop("xctestrunNote", None)
         xctestrun = xctestrun or newest_xctestrun(a)
