@@ -398,22 +398,36 @@ def build_log(build_dir, project, title, diagnostics=(), started=None, ended=Non
         sections = _service_steps(desc, max(started or first, first - 1), first) + sections
     log_messages = []
     cats = dia_categories(os.path.dirname(os.path.normpath(build_dir)), started or 0) if diagnostics else {}
+    printed = {}   # id(section): (section, [diagnostic text], [group])
     for d in diagnostics or []:
         msg = message(d)
         path = _loc(d).get("path") or ""
-        # its file's compile ("Compiling A.swift"), else a task that names the file
-        sec = next((s for s in sections if path and s["title"] == "Compiling " + os.path.basename(path)
+        base = os.path.basename(path)
+        # its file's compile ("Compiling A.swift" or a batch "Compiling A.swift, B.swift"), else a task that names it
+        sec = next((s for s in sections if path and s["title"].startswith("Compiling ")
+                    and base in s["title"][len("Compiling "):].split(", ")
                     and path in (s.get("commandInvocationDetails") or {}).get("commandDetails", "")), None) or \
             next((s for s in sections if path and path in (s.get("commandInvocationDetails") or {}).get("commandDetails", "")), None)
         if sec is not None:
-            sec["messages"].append(msg)
+            # (Xcode: the message on the file's own "Compile A.swift", the compiler's text on the driver job)
+            own = next((x for x in sec["subsections"] if x["title"] == "Compile " + base), sec)
+            own["messages"].append(msg)
             if msg["type"] == "error":
                 for x in [sec] + sec["subsections"]:
                     x["result"] = "failed"
                     x["commandInvocationDetails"]["exitCode"] = 1
-            sec["commandInvocationDetails"]["emittedOutput"] += diagnostic_line(d, cats) + "\n"
+            text, group = diagnostic_text(d, cats)
+            entry = printed.setdefault(id(sec), (sec, [], []))
+            entry[1].append(text)
+            if group and group not in entry[2]:
+                entry[2].append(group)
         else:
             log_messages.append(msg)
+    for sec, texts, groups in printed.values():
+        # the Swift compiler's output: each diagnostic with its source lines, a blank line between them, then one
+        # link per diagnostic group named ("[#DeprecatedDeclaration]: <https://docs.swift.org/...>")
+        links = ["[#%s]: <%s>" % (g, GROUP_URLS[g]) for g in groups if GROUP_URLS.get(g)]
+        sec["commandInvocationDetails"]["emittedOutput"] += "\n\n".join(texts + (["\n".join(links)] if links else [])) + "\n"
     starts = [s["startTime"] for s in sections]
     t0 = started or (min(starts) if starts else None)
     t1 = ended or (max(s["startTime"] + s["duration"] for s in sections) if sections else t0)
@@ -653,9 +667,10 @@ def message(d):
     return m
 
 
-def diagnostic_line(d, categories=None):
+def diagnostic_text(d, categories=None):
     """A diagnostic as the Swift compiler prints it (what Xcode shows in the compile's output): "path:line:col:
-    severity: message [#Group]", the source lines around it with the marker, the group's documentation link"""
+    severity: message [#Group]", the source lines around it (two before, two after, numbered to the width of the
+    file's last line number) with the marker; and its group (the compile's output ends with the groups' links)"""
     loc = _loc(d)
     sev = d.get("severity") or "note"
     msg = d.get("message") or ""
@@ -668,21 +683,19 @@ def diagnostic_line(d, categories=None):
     if loc.get("path", "").endswith(".swift") and ln:
         try:
             with open(loc["path"], errors="replace") as f:
-                src = f.read().split("\n")
+                src = f.read().splitlines()
         except OSError:
             src = None
         if src:
-            first, last = max(1, ln - 2), min(len(src), ln + 1)
-            w = len(str(last))
+            first, last = max(1, ln - 2), min(len(src), ln + 2)
+            w = len(str(len(src)))
             rows = []
             for i in range(first, last + 1):
                 rows.append("%*d | %s" % (w, i, src[i - 1]))
                 if i == ln:
                     rows.append("%s | %s`- %s: %s" % (" " * w, " " * max(0, (col or 1) - 1), sev, msg))
             out += "\n" + "\n".join(rows)
-            if cat and GROUP_URLS.get(cat):
-                out += "\n\n[#%s]: <%s>" % (cat, GROUP_URLS[cat])
-    return out
+    return out, cat
 
 
 # ------------------------------------------------------------------------------------------------ the console
@@ -697,6 +710,17 @@ def console(log):
         c = n.get("commandInvocationDetails")
         if c is None:
             out.append("%s\n\n" % n.get("title", ""))
+        elif n.get("subsections"):
+            # (Xcode 27.2: a task with tasks of its own, such as a Swift driver job and its compile, or the build
+            # description and its tool queries: its command, a blank line, its tasks, then its output (a compiler's
+            # errors, the build description's signature and path) with the next task straight after it)
+            d = c.get("commandDetails") or ""
+            out.append((d if d.endswith("\n") else d + "\n") + "\n")
+            for x in n["subsections"]:
+                walk(x)
+            o = c.get("emittedOutput") or ""
+            out.append(o if not o or o.endswith("\n") else o + "\n")
+            return
         else:
             d = c.get("commandDetails") or ""
             out.append(d if d.endswith("\n") else d + "\n")

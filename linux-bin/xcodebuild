@@ -560,11 +560,20 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
     result = None
     diags = []
     LAST_BUILD.update(started=time.time(), diagnostics=[], ended=None)
+    glue = [False]
+
     def show(x):
-        if HELD is not None:   # the build's own lines, held back: Xcode's log is printed instead (build_console())
-            HELD.append(x)
-        else:
-            print(x, flush=True)
+        # Xcode's layout of the build description step: a blank line after "CreateBuildDescription" (its tool queries
+        # and signature follow), and the first task straight after "Build description path:" (no blank line)
+        if glue[0] and x == "":
+            glue[0] = False
+            return
+        glue[0] = x.startswith("Build description path: ")
+        for y in ([x, ""] if x == "CreateBuildDescription" else [x]):
+            if HELD is not None:   # the build's own lines, held back: Xcode's log is printed instead (build_console())
+                HELD.append(y)
+            else:
+                print(y, flush=True)
     for line in p.stdout:
         line = line.rstrip("\n")
         try:
@@ -1535,12 +1544,12 @@ def chained_build_failed(a, build_log):
         log = {}
     failed = []
 
-    def walk(n):
+    def walk(n):   # (a failed step's own failed steps first: Xcode lists them as they failed)
+        for x in n.get("subsections") or []:
+            walk(x)
         c = n.get("commandInvocationDetails")
         if c and n.get("result") == "failed":
             failed.append((c.get("commandDetails") or "").split("\n")[0])
-        for x in n.get("subsections") or []:
-            walk(x)
     for n in log.get("subsections") or []:
         walk(n)
     kind, path = container(a)
@@ -1554,9 +1563,9 @@ def chained_build_failed(a, build_log):
 
 
 def failed_test_build(a, rb, build_log):
-    """xcodebuild test's closing lines when the build failed (Xcode 27.2): the bundle, "Testing failed:" with the
-    errors and Xcode's cancel, ** TEST FAILED **, and "The following build commands failed:" (each failed step's
-    command, the test action itself, the count)"""
+    """xcodebuild test's closing lines when the build failed (Xcode 27.2): the bundle (stdout), then on stderr
+    "Testing failed:" with the errors and Xcode's cancel, ** TEST FAILED **, and "The following build commands failed:"
+    (each failed step's command, the test action itself, the count)"""
     try:
         with open(build_log) as f:
             b = json.load(f)
@@ -1566,29 +1575,25 @@ def failed_test_build(a, rb, build_log):
     errors = [i.get("message") for i in b.get("issues") or [] if i.get("severity") == "error"]
     failed = []
 
-    def walk(n):
+    def walk(n):   # (a failed step's own failed steps first: Xcode lists them as they failed)
+        for x in n.get("subsections") or []:
+            walk(x)
         c = n.get("commandInvocationDetails")
         if c and n.get("result") == "failed":
             failed.append((c.get("commandDetails") or "").split("\n")[0])
-        for x in n.get("subsections") or []:
-            walk(x)
     for n in log.get("subsections") or []:
         walk(n)
     print()
     if rb:
         print("Test session results, code coverage, and logs:\n\t%s\n" % rb)
-    print("Testing failed:")
-    for e in errors:
-        print("\t%s" % e)
-    print("\tTesting cancelled because the build failed.\n")
-    print("** TEST FAILED **\n\n")
-    print("The following build commands failed:")
-    for f in failed:
-        print("\t%s" % f)
-    if log.get("title"):
-        print("\t%s" % log["title"])
+    sys.stdout.flush()
+    err = ["Testing failed:"] + ["\t%s" % e for e in errors] + ["\tTesting cancelled because the build failed.\n",
+                                                                "** TEST FAILED **\n\n",
+                                                                "The following build commands failed:"]
+    err += ["\t%s" % f for f in failed] + (["\t%s" % log["title"]] if log.get("title") else [])
     n = len(failed) + 1
-    print("(%d failure%s)" % (n, "" if n == 1 else "s"), flush=True)
+    err.append("(%d failure%s)" % (n, "" if n == 1 else "s"))
+    print("\n".join(err), file=sys.stderr, flush=True)
 
 
 def derived_data_layout(a):
