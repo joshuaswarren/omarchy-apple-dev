@@ -969,15 +969,38 @@ def phones_of(a, boot=True):
     return out
 
 
+# a phone's start to its home screen: measured 40-120 s (cold, a loaded host up to ~200 s)
+BOOT_LIMIT = float(os.environ.get("X86SIM_BOOT_TIMEOUT") or 300)
+
+
 def boot_device(d):
-    """Start an x86Sim device that is off and wait for its home screen, as Xcode boots a simulator for a run"""
+    """Start an x86Sim device that is off and wait for its home screen, as Xcode boots a simulator for a run. Fails
+    at once when the phone stops while booting, else after BOOT_LIMIT"""
     x = x86sim()
     root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
+    aot = os.path.join(root, "tools/launcher/target/release/x86sim-aot")
     say("booting %s (%s %s)" % (d["name"], d["platform"], d["os"]))
-    subprocess.run([os.path.join(root, "tools/launcher/target/release/x86sim-aot"), "--device", d["path"], "sim", "start"],
-                   stdout=subprocess.DEVNULL)
-    if subprocess.run([x, "--phone", d["path"], "wait", "home", "900"], stdout=subprocess.DEVNULL).returncode:
-        die("%s did not reach its home screen" % d["name"], 70)
+    t0 = time.time()
+    r = subprocess.run([aot, "--device", d["path"], "sim", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                       text=True)
+    if r.returncode:
+        die("%s did not start: %s" % (d["name"], (r.stderr.strip().splitlines() or ["?"])[-1]), 70)
+    while time.time() - t0 < BOOT_LIMIT:
+        if not subprocess.run([x, "--phone", d["path"], "wait", "home", "10"], stdout=subprocess.DEVNULL).returncode:
+            return
+        st = subprocess.run([aot, "--device", d["path"], "sim", "status"], capture_output=True, text=True).stdout
+        line = next((ln for ln in st.splitlines() if ln.startswith(d["name"] + " ")), "")
+        if line.split()[-1:] == ["off"] and time.time() - t0 > 20:
+            die("%s stopped while booting (its logs: %s)" % (d["name"], phone_state_dir(d)), 70)
+    die("%s did not reach its home screen in %d s (its logs: %s)" % (d["name"], BOOT_LIMIT, phone_state_dir(d)), 70)
+
+
+def phone_state_dir(d):
+    """a device's run folder (var/run-a64-<name>, next to var/device-a64-<name>): its boot and launchd logs"""
+    base = os.path.basename(d["path"].rstrip("/"))
+    run = os.path.join(os.path.dirname(d["path"].rstrip("/")), "run-" + base[len("device-"):]) \
+        if base.startswith("device-") else ""
+    return run if run and os.path.isdir(run) else d["path"]
 
 
 def phone_of(a):
