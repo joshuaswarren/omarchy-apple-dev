@@ -10,6 +10,10 @@ turns them into Xcode's build log and console.
 
     X86SIM_SWBUILD_REAL     the swbuild to run (default: the one installed with sweetpad)
     X86SIM_SWBUILD_EVENTS   where the events go (none: plain pass-through)
+    X86SIM_SWBUILD_CONTINUE_AFTER_ERRORS=1
+                            the build request's continueBuildingAfterErrors set (sweetpad writes false): as xcodebuild
+                            builds, the targets that do not depend on a failed one still build (Xcode 27.2: a broken
+                            app target, its logic-test target still compiled, linked and signed, its tests run)
 """
 import json
 import os
@@ -22,6 +26,17 @@ def main():
     real = os.environ.get("X86SIM_SWBUILD_REAL") or os.path.join(
         os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
         "omarchy-apple-dev/swiftbuild/current/libexec/sweetpad/swbuild")
+    if os.environ.get("X86SIM_SWBUILD_CONTINUE_AFTER_ERRORS") == "1" and "--buildRequestFile" in sys.argv:
+        req = sys.argv[sys.argv.index("--buildRequestFile") + 1]
+        try:
+            with open(req) as f:
+                r = json.load(f)
+            if r.get("continueBuildingAfterErrors") is False:
+                r["continueBuildingAfterErrors"] = True
+                with open(req, "w") as f:
+                    json.dump(r, f)
+        except (OSError, ValueError, IndexError):
+            pass
     out = os.environ.get("X86SIM_SWBUILD_EVENTS")
     if not out:
         os.execv(real, [real] + sys.argv[1:])

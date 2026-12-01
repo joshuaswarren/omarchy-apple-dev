@@ -71,6 +71,20 @@ DT_KEYS = {"iOS": "IPHONEOS_DEPLOYMENT_TARGET", "tvOS": "TVOS_DEPLOYMENT_TARGET"
            "visionOS": "XROS_DEPLOYMENT_TARGET", "macOS": "MACOSX_DEPLOYMENT_TARGET"}
 
 
+def note(msg):
+    """the stand-in's own progress lines (xcodebuild prints none): stderr, or $X86SIM_XCODEBUILD_NOTES when set (a
+    harness that compares stderr with Xcode's, tests/xctest-parity)"""
+    path = os.environ.get("X86SIM_XCODEBUILD_NOTES")
+    if path:
+        try:
+            with open(path, "a") as f:
+                f.write("xcodebuild: %s\n" % msg)
+            return
+        except OSError:
+            pass
+    say(msg)
+
+
 def say(msg):
     sys.stderr.write(f"xcodebuild: {msg}\n")
     sys.stderr.flush()
@@ -569,6 +583,12 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
     if env.get("SWEETPAD_SWBUILD") and env["SWEETPAD_SWBUILD"] != SWBUILD_EVENTS:
         env["X86SIM_SWBUILD_REAL"] = env["SWEETPAD_SWBUILD"]
     env.update(SWEETPAD_SWBUILD=SWBUILD_EVENTS, X86SIM_SWBUILD_EVENTS=events)
+    # Xcode 27.2 builds with continueBuildingAfterErrors off, as sweetpad does: the first failed task cancels what has
+    # not started yet (Apple's failed XCTestDemo builds: nothing starts after App.swift's compile fails; the logic-test
+    # target was complete only because that compile took 2.6-8.5 s). X86SIM_XCODEBUILD_CONTINUE_AFTER_ERRORS=1 turns it
+    # on (Xcode's IDEBuildingContinueBuildingAfterErrors default)
+    if os.environ.get("X86SIM_XCODEBUILD_CONTINUE_AFTER_ERRORS") == "1":
+        env["X86SIM_SWBUILD_CONTINUE_AFTER_ERRORS"] = "1"
     if not LAST_BUILD.get("events") and not keep:
         atexit.register(lambda: os.path.exists(events) and os.unlink(events))
     p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
@@ -995,7 +1015,7 @@ def boot_device(d):
     x = x86sim()
     root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
     aot = os.path.join(root, "tools/launcher/target/release/x86sim-aot")
-    say("booting %s (%s %s)" % (d["name"], d["platform"], d["os"]))
+    note("booting %s (%s %s)" % (d["name"], d["platform"], d["os"]))
     t0 = time.time()
     r = subprocess.run([aot, "--device", d["path"], "sim", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                        text=True)
@@ -1299,7 +1319,7 @@ def write_xctestrun(a, plan=None):
     generator is iOS-only), in the shape sweetpad writes for iOS. The test targets are the .xctest bundles the build
     made: next to the apps (logic tests: Xcode's xctest tool hosts them), in an app's PlugIns (hosted unit tests) or
     in a <Target>-Runner.app's PlugIns (UI tests, which drive their TEST_TARGET_NAME's app). Returns its path."""
-    plat = OTHER_SIMULATORS[sdk_of(a)]
+    plat = SIM_PLATFORM_DIR[sdk_of(a)]
     scheme = sweetpad_settings(a)
     st = next(iter(scheme.values()), {})
     built, cfg, eff = st.get("BUILT_PRODUCTS_DIR"), st.get("CONFIGURATION", "Debug"), st.get("EFFECTIVE_PLATFORM_NAME", "")
@@ -1426,6 +1446,7 @@ def test(a, run=True, build=True, chain=False):
             "workspace" if kind == "--workspace" else "project", name, scheme, msg), file=sys.stderr, flush=True)
         failed_start_bundle(a, msg, title=scheme)
         return 64
+    a.chain = chain
     if build:
         with plan_for_sweetpad(a):
             ok, data, build_log = logged_build(["test", "build"], a, rb, keep=run or chain)
@@ -1435,7 +1456,10 @@ def test(a, run=True, build=True, chain=False):
                 print("\nResult bundle written to path:\n\t%s\n" % rb, flush=True)
             if not ok:
                 chained_build_failed(a, build_log)
-                xctestrun = xctestrun or newest_xctestrun(a)
+                # (Xcode 27.2 writes the .xctestrun of what did build: the targets that do not depend on the failed
+                # one, continueBuildingAfterErrors; sweetpad writes none after a failed build)
+                xctestrun = xctestrun or newest_xctestrun(a) or (write_xctestrun(a) if sdk_of(a) in SIM_PLATFORM_DIR
+                                                                 else None)
                 if not xctestrun:
                     print("** TEST EXECUTE FAILED **\n", file=sys.stderr)
                     return 65
@@ -1571,7 +1595,10 @@ def run_x86sim_test(a, x, phones, source, build, build_log, rb, xctestrun):
     elif build:
         cmd.append("--built")   # the result bundle's build action: succeeded (test-without-building: not requested)
     # xcodebuild's closing lines (the bundle, "Failing tests:", ** TEST [EXECUTE ]SUCCEEDED / FAILED **)
-    cmd += ["--xcodebuild", "test" if build else "test-without-building"]
+    # (build-for-testing test-without-building on one line: the run is test-without-building's, Xcode 27.2's
+    # ** TEST EXECUTE FAILED / SUCCEEDED **)
+    chained = os.environ.get("X86SIM_XCODEBUILD_BUILD_ACTION") == "separate"
+    cmd += ["--xcodebuild", "test" if build and not chained else "test-without-building"]
     if not rb:
         # without -resultBundlePath xcodebuild writes one in the derived data: Logs/Test/Test-<Scheme>-<time>.xcresult
         derived = a.opts.get("-derivedDataPath") or (os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(xctestrun)), "..", ".."))
@@ -1760,7 +1787,9 @@ def write_build_log(a, ok, xctestrun, out_dir):
     kind, path = container(a)
     name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
     what = "workspace" if kind == "--workspace" else "project"
-    title = f"Testing {what} {name} with scheme {a.opts.get('-scheme', name)}"
+    # (build-for-testing's own action, with test-without-building after it on the command line: its build's title)
+    title = (f"Building {what} {name} for testing with scheme {a.opts.get('-scheme', name)}" if getattr(a, "chain", False)
+             else f"Testing {what} {name} with scheme {a.opts.get('-scheme', name)}")
     events = buildlog.read_events(LAST_BUILD.get("events"))
     if not any(e.get("kind") in ("error", "warning") for e in events):
         # sweetpad's own errors when the build stopped before Swift Build had a word (the project, its packages)
