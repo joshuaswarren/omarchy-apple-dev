@@ -1248,20 +1248,50 @@ OTHER_SIMULATORS = {"appletvsimulator": "AppleTVSimulator", "watchsimulator": "W
 SIM_PLATFORM_DIR = dict(OTHER_SIMULATORS, iphonesimulator="iPhoneSimulator")
 
 
-def plan_targets(a, plan):
-    """(test targets, configuration names) of <plan>.xctestplan in the project's directories, in its order (None, None:
-    no such file)"""
+def plan_json(a, plan):
+    """<plan>.xctestplan of the project's directories, parsed (None: no such file)"""
     for root in project_dirs(a):
         hits = glob.glob(os.path.join(root, "**", plan + ".xctestplan"), recursive=True)
         if hits:
             try:
                 with open(hits[0]) as f:
                     d = json.load(f)
-                return ([x["target"]["name"] for x in d.get("testTargets") or []],
-                        [c.get("name") for c in d.get("configurations") or [] if c.get("name")])
-            except (OSError, ValueError, KeyError, TypeError):
-                return None, None
-    return None, None
+                return d if isinstance(d, dict) else None
+            except (OSError, ValueError):
+                return None
+    return None
+
+
+def plan_target_keys(opts, entry):
+    """the keys a test plan's options (its defaults with a configuration's own over them) and its target entry give
+    a test target of its .xctestrun, as Swift Build writes them on iOS: the environment, the arguments (the
+    language's and region's after the plan's), the language, the region, the time allowance, timeouts, the selected
+    and skipped tests"""
+    out = {}
+    env = {e["key"]: e.get("value", "") for e in opts.get("environmentVariableEntries") or []
+           if isinstance(e, dict) and e.get("key") and e.get("enabled", True)}
+    if env:
+        out["EnvironmentVariables"] = env
+    args = [e["argument"] for e in opts.get("commandLineArgumentEntries") or []
+            if isinstance(e, dict) and e.get("argument") and e.get("enabled", True)]
+    lang, region = opts.get("language") or "", opts.get("region") or ""
+    if lang:
+        args += ["-AppleLanguages", "(%s)" % lang, "-AppleTextDirection", "NO"]
+        if region:
+            args += ["-AppleLocale", "%s_%s" % (lang, region)]
+    if args:
+        out["CommandLineArguments"] = args
+    if lang or region:
+        out["TestLanguage"], out["TestRegion"] = lang, region
+    if opts.get("defaultTestExecutionTimeAllowance"):
+        out["DefaultTestExecutionTimeAllowance"] = int(opts["defaultTestExecutionTimeAllowance"])
+    if "testTimeoutsEnabled" in opts:
+        out["TestTimeoutsEnabled"] = bool(opts["testTimeoutsEnabled"])
+    if entry.get("selectedTests"):
+        out["OnlyTestIdentifiers"] = list(entry["selectedTests"])
+    if entry.get("skippedTests"):
+        out["SkipTestIdentifiers"] = list(entry["skippedTests"])
+    return out
 
 
 def write_xctestrun(a, plan=None):
@@ -1326,13 +1356,18 @@ def write_xctestrun(a, plan=None):
                           "TestingEnvironmentVariables": dict(env, XCInjectBundleInto="unused", DYLD_INSERT_LIBRARIES=
                                                               "__TESTHOST__/Frameworks/libXCTestBundleInject.dylib:/usr/lib/libRPAC.dylib")})
             targets.append(t)
-    names = [cfg]
-    if plan:   # a test plan's run: its own test targets in its order, one configuration per plan configuration (Xcode's
-        # .xctestrun of that plan; one unnamed configuration is Xcode's "Test Scheme Action")
-        want, cfgs = plan_targets(a, plan)
-        if want is not None:
-            targets = sorted((t for t in targets if t["BlueprintName"] in want), key=lambda t: want.index(t["BlueprintName"]))
-            names = cfgs or ["Test Scheme Action"]
+    configs = [(cfg, {})]   # (name, plan options)
+    entries = {}            # target name -> its entry in the plan
+    if plan:   # a test plan's run: its own test targets in its order, one configuration per plan configuration with its
+        # options (Xcode's .xctestrun of that plan; one unnamed configuration is Xcode's "Test Scheme Action")
+        pj = plan_json(a, plan)
+        if pj is not None:
+            entries = {(x.get("target") or {}).get("name"): x for x in pj.get("testTargets") or [] if isinstance(x, dict)}
+            want = list(entries)
+            targets = sorted((t for t in targets if t["BlueprintName"] in entries), key=lambda t: want.index(t["BlueprintName"]))
+            base = pj.get("defaultOptions") or {}
+            configs = [(c["name"], dict(base, **(c.get("options") or {}))) for c in pj.get("configurations") or []
+                       if isinstance(c, dict) and c.get("name")] or [("Test Scheme Action", base)]
     if not targets:
         return None
     for t in targets:
@@ -1341,8 +1376,9 @@ def write_xctestrun(a, plan=None):
     kind, path = container(a)
     cname = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
     run = {"ContainerInfo": {"ContainerName": cname, "SchemeName": a.opts.get("-scheme", "")},
-           "TestConfigurations": [{"IsEnabled": True, "Name": n, "TestTargets": __import__("copy").deepcopy(targets)}
-                                  for n in names],
+           "TestConfigurations": [{"IsEnabled": True, "Name": n, "TestTargets": [
+               dict(__import__("copy").deepcopy(t), **plan_target_keys(opts, entries.get(t["BlueprintName"]) or {}))
+               for t in targets]} for n, opts in configs],
            "__xctestrun_metadata__": {"FormatVersion": 2, "SweetPadProductsRoot": root,
                                       "SweetPadSourceRoot": os.path.dirname(os.path.abspath(path or "."))}}
     out = os.path.join(root, f"{a.opts.get('-scheme') or cname}{'-' + plan if plan else ''}-{cfg}{eff}.xctestrun")
