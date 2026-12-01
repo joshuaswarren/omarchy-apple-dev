@@ -115,7 +115,7 @@ def _tasks(store):
 def _escape(s):
     """an argument as Xcode prints it in a command (backslash before shell metacharacters: "Compiling\\ A.swift",
     "--timestamp\\=none")"""
-    return re.sub(r"""([\s=$"'\\()&;|<>*?\[\]{}!#`~])""", r"\\\1", s) if s else "''"
+    return re.sub(r"""([\s=$"'\\()&;|<>*?\[\]{}!#`~])""", r"\\\1", s) if s else '""'
 
 
 def _args(cmd):
