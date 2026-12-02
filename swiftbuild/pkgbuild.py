@@ -50,9 +50,13 @@ def sweetpad_setup(sweetpad, dd, destination, env):
     return rec["argv"], rec["env"]
 
 
-def package_pif(pkg_dir, out, env):
-    """SwiftPM's package PIF (the PackagePIFBuilder's objects, as Xcode builds a package from them)"""
-    r = subprocess.run(["swift", "package", "--package-path", pkg_dir, "dump-pif"], env=env, capture_output=True)
+def package_pif(pkg_dir, out, env, dd=None):
+    """SwiftPM's package PIF (the PackagePIFBuilder's objects, as Xcode builds a package from them). Its dependencies
+    are checked out where Xcode keeps them: <derived data>/SourcePackages/checkouts (SwiftPM's scratch path), not the
+    package's own .build"""
+    scratch = ["--scratch-path", os.path.join(dd, "SourcePackages")] if dd else []
+    r = subprocess.run(["swift", "package", "--package-path", pkg_dir] + scratch + ["dump-pif"], env=env,
+                       capture_output=True)
     if r.returncode:
         raise RuntimeError("swift package dump-pif: %s" % r.stderr.decode(errors="replace").strip()[-400:])
     with open(out, "wb") as f:
@@ -60,21 +64,39 @@ def package_pif(pkg_dir, out, env):
     return json.loads(r.stdout)
 
 
-def scheme_targets(pif):
+def scheme_targets(pif, pkg_dir=None):
     """Xcode's package scheme as its build request lists it (Swift Build prints the target graph in reverse: library
-    products first, then the test products by name): the test products by name, last first, then the libraries"""
+    products first, then the test products): the test products, then the libraries, each in the package's order (its
+    PIF project's: as declared; Xcode 27.2's graph for swift-snapshot-testing). Only the package's own products
+    (pkg_dir: its folder): its dependencies' are built only as far as they are needed, as Xcode's "<Package>-Package"
+    scheme builds them. Without pkg_dir: every package's, by name, last first."""
+    mine, order = None, {}
+    if pkg_dir:
+        for o in pif:
+            c = o.get("contents") or {}
+            if o.get("type") == "project" and os.path.realpath(c.get("projectDirectory") or "") == os.path.realpath(pkg_dir):
+                mine = (mine or set()) | set(c.get("targets") or [])   # (its package and its aggregate project)
+                for k, sgn in enumerate(c.get("targets") or []):
+                    order.setdefault(sgn, (len(order), k))
     libs, tests = [], []
     for o in pif:
         c = o.get("contents") or {}
         if o.get("type") != "target" or not c.get("name", "").endswith("-product"):
+            continue
+        if mine is not None and o.get("signature") not in mine:
             continue
         name, ptype = c["name"], c.get("productTypeIdentifier") or ""
         if "dynamic" in name[:-len("-product")].lower() and name.lower().endswith("dynamic-product"):
             continue   # (the dynamic variant SwiftPM adds next to a library product)
         if name.endswith("PackageTests-product"):
             continue   # (SwiftPM's own all-tests product: not in Xcode's scheme)
-        (tests if ptype == "com.apple.product-type.bundle.unit-test" else libs).append((name, c["guid"]))
-    return [g for _, g in sorted(tests, reverse=True)] + [g for _, g in sorted(libs, reverse=True)]
+        (tests if ptype == "com.apple.product-type.bundle.unit-test" else libs).append(
+            (order.get(o.get("signature")), name, c["guid"]))
+    if mine is not None:
+        return [g for _, _, g in sorted(tests, key=lambda x: x[0] or (0, 0))] + \
+            [g for _, _, g in sorted(libs, key=lambda x: x[0] or (0, 0))]
+    return [g for _, _, g in sorted(tests, key=lambda x: x[1], reverse=True)] + \
+        [g for _, _, g in sorted(libs, key=lambda x: x[1], reverse=True)]
 
 
 def build(pkg_dir, dd, destination, sweetpad, env, events, settings=(), configuration="Debug"):
@@ -84,10 +106,10 @@ def build(pkg_dir, dd, destination, sweetpad, env, events, settings=(), configur
     req_file = argv[argv.index("--buildRequestFile") + 1]
     sp = os.path.join(dd, "Build", "Intermediates.noindex", "SweetPadPackage")
     pif_file = os.path.join(sp, "package.pif.json")
-    pif = package_pif(pkg_dir, pif_file, env)
+    pif = package_pif(pkg_dir, pif_file, env, dd)
     with open(req_file) as f:
         req = json.load(f)
-    req["configuredTargets"] = [{"guid": g} for g in scheme_targets(pif)]
+    req["configuredTargets"] = [{"guid": g} for g in scheme_targets(pif, pkg_dir)]
     req["containerPath"] = pkg_dir
     req["schemeCommand"] = "launch"
     table = req.get("parameters", {}).setdefault("overrides", {}).setdefault("commandLine", {}).setdefault("table", {})

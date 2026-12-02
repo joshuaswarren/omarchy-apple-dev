@@ -240,8 +240,12 @@ def scheme_text(a):
 
 
 def scheme_coverage(a):
-    """The scheme's TestAction codeCoverageEnabled (Xcode's "Gather coverage")"""
-    m = re.search(r"<TestAction\b[^>]*>", scheme_text(a) or "", re.S)
+    """The scheme's TestAction codeCoverageEnabled (Xcode's "Gather coverage"). A package's scheme (no project or
+    workspace, Package.swift here): Xcode generates it with coverage on (Xcode 27.2's package runs gather it)"""
+    text = scheme_text(a)
+    if text is None and not container(a)[1] and os.path.exists("Package.swift"):
+        return True
+    m = re.search(r"<TestAction\b[^>]*>", text or "", re.S)
     return bool(m and re.search(r'codeCoverageEnabled\s*=\s*"YES"', m.group(0)))
 
 
@@ -1687,6 +1691,8 @@ def package_swiftbuild(a, name, x, phones):
     import pkgbuild
     a.package_name = name
     os.environ["X86SIM_XCODEBUILD_PACKAGE"] = name   # (x86sim test: the result bundle's project)
+    if a.opts.get("-scheme"):   # (x86sim test: the result bundle's scheme, its test targets' XCODE_SCHEME_NAME)
+        os.environ["X86SIM_XCODEBUILD_SCHEME"] = a.opts["-scheme"]
     dd = a.opts.get("-derivedDataPath") or os.path.expanduser("~/Library/Developer/Xcode/DerivedData/%s-x86sim" % name)
     rb = a.opts.get("-resultBundlePath", "").rstrip("/") or None
     run = "test" in a.actions
