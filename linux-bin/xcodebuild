@@ -1634,6 +1634,8 @@ def run_x86sim_test(a, x, phones, source, build, build_log, rb, xctestrun):
         side = rb + ".x86sim"
         cmd += ["--result-bundle", rb, "--out", side, "--junit", os.path.join(side, "junit.xml"),
                 "--json", os.path.join(side, "results.json")]
+        if a.opts.get("-resultStreamPath"):   # (Xcode's result stream: x86sim test writes it with the bundle)
+            cmd += ["--result-stream", a.opts["-resultStreamPath"]]
     if "-verbose" in a.flags:
         say("run: " + " ".join(shlex.quote(c) for c in cmd))
     # (xcodebuild's messages name the container as given: "project X" for -project, else "workspace X")
