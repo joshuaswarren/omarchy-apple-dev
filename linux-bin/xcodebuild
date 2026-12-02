@@ -180,6 +180,16 @@ def parse(argv):
     return a
 
 
+def continue_after_errors(a):
+    """xcodebuild -IDEBuildingContinueBuildingAfterErrors=YES (a user default on the command line, as xcodebuild takes
+    any): the build goes on past a failed task. Off by default, as in Xcode"""
+    v = None
+    for f in a.flags:
+        if f.startswith("-IDEBuildingContinueBuildingAfterErrors="):
+            v = f.split("=", 1)[1]
+    return (v or "").strip().lower() in ("yes", "true", "1")
+
+
 def container(a):
     """('--workspace', path) / ('--project', path), found in the current directory as xcodebuild does"""
     if a.opts.get("-workspace"):
@@ -590,9 +600,10 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
     env.update(SWEETPAD_SWBUILD=SWBUILD_EVENTS, X86SIM_SWBUILD_EVENTS=events)
     # Xcode 27.2 builds with continueBuildingAfterErrors off, as sweetpad does: the first failed task cancels what has
     # not started yet (Apple's failed XCTestDemo builds: nothing starts after App.swift's compile fails; the logic-test
-    # target was complete only because that compile took 2.6-8.5 s). X86SIM_XCODEBUILD_CONTINUE_AFTER_ERRORS=1 turns it
-    # on (Xcode's IDEBuildingContinueBuildingAfterErrors default)
-    if os.environ.get("X86SIM_XCODEBUILD_CONTINUE_AFTER_ERRORS") == "1":
+    # target was complete only because that compile took 2.6-8.6 s). Xcode's "Continue building after errors" setting
+    # (the user default IDEBuildingContinueBuildingAfterErrors, which xcodebuild also takes on its command line as
+    # -IDEBuildingContinueBuildingAfterErrors=YES) turns it on
+    if continue_after_errors(a):
         env["X86SIM_SWBUILD_CONTINUE_AFTER_ERRORS"] = "1"
     if not LAST_BUILD.get("events") and not keep:
         atexit.register(lambda: os.path.exists(events) and os.unlink(events))
