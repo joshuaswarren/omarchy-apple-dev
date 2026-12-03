@@ -891,6 +891,19 @@ def x86sim():
     return None
 
 
+def x86sim_root(x):
+    """x86Sim's checkout for its x86sim command: $X86SIM_ROOT, else the folder above it that holds cli/lib/config.sh
+    (cli/x86sim is a link to the x86sim binary in tools/launcher/target/release)"""
+    if os.environ.get("X86SIM_ROOT"):
+        return os.environ["X86SIM_ROOT"]
+    p = os.path.realpath(x)
+    while os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+        if os.path.isfile(os.path.join(p, "cli/lib/config.sh")):
+            return p
+    return os.path.dirname(os.path.dirname(os.path.realpath(x)))
+
+
 SIM_OS = {"iOS": "iOS Simulator", "tvOS": "tvOS Simulator", "watchOS": "watchOS Simulator", "visionOS": "visionOS Simulator"}
 
 
@@ -900,7 +913,7 @@ def x86sim_devices():
     x = x86sim()
     if not x:
         return []
-    root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
+    root = x86sim_root(x)
     aot = os.path.join(root, "tools/launcher/target/release/x86sim-aot")
     try:
         r = subprocess.run([aot, "--json", "sim", "status"], capture_output=True, text=True, timeout=60)
@@ -1029,7 +1042,7 @@ def boot_device(d):
     """Start an x86Sim device that is off and wait for its home screen, as Xcode boots a simulator for a run. Fails
     at once when the phone stops while booting, else after BOOT_LIMIT"""
     x = x86sim()
-    root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
+    root = x86sim_root(x)
     aot = os.path.join(root, "tools/launcher/target/release/x86sim-aot")
     note("booting %s (%s %s)" % (d["name"], d["platform"], d["os"]))
     t0 = time.time()
@@ -1134,7 +1147,7 @@ def runtime_root(a, sdk, version):
     x = x86sim()
     if not x:
         return None
-    root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
+    root = x86sim_root(x)
     for dest in a.destinations:
         kv = dict(y.split("=", 1) for y in dest.split(",") if "=" in y)
         if dest.startswith("generic/") or not (kv.get("name") or kv.get("id")):
@@ -1224,7 +1237,7 @@ def xcode_xctestruns(a, xctestrun):
     # fetched from Apple: the same identifier)
     x = x86sim()
     common["toolchains"] = []
-    for tp in sorted(glob.glob(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(x))), "sdks", "metal-toolchain-*",
+    for tp in sorted(glob.glob(os.path.join(x86sim_root(x), "sdks", "metal-toolchain-*",
                                             "root", "Metal.xctoolchain", "ToolchainInfo.plist"))) if x else []:
         try:
             with open(tp, "rb") as f:
