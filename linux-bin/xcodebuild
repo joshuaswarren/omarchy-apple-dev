@@ -909,20 +909,20 @@ SIM_OS = {"iOS": "iOS Simulator", "tvOS": "tvOS Simulator", "watchOS": "watchOS 
 
 def x86sim_devices():
     """The x86Sim devices as Xcode's simulators: [{name, model, platform ("iOS Simulator"), os ("27.2"), udid,
-    path, running}] (x86sim-aot sim status; the UDID is the one result bundles give the device)"""
+    path, running}] (x86sim aot sim status; the UDID is the one result bundles give the device)"""
     x = x86sim()
     if not x:
         return []
     root = x86sim_root(x)
-    aot = os.path.join(root, "tools/launcher/target/release/x86sim-aot")
+    aot = [os.path.join(root, "tools/launcher/target/release/x86sim"), "aot"]
     try:
-        r = subprocess.run([aot, "--json", "sim", "status"], capture_output=True, text=True, timeout=60)
-        rows = json.loads(r.stdout or "[]")
+        r = subprocess.run(aot + ["--json", "sim", "status"], capture_output=True, text=True, timeout=60)
+        rows = json.loads(r.stdout or "{}").get("phones", [])
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
     out = []
     for d in rows:
-        osname, _, ver = (d.get("ios") or "").partition(" ")
+        osname, _, ver = (d.get("os") or "").partition(" ")
         if osname not in SIM_OS or not d.get("installed", True) or (d.get("id") or "").endswith("-template"):
             continue   # (a device pool's template is the pool's, not a destination)
         out.append({"name": d.get("name"), "model": d.get("model"), "platform": SIM_OS[osname], "os": ver,
@@ -1043,17 +1043,17 @@ def boot_device(d):
     at once when the phone stops while booting, else after BOOT_LIMIT"""
     x = x86sim()
     root = x86sim_root(x)
-    aot = os.path.join(root, "tools/launcher/target/release/x86sim-aot")
+    aot = [os.path.join(root, "tools/launcher/target/release/x86sim"), "aot"]
     note("booting %s (%s %s)" % (d["name"], d["platform"], d["os"]))
     t0 = time.time()
-    r = subprocess.run([aot, "--device", d["path"], "sim", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    r = subprocess.run(aot + ["--device", d["path"], "sim", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                        text=True)
     if r.returncode:
         die("%s did not start: %s" % (d["name"], (r.stderr.strip().splitlines() or ["?"])[-1]), 70)
     while time.time() - t0 < BOOT_LIMIT:
         if not subprocess.run([x, "--phone", d["path"], "wait", "home", "10"], stdout=subprocess.DEVNULL).returncode:
             return
-        st = subprocess.run([aot, "--device", d["path"], "sim", "status"], capture_output=True, text=True).stdout
+        st = subprocess.run(aot + ["--device", d["path"], "sim", "status"], capture_output=True, text=True).stdout
         line = next((ln for ln in st.splitlines() if ln.startswith(d["name"] + " ")), "")
         if line.split()[-1:] == ["off"] and time.time() - t0 > 20:
             die("%s stopped while booting (its logs: %s)" % (d["name"], phone_state_dir(d)), 70)
