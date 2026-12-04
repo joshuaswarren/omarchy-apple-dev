@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""The lines Apple's build tools print, around sweetpad's Linux stand-ins for them (the next one of the same name on
+PATH). The swbuild wrapper (swiftbuild/swbuild-events) puts this folder first on PATH, so a task's output in Xcode's
+build log and console is what Xcode 27.2 shows for it:
+
+  codesign                       "<path>: replacing existing signature" (stderr) when the code already carries a
+                                 signature that is not the linker's own (Xcode: a UI-test runner copied from Xcode's
+                                 XCTRunner.app; never for what ld just linked: its signature is "linker-signed")
+  appintentsmetadataprocessor    "Starting App Intents metadata extraction", and when the binary does not link
+                                 AppIntents.framework "warning: Metadata extraction skipped, no AppIntents.framework
+                                 dependency found"
+  appintentsnltrainingprocessor  "Parsing options for appintentsnltrainingprocessor", "Starting AppIntents SSU YAML
+                                 Generation", and with no App Shortcuts in the extracted metadata "No AppShortcuts found -
+                                 Skipping."
+
+The App Intents lines are os_log's console form ("<date> <tool>[<pid>:<tid>] <message>"). Each name is a link to this
+script; it runs the real tool with the same arguments and exits with its status.
+"""
+import datetime
+import os
+import plistlib
+import struct
+import subprocess
+import sys
+import threading
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LINKER_SIGNED = 0x20000
+
+
+def real(name):
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d or os.path.realpath(d) == HERE:
+            continue
+        p = os.path.join(d, name)
+        if os.access(p, os.X_OK) and os.path.realpath(p) != os.path.realpath(__file__):
+            return p
+    return None
+
+
+def log(tool, msg):
+    now = datetime.datetime.now()
+    sys.stderr.write("%s.%03d %s[%d:%d] %s\n" % (now.strftime("%Y-%m-%d %H:%M:%S"), now.microsecond // 1000, tool,
+                                                 os.getpid(), threading.get_native_id(), msg))
+    sys.stderr.flush()
+
+
+def opt(args, name):
+    return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
+
+
+def executable(path):
+    """the Mach-O a code path names: the file, or a bundle's main executable"""
+    if os.path.isdir(path):
+        for info in (os.path.join(path, "Info.plist"), os.path.join(path, "Contents", "Info.plist")):
+            try:
+                with open(info, "rb") as f:
+                    exe = plistlib.load(f).get("CFBundleExecutable")
+            except (OSError, ValueError):
+                continue
+            if exe:
+                for d in (path, os.path.join(path, "Contents", "MacOS")):
+                    if os.path.isfile(os.path.join(d, exe)):
+                        return os.path.join(d, exe)
+        return None
+    return path if os.path.isfile(path) else None
+
+
+def signature_flags(path):
+    """the CodeDirectory flags of a Mach-O's signature (its first slice), None when it has none"""
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return None
+    off = 0
+    if data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+        off = struct.unpack_from(">I", data, 16)[0]
+    if data[off:off + 4] != b"\xcf\xfa\xed\xfe":
+        return None
+    ncmds = struct.unpack_from("<I", data, off + 16)[0]
+    p = off + 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, p)
+        if cmd == 0x1d:   # LC_CODE_SIGNATURE
+            sig = off + struct.unpack_from("<I", data, p + 8)[0]
+            if struct.unpack_from(">I", data, sig)[0] != 0xfade0cc0:
+                return None
+            for i in range(struct.unpack_from(">I", data, sig + 8)[0]):
+                _, boff = struct.unpack_from(">II", data, sig + 12 + 8 * i)
+                if struct.unpack_from(">I", data, sig + boff)[0] == 0xfade0c02:   # CodeDirectory
+                    return struct.unpack_from(">I", data, sig + boff + 12)[0]
+            return None
+        p += size
+    return None
+
+
+def main():
+    tool = os.path.basename(sys.argv[0])
+    args = sys.argv[1:]
+    exe = real(tool)
+    if not exe:
+        sys.stderr.write("%s: no %s on PATH after %s\n" % (tool, tool, HERE))
+        return 127
+    before = []
+    if tool == "codesign" and "--sign" in args or tool == "codesign" and "-s" in args:
+        for a in args:
+            if not a.startswith("-") and os.path.exists(a):
+                m = executable(a)
+                flags = signature_flags(m) if m else None
+                if flags is not None and not flags & LINKER_SIGNED:
+                    before.append("%s: replacing existing signature" % a)
+    elif tool == "appintentsmetadataprocessor":
+        log(tool, "Starting App Intents metadata extraction")
+        binary = opt(args, "--binary-file")
+        try:
+            links = binary and b"/AppIntents.framework/AppIntents" in open(binary, "rb").read()
+        except OSError:
+            links = False
+        if not links:
+            log(tool, "warning: Metadata extraction skipped, no AppIntents.framework dependency found")
+    elif tool == "appintentsnltrainingprocessor":
+        log(tool, "Parsing options for appintentsnltrainingprocessor")
+        log(tool, "Starting AppIntents SSU YAML Generation")
+        meta = opt(args, "--extracted-metadata-path")
+        shortcuts = False
+        if meta and os.path.isdir(meta):
+            for root, _, files in os.walk(meta):
+                for n in files:
+                    try:
+                        if b"AppShortcut" in open(os.path.join(root, n), "rb").read():
+                            shortcuts = True
+                    except OSError:
+                        pass
+        if not shortcuts:
+            log(tool, "No AppShortcuts found - Skipping.")
+    rc = subprocess.run([exe] + args).returncode
+    if rc == 0:
+        for ln in before:
+            sys.stderr.write(ln + "\n")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

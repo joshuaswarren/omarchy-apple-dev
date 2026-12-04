@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Swift Build's provisioning answers (swbuild's planning delegate asks $SWEETPAD_PROVISIONING for each target), as
+Xcode's provisioning gives them: sweetpad's sweetpad-provisioning ($X86SIM_PROVISIONING_REAL) answers, this adjusts.
+$X86SIM_PROVISIONING_LOG: each call's arguments, input and both answers as one JSON line (for a look)."""
+import json
+import os
+import plistlib
+import subprocess
+import sys
+
+
+def xcode(inp, ans):
+    """sweetpad's answer as Xcode 27.2's provisioning gives it for an ad hoc ("-") simulator build: a test bundle
+    with no entitlements of its own (a unit-test bundle: supportsEntitlements NO, none from its product type or
+    project) gets no simulated entitlements, so no "Write Entitlements-Simulated.plist" / "Process product packaging"
+    / "Generate DER entitlements" tasks; a UI-test runner's are its project's (application-identifier,
+    keychain-access-groups) with $(AppIdentifierPrefix) resolved, without the product type's get-task-allow.
+    (Xcode's prefix is the team of the Mac's signed-in account even with no DEVELOPMENT_TEAM: none here.)"""
+    sim = ans.get("simulatedEntitlements")
+    if not isinstance(sim, dict) or inp.get("signingCertificateIdentifier") != "-":
+        return ans
+    ptype = inp.get("productTypeIdentifier") or ""
+    prefix = ans.get("appIdentifierPrefix") or ""
+
+    def resolve(v):
+        if isinstance(v, str):
+            return v.replace("$(AppIdentifierPrefix)", prefix).replace("$(TeamIdentifierPrefix)", ans.get("teamIdentifierPrefix") or "")
+        if isinstance(v, list):
+            return [resolve(x) for x in v]
+        if isinstance(v, dict):
+            return {k: resolve(x) for k, x in v.items()}
+        return v
+    if ptype == "com.apple.product-type.bundle.unit-test" and not inp.get("supportsEntitlements") \
+            and not inp.get("productTypeEntitlements") and not inp.get("projectEntitlements"):
+        ans["simulatedEntitlements"] = {}
+    elif ptype == "com.apple.product-type.bundle.ui-testing":
+        ent = {k: v for k, v in sim.items() if k != "com.apple.security.get-task-allow"}
+        ans["simulatedEntitlements"] = resolve(ent)
+    return ans
+
+
+def main():
+    real = os.environ.get("X86SIM_PROVISIONING_REAL")
+    if not real:
+        sys.stderr.write("xcode-provisioning: no X86SIM_PROVISIONING_REAL\n")
+        return 127
+    data = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
+    r = subprocess.run([real] + sys.argv[1:], input=data, capture_output=True)
+    out = r.stdout
+    if r.returncode == 0 and os.environ.get("X86SIM_PROVISIONING_AS_IS") != "1":
+        try:
+            out = plistlib.dumps(xcode(plistlib.loads(data), plistlib.loads(out)))
+        except (ValueError, plistlib.InvalidFileException, TypeError):
+            out = r.stdout
+    log = os.environ.get("X86SIM_PROVISIONING_LOG")
+    if log:
+        with open(log, "a") as f:
+            f.write(json.dumps({"argv": sys.argv[1:], "stdin": data.decode(errors="replace"),
+                                "sweetpad": r.stdout.decode(errors="replace"), "stdout": out.decode(errors="replace"), "stderr": r.stderr.decode(errors="replace"),
+                                "rc": r.returncode}) + "\n")
+    sys.stdout.buffer.write(out)
+    sys.stderr.buffer.write(r.stderr)
+    return r.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
