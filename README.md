@@ -276,8 +276,8 @@ setup {}"` words its "not installed" errors with their own setup command.
 `swiftbuild/install.sh` installs Apple's open-source Swift Build (Xcode's build engine) with sweetpad's Linux front end;
 then `.xcodeproj` and `.xcworkspace` projects build as they are: Objective-C, Swift and mixed targets, frameworks, app
 extensions, watch apps, local and remote Swift packages. `linux-bin/xcodebuild` is the xcodebuild command line on top
-of it (build, build-for-testing, archive, -exportArchive, -showBuildSettings, -list), and with `linux-bin` first on
-PATH, CI scripts and fastlane's gym run unchanged; running tests needs a simulator and is refused. Details and the decision behind it:
+of it (build, test, archive, -exportArchive, -showBuildSettings, -list), and with `linux-bin` first on PATH, CI
+scripts and fastlane's gym and scan run unchanged; tests run on an x86Sim phone. Details and the decision behind it:
 [swiftbuild/README.md](swiftbuild/README.md); every project shape and its status:
 [docs/PROJECT-SHAPES.md](docs/PROJECT-SHAPES.md).
 

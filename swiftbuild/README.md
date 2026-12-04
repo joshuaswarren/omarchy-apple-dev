@@ -12,10 +12,10 @@ swiftbuild/install.sh                     # once: ~220 MB under ~/.local/share/o
 linux-bin/xcodebuild -workspace App.xcworkspace -scheme App -destination 'generic/platform=iOS Simulator' build
 ```
 
-`linux-bin/xcodebuild` is the xcodebuild command line on top of it (build, build-for-testing, archive,
--exportArchive, -showBuildSettings, -list, -version, -showsdks), so CI scripts, Makefiles and fastlane's gym run
-unchanged; put `linux-bin` on PATH. Running tests (test, test-without-building, fastlane's scan) needs a simulator
-and is refused.
+`linux-bin/xcodebuild` is the xcodebuild command line on top of it (build, test, archive, -exportArchive,
+-showBuildSettings, -list, -version, -showsdks), so CI scripts, Makefiles and fastlane run unchanged; put
+`linux-bin` on PATH. Tests run on an x86Sim phone (`x86sim test`). In x86Sim, `x86sim dev build` / `run` use it for
+any Xcode project.
 
 `install.sh` also adds three things Swift Build reads to the darwin SDK bundle: Xcode's `version.plist` (from
 xtool's SDK stamp), the Swift toolchain's `<swift/bridging>` headers and `usr/lib/swift/clang`.
@@ -49,8 +49,11 @@ project into an xtool package (editing, SourceKit-LSP), not for building one.
   with the SDK minimum when no target of the project sets a higher one, and says so (`XCODEBUILD_STRICT=1`: stop).
 - **Schemes Xcode generates** (a project with no shared schemes): sweetpad's do not include the app's test target, so
   `xcodebuild test` finds no tests there; share the scheme in Xcode or use one that lists them.
-- **UI-test targets** need Xcode's XCTRunner.app, which xtool's SDK does not carry: a scheme with a UI-test target
-  fails build-for-testing. Unit tests (XCTest and Swift Testing) run.
+- **UI-test targets** are made from Xcode's `XCTRunner.app`, which the SDK keeps from Xcode.xip
+  (`<Platform>.platform/Developer/Library/Xcode/Agents`). An SDK built before that has none: build-for-testing fails
+  and the stand-in says to rebuild the SDK from the .xip.
+- **`.xctestrun` for tvOS, watchOS and visionOS**: sweetpad writes one for iOS simulator builds only, so the
+  stand-in writes it for the other simulators, in the same shape, from the test bundles the build made.
 - **Embedded static frameworks** (Sentry's static xcframework): Swift Build links a stub binary with clang and no
   `-fuse-ld`; `swiftbuild/bin/ld` sends that link to ld64.lld (the stand-in puts it first on PATH).
 - **Interface Builder files**: compiled by the fork's Linux `ibtool` (the SDK bundle's), which writes only what is
