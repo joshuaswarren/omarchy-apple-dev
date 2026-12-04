@@ -33,8 +33,11 @@ def main():
                 r = json.load(f)
             if r.get("continueBuildingAfterErrors") is False:
                 r["continueBuildingAfterErrors"] = True
-                with open(req, "w") as f:
+                # through a temporary file: swbuild cannot read a half-written request
+                tmp = req + ".x86sim-tmp"
+                with open(tmp, "w") as f:
                     json.dump(r, f)
+                os.replace(tmp, req)
         except (OSError, ValueError, IndexError):
             pass
     # Apple's tools' own lines around sweetpad's stand-ins (apple-tool-lines/): first on swbuild's PATH
