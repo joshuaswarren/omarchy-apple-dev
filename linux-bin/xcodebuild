@@ -170,12 +170,15 @@ def container(a):
     here = sorted(os.listdir("."))
     pj = [f for f in here if f.endswith(".xcodeproj")]
     ws = [f for f in here if f.endswith(".xcworkspace")]
-    if len(pj) == 1:
-        return "--project", pj[0]
-    if len(pj) > 1:
-        die("the directory contains several projects; say which with -project", 66)
+    # A workspace wins over the project next to it (CocoaPods: App.xcworkspace holds App.xcodeproj and Pods)
+    if len(ws) > 1:
+        die("the directory contains several workspaces; say which with -workspace", 66)
     if ws:
         return "--workspace", ws[0]
+    if len(pj) > 1:
+        die("the directory contains several projects; say which with -project", 66)
+    if pj:
+        return "--project", pj[0]
     return None, None
 
 
