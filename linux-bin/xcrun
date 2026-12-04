@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """xcrun on Linux, next to linux-bin/xcodebuild: `xcrun simctl list [devices|runtimes] [-j]` lists x86Sim's phones as
 simulators (fastlane scan picks its destination from that list; the name is the phone's), `simctl boot / shutdown`
-of a listed phone are answered as done (xcodebuild test starts nothing: the phone must be running), and everything
-`xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone), and everything
+of a listed phone are answered as done (xcodebuild test starts nothing: the phone must be running). And
+`xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
 import os
