@@ -11,15 +11,19 @@ turns them into Xcode's build log and console.
     X86SIM_SWBUILD_REAL     the swbuild to run (default: the one installed with sweetpad)
     X86SIM_SWBUILD_EVENTS   where the events go (none: plain pass-through)
     X86SIM_SWBUILD_CONTINUE_AFTER_ERRORS=1
-                            the build request's continueBuildingAfterErrors set (sweetpad writes false): as xcodebuild
-                            builds, the targets that do not depend on a failed one still build (Xcode 27.2: a broken
-                            app target, its logic-test target still compiled, linked and signed, its tests run)
+                            the build request's continueBuildingAfterErrors set (sweetpad writes false): the build goes
+                            on past a failed task (the xcodebuild stand-in sets it for Xcode's "Continue building after
+                            errors", -IDEBuildingContinueBuildingAfterErrors=YES; off by default, as in Xcode)
 """
 import json
 import os
 import subprocess
 import sys
 import time
+
+
+# x86Sim's own variables that change from run to run and that Swift Build and its tools do not read
+PER_RUN = ("X86SIM_SWBUILD_EVENTS", "X86SIM_SWBUILD_REAL", "X86SIM_XCODEBUILD_NOTES", "XCODEBUILD_SWBUILD_EVENTS")
 
 
 def main():
@@ -51,6 +55,11 @@ def main():
         os.environ["X86SIM_PROVISIONING_REAL"] = os.environ["SWEETPAD_PROVISIONING"]
         os.environ["SWEETPAD_PROVISIONING"] = prov
     out = os.environ.get("X86SIM_SWBUILD_EVENTS")
+    # Swift Build's build description is keyed by its environment, too: a path that differs on every run (this
+    # wrapper's events file, the stand-in's notes) made every build a new description, with the tasks it reruns
+    # (Info.plist, CopySwiftLibs, CodeSign of each product) where Xcode's next build reuses its description
+    for k in PER_RUN:
+        os.environ.pop(k, None)
     if not out:
         os.execv(real, [real] + sys.argv[1:])
     p = subprocess.Popen([real] + sys.argv[1:], stdout=subprocess.PIPE)

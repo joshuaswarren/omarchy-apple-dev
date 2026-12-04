@@ -36,6 +36,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -179,6 +180,16 @@ def parse(argv):
     return a
 
 
+def continue_after_errors(a):
+    """xcodebuild -IDEBuildingContinueBuildingAfterErrors=YES (a user default on the command line, as xcodebuild takes
+    any): the build goes on past a failed task. Off by default, as in Xcode"""
+    v = None
+    for f in a.flags:
+        if f.startswith("-IDEBuildingContinueBuildingAfterErrors="):
+            v = f.split("=", 1)[1]
+    return (v or "").strip().lower() in ("yes", "true", "1")
+
+
 def container(a):
     """('--workspace', path) / ('--project', path), found in the current directory as xcodebuild does"""
     if a.opts.get("-workspace"):
@@ -239,8 +250,12 @@ def scheme_text(a):
 
 
 def scheme_coverage(a):
-    """The scheme's TestAction codeCoverageEnabled (Xcode's "Gather coverage")"""
-    m = re.search(r"<TestAction\b[^>]*>", scheme_text(a) or "", re.S)
+    """The scheme's TestAction codeCoverageEnabled (Xcode's "Gather coverage"). A package's scheme (no project or
+    workspace, Package.swift here): Xcode generates it with coverage on (Xcode 27.2's package runs gather it)"""
+    text = scheme_text(a)
+    if text is None and not container(a)[1] and os.path.exists("Package.swift"):
+        return True
+    m = re.search(r"<TestAction\b[^>]*>", text or "", re.S)
     return bool(m and re.search(r'codeCoverageEnabled\s*=\s*"YES"', m.group(0)))
 
 
@@ -585,9 +600,10 @@ def run_sweetpad(cmd, a, extra_settings=(), stream=True):
     env.update(SWEETPAD_SWBUILD=SWBUILD_EVENTS, X86SIM_SWBUILD_EVENTS=events)
     # Xcode 27.2 builds with continueBuildingAfterErrors off, as sweetpad does: the first failed task cancels what has
     # not started yet (Apple's failed XCTestDemo builds: nothing starts after App.swift's compile fails; the logic-test
-    # target was complete only because that compile took 2.6-8.5 s). X86SIM_XCODEBUILD_CONTINUE_AFTER_ERRORS=1 turns it
-    # on (Xcode's IDEBuildingContinueBuildingAfterErrors default)
-    if os.environ.get("X86SIM_XCODEBUILD_CONTINUE_AFTER_ERRORS") == "1":
+    # target was complete only because that compile took 2.6-8.6 s). Xcode's "Continue building after errors" setting
+    # (the user default IDEBuildingContinueBuildingAfterErrors, which xcodebuild also takes on its command line as
+    # -IDEBuildingContinueBuildingAfterErrors=YES) turns it on
+    if continue_after_errors(a):
         env["X86SIM_SWBUILD_CONTINUE_AFTER_ERRORS"] = "1"
     if not LAST_BUILD.get("events") and not keep:
         atexit.register(lambda: os.path.exists(events) and os.unlink(events))
@@ -875,25 +891,38 @@ def x86sim():
     return None
 
 
+def x86sim_root(x):
+    """x86Sim's checkout for its x86sim command: $X86SIM_ROOT, else the folder above it that holds cli/lib/config.sh
+    (cli/x86sim is a link to the x86sim binary in tools/launcher/target/release)"""
+    if os.environ.get("X86SIM_ROOT"):
+        return os.environ["X86SIM_ROOT"]
+    p = os.path.realpath(x)
+    while os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+        if os.path.isfile(os.path.join(p, "cli/lib/config.sh")):
+            return p
+    return os.path.dirname(os.path.dirname(os.path.realpath(x)))
+
+
 SIM_OS = {"iOS": "iOS Simulator", "tvOS": "tvOS Simulator", "watchOS": "watchOS Simulator", "visionOS": "visionOS Simulator"}
 
 
 def x86sim_devices():
     """The x86Sim devices as Xcode's simulators: [{name, model, platform ("iOS Simulator"), os ("27.2"), udid,
-    path, running}] (x86sim-aot sim status; the UDID is the one result bundles give the device)"""
+    path, running}] (x86sim aot sim status; the UDID is the one result bundles give the device)"""
     x = x86sim()
     if not x:
         return []
-    root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
-    aot = os.path.join(root, "tools/launcher/target/release/x86sim-aot")
+    root = x86sim_root(x)
+    aot = [os.path.join(root, "tools/launcher/target/release/x86sim"), "aot"]
     try:
-        r = subprocess.run([aot, "--json", "sim", "status"], capture_output=True, text=True, timeout=60)
-        rows = json.loads(r.stdout or "[]")
+        r = subprocess.run(aot + ["--json", "sim", "status"], capture_output=True, text=True, timeout=60)
+        rows = json.loads(r.stdout or "{}").get("phones", [])
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
     out = []
     for d in rows:
-        osname, _, ver = (d.get("ios") or "").partition(" ")
+        osname, _, ver = (d.get("os") or "").partition(" ")
         if osname not in SIM_OS or not d.get("installed", True) or (d.get("id") or "").endswith("-template"):
             continue   # (a device pool's template is the pool's, not a destination)
         out.append({"name": d.get("name"), "model": d.get("model"), "platform": SIM_OS[osname], "os": ver,
@@ -1013,18 +1042,18 @@ def boot_device(d):
     """Start an x86Sim device that is off and wait for its home screen, as Xcode boots a simulator for a run. Fails
     at once when the phone stops while booting, else after BOOT_LIMIT"""
     x = x86sim()
-    root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
-    aot = os.path.join(root, "tools/launcher/target/release/x86sim-aot")
+    root = x86sim_root(x)
+    aot = [os.path.join(root, "tools/launcher/target/release/x86sim"), "aot"]
     note("booting %s (%s %s)" % (d["name"], d["platform"], d["os"]))
     t0 = time.time()
-    r = subprocess.run([aot, "--device", d["path"], "sim", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    r = subprocess.run(aot + ["--device", d["path"], "sim", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                        text=True)
     if r.returncode:
         die("%s did not start: %s" % (d["name"], (r.stderr.strip().splitlines() or ["?"])[-1]), 70)
     while time.time() - t0 < BOOT_LIMIT:
         if not subprocess.run([x, "--phone", d["path"], "wait", "home", "10"], stdout=subprocess.DEVNULL).returncode:
             return
-        st = subprocess.run([aot, "--device", d["path"], "sim", "status"], capture_output=True, text=True).stdout
+        st = subprocess.run(aot + ["--device", d["path"], "sim", "status"], capture_output=True, text=True).stdout
         line = next((ln for ln in st.splitlines() if ln.startswith(d["name"] + " ")), "")
         if line.split()[-1:] == ["off"] and time.time() - t0 > 20:
             die("%s stopped while booting (its logs: %s)" % (d["name"], phone_state_dir(d)), 70)
@@ -1118,7 +1147,7 @@ def runtime_root(a, sdk, version):
     x = x86sim()
     if not x:
         return None
-    root = os.path.dirname(os.path.dirname(os.path.realpath(x)))
+    root = x86sim_root(x)
     for dest in a.destinations:
         kv = dict(y.split("=", 1) for y in dest.split(",") if "=" in y)
         if dest.startswith("generic/") or not (kv.get("name") or kv.get("id")):
@@ -1208,7 +1237,7 @@ def xcode_xctestruns(a, xctestrun):
     # fetched from Apple: the same identifier)
     x = x86sim()
     common["toolchains"] = []
-    for tp in sorted(glob.glob(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(x))), "sdks", "metal-toolchain-*",
+    for tp in sorted(glob.glob(os.path.join(x86sim_root(x), "sdks", "metal-toolchain-*",
                                             "root", "Metal.xctoolchain", "ToolchainInfo.plist"))) if x else []:
         try:
             with open(tp, "rb") as f:
@@ -1618,6 +1647,8 @@ def run_x86sim_test(a, x, phones, source, build, build_log, rb, xctestrun):
         side = rb + ".x86sim"
         cmd += ["--result-bundle", rb, "--out", side, "--junit", os.path.join(side, "junit.xml"),
                 "--json", os.path.join(side, "results.json")]
+        if a.opts.get("-resultStreamPath"):   # (Xcode's result stream: x86sim test writes it with the bundle)
+            cmd += ["--result-stream", a.opts["-resultStreamPath"]]
     if "-verbose" in a.flags:
         say("run: " + " ".join(shlex.quote(c) for c in cmd))
     # (xcodebuild's messages name the container as given: "project X" for -project, else "workspace X")
@@ -1645,10 +1676,19 @@ def package_test(a, argv):
     name = m.group(1) if m else os.path.basename(os.getcwd())
     if "-quiet" not in a.flags:
         print("Resolve Package Graph\n\n\nResolved source packages:\n  %s: %s\n" % (name, os.getcwd()), flush=True)
+    # (Xcode 27.2 on a package's scheme, stderr: its run destination lookup finds no platforms in the buildables)
+    now = time.time()
+    sys.stderr.write("%s.%03d xcodebuild[%d:%d] [MT] IDERunDestination: Supported platforms for the buildables in the "
+                     "current scheme is empty.\n" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                                                      int(now % 1 * 1000), os.getpid(), threading.get_native_id()))
+    sys.stderr.flush()
     x = x86sim()
     if not x:
         die("tests run on an x86Sim phone: x86sim is not on PATH (set X86SIM or X86SIM_ROOT)")
-    phones = phones_of(a)
+    phones = phones_of(a, boot=False) if package_engine() == "swiftbuild" and set(a.actions) & {"test", "build-for-testing"} \
+        else phones_of(a)
+    if package_engine() == "swiftbuild" and set(a.actions) & {"test", "build-for-testing"}:
+        return package_swiftbuild(a, name, x, phones)
     if set(a.actions) == {"build-for-testing"}:
         r = subprocess.run([x, "test"] + phones[:1] + ["--spm", os.getcwd(), "--build-only"] +
                            (["--coverage"] if coverage_on(a) else []))
@@ -1661,6 +1701,72 @@ def package_test(a, argv):
     if rb and "-quiet" not in a.flags:
         print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
     return run_x86sim_test(a, x, phones, ["--spm", os.getcwd()], build, None, rb, None)
+
+
+def package_engine():
+    """how a package builds: "swiftbuild" (default: as Xcode, SwiftPM's package PIF built by Swift Build,
+    swiftbuild/pkgbuild.py) or "swiftpm" (x86sim test --spm: SwiftPM's own build); $XCODEBUILD_PACKAGE_ENGINE"""
+    return os.environ.get("XCODEBUILD_PACKAGE_ENGINE", "swiftbuild")
+
+
+def package_swiftbuild(a, name, x, phones):
+    """xcodebuild test / build-for-testing of a package as Xcode builds one: Swift Build on SwiftPM's package PIF, the
+    build log and console from its events, then each test target's bundle (one .xctest per target, Xcode's layout)
+    run on the phone"""
+    sys.path.insert(0, os.path.join(FORK, "swiftbuild"))
+    import pkgbuild
+    a.package_name = name
+    os.environ["X86SIM_XCODEBUILD_PACKAGE"] = name   # (x86sim test: the result bundle's project)
+    if a.opts.get("-scheme"):   # (x86sim test: the result bundle's scheme, its test targets' XCODE_SCHEME_NAME)
+        os.environ["X86SIM_XCODEBUILD_SCHEME"] = a.opts["-scheme"]
+    dd = a.opts.get("-derivedDataPath") or os.path.expanduser("~/Library/Developer/Xcode/DerivedData/%s-x86sim" % name)
+    rb = a.opts.get("-resultBundlePath", "").rstrip("/") or None
+    run = "test" in a.actions
+    if rb and os.path.exists(rb):
+        die(f"{rb} already exists (xcodebuild refuses to write over a result bundle too)", 65)
+    if rb and run and "-quiet" not in a.flags:
+        print("Writing result bundle at path:\n\t%s\n" % rb, flush=True)
+    env = build_env()
+    events = os.path.join(env["TMPDIR"], "xcodebuild-%d-swbuild-events.jsonl" % os.getpid())
+    try:
+        os.unlink(events)
+    except OSError:
+        pass
+    LAST_BUILD.update(started=time.time(), diagnostics=[], ended=None, events=events)
+    try:
+        rc = pkgbuild.build(os.getcwd(), dd, destination(a), sweetpad(), env, events, settings=passthrough_settings(a),
+                            configuration=a.opts.get("-configuration", "Debug"))
+    except RuntimeError as e:
+        say(str(e))
+        rc = 1
+    LAST_BUILD["ended"] = time.time()
+    ok = rc == 0
+    side = (rb or os.path.join(env["TMPDIR"], "xcodebuild-%d" % os.getpid())) + ".x86sim"
+    build_log = write_build_log(a, ok, None, side)
+    if "-quiet" not in a.flags:
+        build_console(build_log, [])
+    if not ok:
+        if run and rb and build_log:
+            subprocess.run([x, "test"] + phones[:1] + ["--build-log", build_log, "--result-bundle", rb,
+                                                       "--out", rb + ".x86sim", "--quiet"])
+        if run and "-quiet" not in a.flags:
+            failed_test_build(a, rb, build_log)
+        else:
+            chained_build_failed(a, build_log)
+        return 65
+    if not run:
+        print("** TEST BUILD SUCCEEDED **\n" if "-quiet" not in a.flags else "** TEST BUILD SUCCEEDED **", flush=True)
+        return 0
+    prod = pkgbuild.products(dd, a.opts.get("-configuration", "Debug"), sdk_of(a))
+    # (in the scheme's order as Xcode runs a package's test targets: by name, last first)
+    bundles = sorted(glob.glob(os.path.join(prod, "*.xctest")), reverse=True)
+    if not bundles:
+        die("the package built no test bundle (%s)" % prod, 65)
+    phones = phones_of(a)   # (booted now, as Xcode boots its simulator for the run)
+    src = []
+    for b in bundles:
+        src += ["--test-bundle", b]
+    return run_x86sim_test(a, x, phones, src, True, build_log, rb, None)
 
 
 def default_result_bundle(a, derived, xctestrun):
@@ -1792,7 +1898,7 @@ def write_build_log(a, ok, xctestrun, out_dir):
     except ImportError as e:
         say(f"xcodebuild: no build log for the result bundle ({e})")
         return None
-    kind, path = container(a)
+    kind, path = container(a) if not getattr(a, "package_name", None) else ("--workspace", a.package_name)
     name = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
     what = "workspace" if kind == "--workspace" else "project"
     # (build-for-testing's own action, with test-without-building after it on the command line: its build's title)
