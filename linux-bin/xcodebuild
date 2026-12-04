@@ -1439,7 +1439,10 @@ def export_archive(a):
 
 
 def xcbuild_engine(argv):
-    os.execv(sys.executable, [sys.executable, os.path.join(FORK, "tools/xcbuild.py")] + argv)
+    xcbuild = os.path.join(FORK, "tools/xcbuild.py")
+    if not os.path.exists(xcbuild):
+        die("Swift package directories and XCODEBUILD_ENGINE=xcbuild need tools/xcbuild.py (tools/build-project)", 64)
+    os.execv(sys.executable, [sys.executable, xcbuild] + argv)
 
 
 # where xcodebuild is on a Mac: its "Command line invocation:" line names it
