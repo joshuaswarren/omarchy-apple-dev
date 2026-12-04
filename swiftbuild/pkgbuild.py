@@ -74,7 +74,8 @@ def scheme_targets(pif, pkg_dir=None):
     if pkg_dir:
         for o in pif:
             c = o.get("contents") or {}
-            if o.get("type") == "project" and os.path.realpath(c.get("projectDirectory") or "") == os.path.realpath(pkg_dir):
+            pdir = c.get("projectDirectory")   # (realpath("") is the cwd: only a named directory is the package's)
+            if o.get("type") == "project" and pdir and os.path.realpath(pdir) == os.path.realpath(pkg_dir):
                 mine = (mine or set()) | set(c.get("targets") or [])   # (its package and its aggregate project)
                 for k, sgn in enumerate(c.get("targets") or []):
                     order.setdefault(sgn, (len(order), k))
@@ -93,8 +94,8 @@ def scheme_targets(pif, pkg_dir=None):
         (tests if ptype == "com.apple.product-type.bundle.unit-test" else libs).append(
             (order.get(o.get("signature")), name, c["guid"]))
     if mine is not None:
-        return [g for _, _, g in sorted(tests, key=lambda x: x[0] or (0, 0))] + \
-            [g for _, _, g in sorted(libs, key=lambda x: x[0] or (0, 0))]
+        rank = lambda x: x[0] if x[0] is not None else (0, 0)
+        return [g for _, _, g in sorted(tests, key=rank)] + [g for _, _, g in sorted(libs, key=rank)]
     return [g for _, _, g in sorted(tests, key=lambda x: x[1], reverse=True)] + \
         [g for _, _, g in sorted(libs, key=lambda x: x[1], reverse=True)]
 
