@@ -1,6 +1,6 @@
 # Loaded into fastlane on Linux (linux-bin/fastlane puts it in RUBYOPT): fastlane looks for Xcode only on a Mac;
-# here "Xcode" is the dev toolchain's linux-bin/xcodebuild (Swift Build), so gym and the other
-# xcodebuild-driven build actions run their usual commands.
+# here "Xcode" is the dev toolchain's linux-bin/xcodebuild (Swift Build + x86Sim), so gym, scan and the other
+# xcodebuild-driven actions run their usual commands.
 module OADFastlaneLinux
   BIN = File.expand_path('../linux-bin', __dir__)
 

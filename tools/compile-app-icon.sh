@@ -7,8 +7,7 @@
 #
 # usage: tools/compile-app-icon.sh APP
 # PY and ACTOOL override the python and actool used (defaults as in ship.sh).
-# PLATFORM is actool's --platform (default: from the app's CFBundleSupportedPlatforms;
-# ship.sh --simulator passes iphonesimulator).
+# PLATFORM overrides actool's --platform (default: from the app's CFBundleSupportedPlatforms).
 set -euo pipefail
 app=${1:?usage: compile-app-icon.sh APP}
 [ -d "$app" ] || { echo "no app at $app" >&2; exit 1; }
