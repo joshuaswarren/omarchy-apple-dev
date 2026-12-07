@@ -32,7 +32,7 @@ def phones():
     out = subprocess.run([x, "device", "list"], capture_output=True, text=True).stdout
     rows = []
     for line in out.splitlines():
-        m = re.match(r"^(\S+)\s+(.+?)\s+(\d+x\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$", line)
+        m = re.match(r"^(\S+)\s+(.+?)\s+(\d+x\d+)\s+(\S+)\s+(\S+)\s+(.+?)\s*$", line)
         if m:
             folder, model, _res, osname, ver, name = m.groups()
             rows.append((name, folder, model, osname, ver))
