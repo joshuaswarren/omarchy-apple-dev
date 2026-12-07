@@ -235,7 +235,8 @@ os.replace(toolset + ".tmp", toolset)
 for platform_name in PLATFORMS:
     sdks = os.path.join(bundle, "Developer/Platforms", platform_name, "Developer/SDKs")
     for sdk in sorted(os.listdir(sdks)) if os.path.isdir(sdks) else []:
-        if os.path.islink(os.path.join(sdks, sdk)):
+        # an SDK is a real directory: skip the version symlinks and stray files (an AppleDouble ._iPhoneOS.sdk)
+        if os.path.islink(os.path.join(sdks, sdk)) or not os.path.isdir(os.path.join(sdks, sdk)):
             continue
         p = os.path.join(sdks, sdk, "SDKSettings.json")
         if os.path.isfile(p):
@@ -303,6 +304,36 @@ PY
   echo "Installed actool, xcstringstool, momc and ibtool (version probe; compiles a small xib subset) into $bin"
 }
 
+# macOS tar without COPYFILE_DISABLE=1 adds an AppleDouble ._NAME file beside
+# every file with extended attributes. In an Xcode.app tree copied that way,
+# step 6 later takes ._iPhoneOS.sdk for an SDK and fails with NotADirectoryError.
+# Delete only regular files named ._* that carry the AppleDouble magic (00 05 16 07).
+remove_appledouble() {
+  python3 -I - "$1" <<'PY'
+import os, stat, sys
+n = 0
+def walk_error(e):
+    sys.exit(f"remove_appledouble: {e.filename}: {e.strerror}. Make the tree readable, or copy it again with COPYFILE_DISABLE=1.")
+for root, dirs, files in os.walk(sys.argv[1], onerror=walk_error):
+    for name in files:
+        if not name.startswith("._"):
+            continue
+        p = os.path.join(root, name)
+        try:
+            if not stat.S_ISREG(os.lstat(p).st_mode):
+                continue
+            with open(p, "rb") as f:
+                magic = f.read(4)
+            if magic == b"\x00\x05\x16\x07":
+                os.remove(p)
+                n += 1
+        except OSError as e:
+            sys.exit(f"remove_appledouble: {p}: {e.strerror}. Make the tree writable, or copy it again with COPYFILE_DISABLE=1.")
+if n:
+    print(f"Removed {n} AppleDouble ._ files from {sys.argv[1]} (copy with COPYFILE_DISABLE=1 next time)")
+PY
+}
+
 # Build the portable darwin.xtoolsdk from an Xcode.xip or Xcode.app ($1),
 # keep it in the cache, and register it. Building instead of installing
 # directly costs the same extraction plus one local copy, but the result is
@@ -310,6 +341,7 @@ PY
 # re-registers with no .xip and no network (see README, Toolchain swaps).
 sdk_build_and_install() {
   mkdir -p "$SDK_CACHE"
+  if [ -d "$1" ]; then remove_appledouble "$1"; fi
   tmpd=$(mktemp -d "$SDK_CACHE/.build.XXXXXX")
   "$HOME/.local/bin/xtool" sdk build "$1" "$tmpd"
   # Name the cache after the iOS SDK inside it; works for .xip and Xcode.app input.
@@ -736,8 +768,10 @@ echo "-- Route A (default): Xcode.xip downloaded from Apple --"
 
 echo "-- Route B (optional): an extracted Xcode.app tree --"
 # If you already have a Mac with a matching Xcode, only these pieces are
-# needed (about 3 GB) in $SDK_SRC/Xcode.app/Contents (xtool 1.20 SDKBuilder):
-#   ssh MAC_HOST 'cd /Applications/Xcode.app/Contents && tar -cf - \
+# needed (about 3 GB) in $SDK_SRC/Xcode.app/Contents (xtool 1.20 SDKBuilder).
+# COPYFILE_DISABLE=1 keeps macOS tar from adding an AppleDouble ._ file per
+# file with extended attributes; the SDK registration fails on them.
+#   ssh MAC_HOST 'cd /Applications/Xcode.app/Contents && COPYFILE_DISABLE=1 tar -cf - \
 #     Info.plist version.plist \
 #     Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift \
 #     Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift_static \
