@@ -8,7 +8,7 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 T=$(mktemp -d)
-trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf "$T"' EXIT
+trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
 fail=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
@@ -45,6 +45,10 @@ if [ "$(id -u)" -ne 0 ]; then
   out=$(remove_appledouble "$T/ro/Xcode.app" 2>&1); rc=$?
   [ $rc -ne 0 ] && ok "read-only tree: non-zero exit" || bad "read-only tree: non-zero exit"
   case $out in *Traceback*) bad "read-only tree: traceback" ;; *"COPYFILE_DISABLE=1"*) ok "read-only tree: clear message" ;; *) bad "read-only tree: message: $out" ;; esac
+  mkdir -p "$T/nr/Xcode.app/x"; ad "$T/nr/Xcode.app/x/._a"; chmod a-r "$T/nr/Xcode.app/x"
+  out=$(remove_appledouble "$T/nr/Xcode.app" 2>&1); rc=$?
+  [ $rc -ne 0 ] && ok "unreadable subtree: non-zero exit" || bad "unreadable subtree: non-zero exit"
+  case $out in *Traceback*) bad "unreadable subtree: traceback" ;; *"$T/nr/Xcode.app/x"*"COPYFILE_DISABLE=1"*) ok "unreadable subtree: names the directory" ;; *) bad "unreadable subtree: message: $out" ;; esac
 fi
 
 # The step 6 SDK loop, cut out of install-toolchain.sh, on a bundle that still holds ._iPhoneOS.sdk.

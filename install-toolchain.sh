@@ -312,7 +312,9 @@ remove_appledouble() {
   python3 -I - "$1" <<'PY'
 import os, stat, sys
 n = 0
-for root, dirs, files in os.walk(sys.argv[1]):
+def walk_error(e):
+    sys.exit(f"remove_appledouble: {e.filename}: {e.strerror}. Make the tree readable, or copy it again with COPYFILE_DISABLE=1.")
+for root, dirs, files in os.walk(sys.argv[1], onerror=walk_error):
     for name in files:
         if not name.startswith("._"):
             continue
