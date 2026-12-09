@@ -1,6 +1,33 @@
 # Changelog
 
-## Unreleased
+## v0.4.10 - 2026-12-09
+
+### xcodebuild runs test and build-for-testing on the stand-in, as Xcode 27.2
+
+- `linux-bin/xcodebuild` runs `test`, `build-for-testing` and `test-without-building` through x86Sim
+  the way Xcode runs them: a scheme's test action builds its bundle onto the destination's device with the test
+  targets it would have run, a test plan's own options (order, repetitions, coverage, attachment lifetimes) land in
+  every platform's `.xctestrun`, and `-only-testing` / `-skip-testing`, test-language and test-region selection,
+  `-parallel-testing-enabled`, `-test-iterations`, `-retry-tests-on-failure`, `-run-tests-until-failure` and
+  `-collect-test-diagnostics` pass to `x86sim test`.
+- Packages build with Swift Build by default (`XCODEBUILD_PACKAGE_ENGINE=swiftpm` takes SwiftPM's own build), and
+  the console, build log and failure endings are Xcode's — swbuild-events carries Apple's own lines around
+  sweetpad's stand-ins, including the App Intents processors and codesign's "replacing existing signature".
+- `-destination` and `-showdestinations` report the x86Sim devices as Xcode's simulators; a refused run names the
+  project, scheme and plan the way Xcode refuses it (no matching destination, unknown test plan, unsupported
+  deployment target). `-enableUndefinedBehaviorSanitizer YES` passes through while Address and Thread Sanitizer
+  refuse with Xcode's reason. `-resultStreamPath` and `-enumerate-tests` work; a workspace wins over its project
+  and `-resolvePackageDependencies` needs a container.
+
+### Also
+
+- tvOS, watchOS and visionOS builds run in full mode with simulators, `arm64_32` chained fixups, tvOS icons and
+  Top Shelf (#214); `xcodeproj2xtool` reads `\n`, `\t` and `\U` escapes in pbxproj strings (#207); ibtool handles
+  iPad-only and .NET storyboards with a fallback to sweetpad's (#211); a `@State` property named `where` builds
+  (#210); `install-toolchain.sh` finds xtool's sign-in under `~/.config/xtool/data` (#209) and Route B copies
+  without AppleDouble files (#223); curses compatibility searches lib64 (#208); `ship.sh --simulator` takes a
+  device TRIPLE and simview demo outputs are git-ignored (#221).
+
 
 ### UI-test targets build on Linux
 
