@@ -252,8 +252,13 @@ while IFS= read -r rel; do
   esac
   src="$app/ios/$rel"
   [ -f "$src" ] || continue
-  mkdir -p "$bundle/$(dirname "$rel")"
-  cp "$src" "$bundle/$rel"
+  # Xcode copies a resource to the bundle root, keeping only its X.lproj directory
+  # (Runner/GoogleService-Info.plist -> Runner.app/GoogleService-Info.plist, not a
+  # Runner/ directory where the Runner executable goes)
+  dir=$(basename "$(dirname "$rel")")
+  case $dir in *.lproj) dst="$dir/$(basename "$rel")" ;; *) dst=$(basename "$rel") ;; esac
+  mkdir -p "$bundle/$(dirname "$dst")"
+  cp "$src" "$bundle/$dst"
 done <<<"$resources"
 # The launch screen Info.plist names must be one of them, or the app launches
 # to a black screen.
