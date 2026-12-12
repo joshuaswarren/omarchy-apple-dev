@@ -38,6 +38,18 @@ def die(msg):
     sys.exit(1)
 
 
+def swift_version_flag(ver):
+    """The -swift-version value for a SWIFT_VERSION build setting. swiftc takes 4, 4.2, 5 and 6, and Xcode passes 4.2
+    as it is: cut to 4, the SDK's Swift 4.2 API is not there (AVAudioSession.Category is a plain NSString,
+    setActive(_:options:) is setActive(_:with:)), so a pod that declares swift_version 4.2 (flutter_tts) stops
+    compiling. Unset or unknown: 5."""
+    ver = (ver or "5").strip()
+    if ver == "4.2" or ver.startswith("4.2."):
+        return "4.2"
+    major = ver.split(".")[0]
+    return major if major in ("4", "5", "6") else "5"
+
+
 def sdk_bundle():
     b = os.environ.get("DARWIN_SDK_BUNDLE")
     if b:
@@ -702,8 +714,7 @@ class Build:
              "-module-name", s.get("SWIFT_MODULE_NAME"),
              "-module-cache-path", s.get("MODULE_CACHE_DIR"), "-Xfrontend", "-enable-cross-import-overlays",
              "-Xfrontend", "-disable-autolink-framework", "-Xfrontend", "XCTest"]
-        ver = s.get("SWIFT_VERSION") or "5"
-        f += ["-swift-version", ver.split(".")[0] if ver.split(".")[0] in ("4", "5", "6") else "5"]
+        f += ["-swift-version", swift_version_flag(s.get("SWIFT_VERSION"))]
         opt = s.get("SWIFT_OPTIMIZATION_LEVEL") or ("-Onone" if self.cfg.lower().startswith("debug") else "-O")
         f.append(opt)
         if opt == "-Onone" and s.yes("GCC_GENERATE_DEBUGGING_SYMBOLS", True):
