@@ -25,8 +25,10 @@ class SimctlList(unittest.TestCase):
                                  capture_output=True, text=True, env={**os.environ, "X86SIM": str(x86sim)}).stdout
         devices = json.loads(out)["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-27-2"]
         self.assertEqual([(d["name"], d["udid"], d["deviceTypeIdentifier"]) for d in devices],
-                         [("phone1", "device-a64-ph1", "iPhone 17"),
-                          ("iPhone 17 Pro", "device-a64-ph2", "iPhone 17 Pro")])
+                         [("phone1", "device-a64-ph1",
+                           "com.apple.CoreSimulator.SimDeviceType.iPhone-17"),
+                          ("iPhone 17 Pro", "device-a64-ph2",
+                           "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro")])
 
 
 if __name__ == "__main__":
@@ -310,3 +312,99 @@ class SimctlEverydayVerbs(unittest.TestCase):
     def test_io_screenshot_still_routes(self):
         r, log = self.run_simctl("io", "booted", "screenshot", "/tmp/s.png")
         self.assertIn("x86sim io booted screenshot /tmp/s.png", log)
+
+
+DEVICE_MODELS = """\
+iPhone 18 Pro                    iPhone19,2    1206x2622 @3.000000x
+iPhone SE (3rd generation)       iPhone14,6    1170x2532 @2.000000x
+iPad Pro 13-inch (M5)            iPad17,4      2064x2752 @2.000000x
+Apple TV 4K 4th generation       AppleTV14,1   1920x1080 @2.000000x  tvOS
+"""
+
+PAIRS_LIST = """\
+== Device Pairs ==
+pair-udid-1 (active, connected)
+    Watch: Watch SE (watch-udid)
+    Phone: phone1 (device-a64-ph1)
+"""
+
+
+class SimctlListCatalogs(unittest.TestCase):
+    """`simctl list` answers the rest of Apple's list surface: devicetypes
+    (built from `x86sim device models`, the a64 catalog `device create`
+    offers) and pairs (`x86sim list pairs`)."""
+
+    def run_simctl(self, *args, x86sim_body="", want_log=True, check=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log"
+            x86sim = Path(tmp) / "x86sim"
+            x86sim.write_text(f"#!/bin/sh\necho x86sim $* >> {log}\n{x86sim_body}")
+            x86sim.chmod(0o755)
+            r = subprocess.run([str(XCRUN), "simctl", *args], check=check,
+                               capture_output=True, text=True,
+                               env={**os.environ, "X86SIM": str(x86sim)})
+            return r, log.read_text() if want_log else ""
+
+    def test_list_devicetypes_reads_x86sim_device_models(self):
+        r, log = self.run_simctl(
+            "list", "devicetypes",
+            x86sim_body=f"cat <<'MODELS'\n{DEVICE_MODELS}MODELS\n")
+        self.assertIn("x86sim device models", log)
+        self.assertIn("== Device Types ==", r.stdout)
+        self.assertIn(
+            "iPhone 18 Pro (com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro)",
+            r.stdout)
+        self.assertIn(
+            "iPhone SE (3rd generation) (com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation)",
+            r.stdout)
+        self.assertIn(
+            "iPad Pro 13-inch (M5) (com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5)",
+            r.stdout)
+
+    def test_list_devicetypes_json_carries_apple_fields(self):
+        r, _ = self.run_simctl(
+            "list", "devicetypes", "-j",
+            x86sim_body=f"cat <<'MODELS'\n{DEVICE_MODELS}MODELS\n")
+        types = {t["name"]: t for t in json.loads(r.stdout)["devicetypes"]}
+        phone = types["iPhone 18 Pro"]
+        self.assertEqual(phone["identifier"],
+                         "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro")
+        self.assertEqual(phone["shortIdentifier"], "iPhone-18-Pro")
+        self.assertEqual(phone["modelIdentifier"], "iPhone19,2")
+        self.assertEqual(phone["productFamily"], "iPhone")
+        self.assertEqual(types["iPad Pro 13-inch (M5)"]["productFamily"], "iPad")
+        self.assertEqual(types["Apple TV 4K 4th generation"]["productFamily"],
+                         "Apple TV")
+
+    def test_list_devices_j_points_at_the_devicetype_identifier(self):
+        r, _ = self.run_simctl(
+            "list", "devices", "-j",
+            x86sim_body=f"if [ \"$1 $2\" = \"device list\" ]; then cat <<'DEVICES'\n{DEVICE_LIST}DEVICES\nfi\n")
+        devices = json.loads(r.stdout)["devices"][
+            "com.apple.CoreSimulator.SimRuntime.iOS-27-2"]
+        self.assertEqual(devices[0]["deviceTypeIdentifier"],
+                         "com.apple.CoreSimulator.SimDeviceType.iPhone-17")
+
+    def test_list_pairs_routes_to_x86sim_and_relays_its_output(self):
+        r, log = self.run_simctl(
+            "list", "pairs",
+            x86sim_body=f"if [ \"$1 $2\" = \"list pairs\" ]; then cat <<'PAIRS'\n{PAIRS_LIST}PAIRS\nfi\n")
+        self.assertIn("x86sim list pairs", log)
+        self.assertIn("== Device Pairs ==", r.stdout)
+        self.assertIn("pair-udid-1 (active, connected)", r.stdout)
+
+    def test_list_pairs_json_passes_x86sim_the_json_switch(self):
+        r, log = self.run_simctl(
+            "list", "pairs", "-j",
+            x86sim_body='echo \'{"pairs":{"p1":{}}}\'\n')
+        self.assertIn("x86sim list pairs --json", log)
+        self.assertEqual(json.loads(r.stdout), {"pairs": {"p1": {}}})
+
+    def test_list_available_is_tolerated_as_a_filter(self):
+        # Apple's `simctl list devices available` filters by availability;
+        # every phone x86Sim lists is available, so the filter is a no-op.
+        r, _ = self.run_simctl(
+            "list", "devices", "available",
+            x86sim_body=f"if [ \"$1 $2\" = \"device list\" ]; then cat <<'DEVICES'\n{DEVICE_LIST}DEVICES\nfi\n")
+        self.assertIn("== Devices ==", r.stdout)
+        self.assertIn("phone1", r.stdout)
