@@ -77,14 +77,6 @@ def device_type_identifier(name):
     return f"com.apple.CoreSimulator.SimDeviceType.{dashed}" if dashed else ""
 
 
-def runtime_version(rt):
-    """'com.apple.CoreSimulator.SimRuntime.iOS-27-2' or 'iOS 27.2' -> '27.2';
-    a bare version or build passes through."""
-    rt = re.sub(r"^com\.apple\.CoreSimulator\.SimRuntime\.", "", rt)
-    m = re.match(r"^[A-Za-z]+[- ](\d[\d.-]*)", rt)
-    return m.group(1).rstrip("-.").replace("-", ".") if m else rt
-
-
 def product_family(name):
     for family in ("Apple Vision", "Apple TV", "Apple Watch", "iPhone", "iPad"):
         if name.startswith(family):
@@ -174,41 +166,6 @@ def simctl(args):
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
         return r.returncode
-    if args and args[0] == "create" and len(args) == 4:
-        x = x86sim()
-        if not x:
-            sys.stderr.write("xcrun simctl create: needs x86Sim (x86sim device create ...)\n")
-            return 1
-        name, dtype, rt = args[1], args[2], args[3]
-        # Apple's devicetype arg is its identifier or the catalog name (the
-        # `list devicetypes` forms); x86sim's --model wants the name exactly
-        # as `x86sim device models` prints it. An arg no row matches goes to
-        # x86sim as written, so its "one of: ..." error stays its own.
-        model = next((n for n, m in device_models()
-                      if dtype in (n, device_type_identifier(n), m)), dtype)
-        argv = [x, "device", "create", "--model", model,
-                "--ios", runtime_version(rt), name]
-        r = subprocess.run(argv, capture_output=True, text=True)
-        if r.returncode == 0:
-            # x86sim prints the new device's dir; simctl prints its udid —
-            # the folder name is the udid `list devices` reports.
-            print(os.path.basename(r.stdout.strip()))
-        else:
-            sys.stderr.write(r.stderr)
-        return r.returncode
-    if args and args[0] == "delete" and len(args) >= 2:
-        x = x86sim()
-        if not x:
-            sys.stderr.write("xcrun simctl delete: needs x86Sim (x86sim device delete ...)\n")
-            return 1
-        for dev in args[1:]:
-            r = subprocess.run([x, "device", "delete", dev],
-                               capture_output=True, text=True)
-            sys.stdout.write(r.stdout)
-            sys.stderr.write(r.stderr)
-            if r.returncode != 0:
-                return r.returncode
-        return 0
     if not args or args[0] != "list":
         if args and args[0] in ("boot", "shutdown", "bootstatus"):
             return 0
