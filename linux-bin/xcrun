@@ -42,10 +42,31 @@ def phones():
 def simctl(args):
     j = "-j" in args or "--json" in args
     args = [a for a in args if a not in ("-j", "--json")]
+    # Device-touch verbs route to x86sim, the same exec-through xcresulttool
+    # uses: fastlane snapshot and CI drivers call install/launch/terminate/
+    # io screenshot/listapps against a booted phone. boot / shutdown stay
+    # answered as done (xcodebuild test starts nothing on its own).
+    DEVICE_VERBS = ("install", "launch", "terminate", "listapps")
+    if args and args[0] == "io" and len(args) >= 3 and args[2] == "screenshot":
+        x = x86sim()
+        if not x:
+            sys.stderr.write("xcrun simctl io: needs x86Sim (x86sim io ...)\n")
+            return 1
+        rc = subprocess.run([x, "io", *args[1:]]).returncode
+        return rc
+    if args and args[0] in DEVICE_VERBS and len(args) >= 2:
+        x = x86sim()
+        if not x:
+            sys.stderr.write(f"xcrun simctl {args[0]}: needs x86Sim (x86sim {args[0]} ...)\n")
+            return 1
+        r = subprocess.run([x, args[0], *args[1:]], capture_output=True, text=True)
+        sys.stdout.write(r.stdout)
+        sys.stderr.write(r.stderr)
+        return r.returncode
     if not args or args[0] != "list":
         if args and args[0] in ("boot", "shutdown", "bootstatus"):
             return 0
-        sys.stderr.write(f"xcrun simctl {' '.join(args)}: not on Linux (use x86sim for the phones)\n")
+        sys.stderr.write(f"xcrun simctl {' '.join(args)}: not routed on Linux (use x86sim for the phones)\n")
         return 1
     what = args[1] if len(args) > 1 else ""
     ps = phones()
