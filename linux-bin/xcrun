@@ -10,8 +10,8 @@ ui, status_bar, keychain, pbcopy/pbpaste/pbsync and openurl route the device on 
 and `delete` translate to `x86sim device create --model --ios` / `device delete` (Apple's devicetype and runtime
 identifiers mapped; `create` prints the new folder, the udid `list devices` reports). `rename` has no x86sim
 verb and stays refused. `xcrun devicectl` drives a physical device through pymobiledevice3 (what device-run.sh
-uses): list devices, device install/uninstall app, device process launch and device info apps, with devicectl's
--j/--json-output. And `xcrun
+uses): list devices, device install/uninstall app, device process launch, device process terminate, device info
+apps and device info processes, with devicectl's -j/--json-output. And `xcrun
 xcresulttool` is Apple's own
 (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything else goes to the fork's xcrun stand-in
 (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
@@ -332,8 +332,8 @@ def devicectl_options(tokens, passthrough):
             v = val if eq else next(it, None)
             if DEVICECTL_VALUED[name]:
                 opts[DEVICECTL_VALUED[name]] = v
-        elif a not in DEVICECTL_IGNORED:
-            opts[a] = True
+        elif name not in DEVICECTL_IGNORED:
+            opts[name] = True
     return opts, pos
 
 
@@ -373,7 +373,10 @@ def dc_launch(run, dev, opts, pos):
     cmd = ["developer", "dvt", "launch", shlex.join(pos), "--udid", dev,
            "--kill-existing" if opts.get("--terminate-existing") else "--no-kill-existing"]
     cmd += ["--suspended"] if opts.get("--start-stopped") else []
-    for k, v in json.loads(opts.get("env") or "{}").items():
+    env = json.loads(opts.get("env") or "{}")
+    if not isinstance(env, dict):
+        raise RuntimeError("devicectl device process launch --environment-variables takes a JSON object")
+    for k, v in env.items():
         cmd += ["--env", f"{k}={v}"]
     m = re.search(r"Process launched with pid (\d+)", run(*cmd))
     print(f"Launched application with {pos[0]} bundle identifier.")
@@ -440,8 +443,12 @@ def devicectl_finish(json_out, args, result=None, error=None):
                         "outcome": "failed" if error else "success"}}
         doc.update({"error": {"userInfo": {"NSLocalizedDescription": {"string": error}}}} if error
                    else {"result": result})
-        with open(json_out, "w") as f:
-            json.dump(doc, f, indent=2)
+        try:
+            with open(json_out, "w") as f:
+                json.dump(doc, f, indent=2)
+        except OSError as e:
+            sys.stderr.write(f"ERROR: cannot write --json-output {json_out}: {e.strerror or e}\n")
+            return 1
     if error:
         sys.stderr.write(f"ERROR: {error}\n")
     return 1 if error else 0
