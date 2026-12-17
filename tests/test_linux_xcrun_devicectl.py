@@ -48,7 +48,17 @@ elif a[:2] == ["apps", "list"]:
     print(os.environ["FAKE_APPS"])
 elif a[:3] == ["developer", "dvt", "launch"]:
     print("Process launched with pid 4321")
+elif a[:3] == ["developer", "dvt", "proclist"]:
+    print(os.environ["FAKE_PROCS"])
 """
+
+# `pymobiledevice3 developer dvt proclist`: the instrumented runningProcesses records.
+PROCS_LIST = [
+    {"pid": 0, "name": "kernel_task", "isApplication": False},
+    {"pid": 4321, "name": "Example", "realAppName": "Example", "bundleIdentifier": "com.example.app",
+     "isApplication": True, "startDate": "2026-12-17 19:50:00 +0000"},
+    {"pid": 42, "name": "SpringBoard", "isApplication": False},
+]
 
 
 class Devicectl(unittest.TestCase):
@@ -60,7 +70,8 @@ class Devicectl(unittest.TestCase):
             log = Path(tmp) / "log"
             out = Path(tmp) / "out.json"
             env = {**os.environ, "PYMOBILEDEVICE3": str(pmd3), "FAKE_PMD3_LOG": str(log),
-                   "FAKE_USBMUX": json.dumps(USBMUX_LIST), "FAKE_APPS": json.dumps(APPS_LIST)}
+                   "FAKE_USBMUX": json.dumps(USBMUX_LIST), "FAKE_APPS": json.dumps(APPS_LIST),
+                   "FAKE_PROCS": json.dumps(PROCS_LIST)}
             if fail:
                 env["FAKE_PMD3_FAIL"] = "1"
             if silent_fail:
@@ -140,6 +151,26 @@ class Devicectl(unittest.TestCase):
         self.assertEqual(calls, [["apps", "uninstall", "com.example.app", "--udid", UDID]])
         self.assertEqual(doc["info"]["outcome"], "success")
 
+    def test_a_flag_with_an_equals_value_counts_by_name(self):
+        # `--terminate-existing=x` is the flag --terminate-existing; its =x is not part of the name.
+        r, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
+                                       "--terminate-existing=yes", "com.example.app")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--kill-existing", calls[0])
+
+    def test_environment_variables_must_be_a_json_object(self):
+        r, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
+                                       "--environment-variables", "[1,2]", "com.example.app")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("JSON object", r.stderr)
+
+    def test_an_unwritable_json_output_fails_with_a_named_error(self):
+        r, calls, _ = self.run_devicectl("device", "uninstall", "app", "--device", UDID, "com.example.app",
+                                       "-j", "/nonexistent-dir-xyz/out.json")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot write --json-output", r.stderr)
+
     def test_launch_options_map_to_dvt_launch_options(self):
         _, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
                                          "--terminate-existing", "--start-stopped",
@@ -177,7 +208,7 @@ class Devicectl(unittest.TestCase):
         self.assertIn("--device", r.stderr)
 
     def test_unrouted_verbs_say_so(self):
-        r, calls, _ = self.run_devicectl("device", "copy", "to", "--device", UDID, json_output=False)
+        r, calls, _ = self.run_devicectl("device", "info", "files", "--device", UDID, json_output=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("not routed on Linux", r.stderr)
@@ -191,6 +222,129 @@ class Devicectl(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("needs pymobiledevice3", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
+
+
+class DevicectlProcesses(unittest.TestCase):
+    """`device info processes` maps pmd3's dvt proclist; `device process
+    terminate` sends SIGTERM via dvt signal (SIGKILL on --kill)."""
+
+    def setUp(self):
+        self._d = Devicectl()
+        self._d.setUpClass() if hasattr(Devicectl, "setUpClass") else None
+
+    def run_devicectl(self, *args, **kw):
+        return self._d.run_devicectl(*args, **kw)
+
+    def test_info_processes_maps_proclist(self):
+        r, calls, doc = self.run_devicectl("device", "info", "processes", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "proclist", "--udid", UDID], calls)
+        self.assertIn("0  kernel_task", r.stdout)
+        self.assertIn("4321  Example", r.stdout)
+        self.assertIn("42  SpringBoard", r.stdout)
+        procs = {p["processIdentifier"]: p for p in doc["result"]["runningProcesses"]}
+        self.assertEqual(procs[0]["processIdentifier"], 0)
+        self.assertEqual(procs[4321]["bundleIdentifier"], "com.example.app")
+        self.assertEqual(procs[42]["name"], "SpringBoard")
+
+    def test_process_terminate_signals_the_pid(self):
+        r, calls, doc = self.run_devicectl("device", "process", "terminate", "--device", UDID, "4321")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "signal", "4321", "--signal-name", "TERM", "--udid", UDID],
+                      calls)
+        self.assertEqual(doc["info"]["outcome"], "success")
+
+    def test_process_terminate_kill_flag_sends_sigkill(self):
+        r, calls, _ = self.run_devicectl("device", "process", "terminate", "--device", UDID, "--pid",
+                                       "42", "--kill")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "kill", "42", "--udid", UDID], calls)
+
+    def test_process_terminate_accepts_the_pid_flag(self):
+        r, calls, _ = self.run_devicectl("device", "process", "terminate", "--device", UDID, "--pid", "42")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "signal", "42", "--signal-name", "TERM", "--udid", UDID],
+                      calls)
+
+    def test_process_terminate_needs_a_numeric_pid(self):
+        r, calls, _ = self.run_devicectl("device", "process", "terminate", "--device", UDID, "abc")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("numeric pid", r.stderr)
+        self.assertNotIn("terminated", r.stdout)
+
+    def test_process_terminate_needs_a_pid(self):
+        r, calls, _ = self.run_devicectl("device", "process", "terminate", "--device", UDID)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("pid", r.stderr.lower())
+
+
+class DevicectlCopy(unittest.TestCase):
+    """`device copy to/from` maps house_arrest `apps push/pull` for
+    appDataContainer, and afc `push/pull` (/var/mobile/Media) for mobileData."""
+
+    def setUp(self):
+        self._d = Devicectl()
+
+    def run_devicectl(self, *args, **kw):
+        return self._d.run_devicectl(*args, **kw)
+
+    def test_copy_to_an_app_container_routes_to_apps_push(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--domain-type", "appDataContainer",
+            "--domain-identifier", "com.example.app", "--source", "/tmp/in.log", "--destination", "logs/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["apps", "push", "com.example.app", "/tmp/in.log", "logs/", "--udid", UDID], calls)
+        self.assertEqual(doc["info"]["outcome"], "success")
+
+    def test_copy_from_an_app_container_routes_to_apps_pull(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "from", "--device", UDID, "--domain-type", "appDataContainer",
+            "--domain-identifier", "com.example.app", "--source", "logs/out.log", "--destination", "/tmp/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["apps", "pull", "com.example.app", "logs/out.log", "/tmp/", "--udid", UDID], calls)
+        self.assertIn("Copied logs/out.log to /tmp/", r.stdout)
+
+    def test_copy_via_mobile_data_routes_to_afc(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--domain-type", "mobileData",
+            "--source", "/tmp/photo.jpg", "--destination", "DCIM/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["afc", "push", "/tmp/photo.jpg", "DCIM/", "--udid", UDID], calls)
+
+    def test_mobile_data_copy_warns_a_domain_identifier_is_ignored(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--domain-type", "mobileData",
+            "--domain-identifier", "com.example.app",
+            "--source", "/tmp/photo.jpg", "--destination", "DCIM/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["afc", "push", "/tmp/photo.jpg", "DCIM/", "--udid", UDID], calls)
+        self.assertIn("--domain-identifier com.example.app is ignored for mobileData", r.stderr)
+
+    def test_app_container_copy_needs_the_bundle_identifier(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--domain-type", "appDataContainer",
+            "--source", "x", "--destination", "y")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("domain-identifier", r.stderr)
+
+    def test_an_unrouted_domain_type_says_so(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--domain-type", "crashReports",
+            "--source", "x", "--destination", "y")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("crashReports", r.stderr)
+        self.assertIn("systemCrashLogs", r.stderr)  # Apple's real unrouted domain list is named
+
+    def test_copy_needs_source_and_destination(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--source", "x")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--destination", r.stderr)
 
 
 if __name__ == "__main__":
