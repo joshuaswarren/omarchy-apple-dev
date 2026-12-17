@@ -6,9 +6,12 @@ of a listed phone are answered as done (xcodebuild test starts nothing: the phon
 verbs — install/launch/terminate/listapps, uninstall, get_app_container, appinfo, install_app_data, icloud_sync,
 getenv, upgrade, push, privacy, location, addmedia, erase, clone, io screenshot/recordVideo, spawn (so `simctl
 spawn booted log stream` reaches the phone's own `log`), logverbose — route to x86sim with their argv unchanged;
-ui, status_bar, keychain, pbcopy/pbpaste/pbsync and openurl route the device on x86sim's --phone flag. `xcrun
-devicectl` drives a physical device through pymobiledevice3 (what device-run.sh uses): list devices, device
-install/uninstall app, device process launch and device info apps, with devicectl's -j/--json-output. And `xcrun
+ui, status_bar, keychain, pbcopy/pbpaste/pbsync and openurl route the device on x86sim's --phone flag. `create`
+and `delete` translate to `x86sim device create --model --ios` / `device delete` (Apple's devicetype and runtime
+identifiers mapped; `create` prints the new folder, the udid `list devices` reports). `rename` has no x86sim
+verb and stays refused. `xcrun devicectl` drives a physical device through pymobiledevice3 (what device-run.sh
+uses): list devices, device install/uninstall app, device process launch and device info apps, with devicectl's
+-j/--json-output. And `xcrun
 xcresulttool` is Apple's own
 (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything else goes to the fork's xcrun stand-in
 (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
@@ -72,6 +75,14 @@ def device_type_identifier(name):
     'iPhone SE (3rd generation)' -> 'iPhone-SE-3rd-generation'."""
     dashed = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-")
     return f"com.apple.CoreSimulator.SimDeviceType.{dashed}" if dashed else ""
+
+
+def runtime_version(rt):
+    """'com.apple.CoreSimulator.SimRuntime.iOS-27-2' or 'iOS 27.2' -> '27.2';
+    a bare version or build passes through."""
+    rt = re.sub(r"^com\.apple\.CoreSimulator\.SimRuntime\.", "", rt)
+    m = re.match(r"^[A-Za-z]+[- ](\d[\d.-]*)", rt)
+    return m.group(1).rstrip("-.").replace("-", ".") if m else rt
 
 
 def product_family(name):
@@ -163,6 +174,41 @@ def simctl(args):
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
         return r.returncode
+    if args and args[0] == "create" and len(args) == 4:
+        x = x86sim()
+        if not x:
+            sys.stderr.write("xcrun simctl create: needs x86Sim (x86sim device create ...)\n")
+            return 1
+        name, dtype, rt = args[1], args[2], args[3]
+        # Apple's devicetype arg is its identifier or the catalog name (the
+        # `list devicetypes` forms); x86sim's --model wants the name exactly
+        # as `x86sim device models` prints it. An arg no row matches goes to
+        # x86sim as written, so its "one of: ..." error stays its own.
+        model = next((n for n, m in device_models()
+                      if dtype in (n, device_type_identifier(n), m)), dtype)
+        argv = [x, "device", "create", "--model", model,
+                "--ios", runtime_version(rt), name]
+        r = subprocess.run(argv, capture_output=True, text=True)
+        if r.returncode == 0:
+            # x86sim prints the new device's dir; simctl prints its udid —
+            # the folder name is the udid `list devices` reports.
+            print(os.path.basename(r.stdout.strip()))
+        else:
+            sys.stderr.write(r.stderr)
+        return r.returncode
+    if args and args[0] == "delete" and len(args) >= 2:
+        x = x86sim()
+        if not x:
+            sys.stderr.write("xcrun simctl delete: needs x86Sim (x86sim device delete ...)\n")
+            return 1
+        for dev in args[1:]:
+            r = subprocess.run([x, "device", "delete", dev],
+                               capture_output=True, text=True)
+            sys.stdout.write(r.stdout)
+            sys.stderr.write(r.stderr)
+            if r.returncode != 0:
+                return r.returncode
+        return 0
     if not args or args[0] != "list":
         if args and args[0] in ("boot", "shutdown", "bootstatus"):
             return 0

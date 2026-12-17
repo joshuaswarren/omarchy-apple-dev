@@ -456,3 +456,73 @@ class SimctlPairAndQueryVerbs(unittest.TestCase):
                                        env={**os.environ, "X86SIM": str(Path(tmp) / "absent")})
                 self.assertEqual(r.returncode, 1)
                 self.assertIn(f"xcrun simctl {verb}: needs x86Sim", r.stderr)
+
+MODELS_LIST = """\
+iPhone 17                     iPhone17,4   1206x2622 @3x
+iPhone 17 Pro                 iPhone17,1   1206x2622 @3x
+iPad Pro 13-inch (M5)         iPad17,1     2064x2752 @2x
+"""
+
+
+class SimctlCreateDelete(unittest.TestCase):
+    """`simctl create NAME DEVICETYPE RUNTIME` maps Apple's devicetype and
+    runtime identifiers onto `x86sim device create --model --ios`, and prints
+    the new device's folder (the udid `list devices` reports). `simctl
+    delete` routes each device to `x86sim device delete`."""
+
+    def run_simctl(self, *args, x86sim_body=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log"
+            x86sim = Path(tmp) / "x86sim"
+            x86sim.write_text(f"#!/bin/sh\necho x86sim $* >> {log}\n{x86sim_body}")
+            x86sim.chmod(0o755)
+            r = subprocess.run([str(XCRUN), "simctl", *args], check=False,
+                               capture_output=True, text=True,
+                               env={**os.environ, "X86SIM": str(x86sim)})
+            return r, log.read_text() if log.exists() else ""
+
+    MODELS = f'if [ "$1 $2" = "device models" ]; then cat <<\'M\'\n{MODELS_LIST}M\nfi\n'
+
+    def test_create_maps_devicetype_name_and_runtime_version(self):
+        r, log = self.run_simctl(
+            "create", "CI Phone", "iPhone 17 Pro", "iOS 27.2",
+            x86sim_body=self.MODELS +
+            'if [ "$1 $2" = "device create" ]; then echo /x/var/device-a64-ci-phone; fi\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('x86sim device create --model iPhone 17 Pro --ios 27.2 CI Phone', log)
+        self.assertEqual(r.stdout.strip(), "device-a64-ci-phone")
+
+    def test_create_maps_apples_identifiers(self):
+        r, log = self.run_simctl(
+            "create", "CI Phone", "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+            "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+            x86sim_body=self.MODELS +
+            'if [ "$1 $2" = "device create" ]; then echo /x/var/device-a64-ci-phone; fi\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('x86sim device create --model iPhone 17 Pro --ios 27.2 CI Phone', log)
+
+    def test_create_keeps_x86sims_failure(self):
+        r, log = self.run_simctl(
+            "create", "CI Phone", "No Such Phone", "27.2",
+            x86sim_body=self.MODELS +
+            'if [ "$1 $2" = "device create" ]; then echo "device create: --model one of: iPhone 17, iPhone 17 Pro" >&2; exit 1; fi\n')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--model one of:", r.stderr)
+
+    def test_delete_routes_each_device(self):
+        r, log = self.run_simctl("delete", "device-a64-ph1", "device-a64-ph2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("x86sim device delete device-a64-ph1", log)
+        self.assertIn("x86sim device delete device-a64-ph2", log)
+
+    def test_delete_stops_on_failure(self):
+        r, log = self.run_simctl(
+            "delete", "device-a64-ph1", "device-a64-ph2",
+            x86sim_body='if [ "$3" = "device-a64-ph1" ]; then echo "no device" >&2; exit 1; fi\n')
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("device-a64-ph2", log)
+
+    def test_rename_stays_refused(self):
+        r, _ = self.run_simctl("rename", "device-a64-ph1", "new name")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not routed", r.stderr)
