@@ -304,6 +304,7 @@ class DevicectlCopy(unittest.TestCase):
             "--domain-identifier", "com.example.app", "--source", "logs/out.log", "--destination", "/tmp/")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(["apps", "pull", "com.example.app", "logs/out.log", "/tmp/", "--udid", UDID], calls)
+        self.assertIn("Copied logs/out.log to /tmp/", r.stdout)
 
     def test_copy_via_mobile_data_routes_to_afc(self):
         r, calls, _ = self.run_devicectl(
@@ -336,6 +337,7 @@ class DevicectlCopy(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("crashReports", r.stderr)
+        self.assertIn("systemCrashLogs", r.stderr)  # Apple's real unrouted domain list is named
 
     def test_copy_needs_source_and_destination(self):
         r, calls, _ = self.run_devicectl(
