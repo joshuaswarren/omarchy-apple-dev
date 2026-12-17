@@ -48,7 +48,16 @@ elif a[:2] == ["apps", "list"]:
     print(os.environ["FAKE_APPS"])
 elif a[:3] == ["developer", "dvt", "launch"]:
     print("Process launched with pid 4321")
+elif a[:3] == ["developer", "dvt", "proclist"]:
+    print(os.environ["FAKE_PROCS"])
 """
+
+# `pymobiledevice3 developer dvt proclist`: the instrumented runningProcesses records.
+PROCS_LIST = [
+    {"pid": 4321, "name": "Example", "realAppName": "Example", "bundleIdentifier": "com.example.app",
+     "isApplication": True, "startDate": "2026-12-17 19:50:00 +0000"},
+    {"pid": 42, "name": "SpringBoard", "isApplication": False},
+]
 
 
 class Devicectl(unittest.TestCase):
@@ -60,7 +69,8 @@ class Devicectl(unittest.TestCase):
             log = Path(tmp) / "log"
             out = Path(tmp) / "out.json"
             env = {**os.environ, "PYMOBILEDEVICE3": str(pmd3), "FAKE_PMD3_LOG": str(log),
-                   "FAKE_USBMUX": json.dumps(USBMUX_LIST), "FAKE_APPS": json.dumps(APPS_LIST)}
+                   "FAKE_USBMUX": json.dumps(USBMUX_LIST), "FAKE_APPS": json.dumps(APPS_LIST),
+                   "FAKE_PROCS": json.dumps(PROCS_LIST)}
             if fail:
                 env["FAKE_PMD3_FAIL"] = "1"
             if silent_fail:
@@ -191,6 +201,45 @@ class Devicectl(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("needs pymobiledevice3", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
+
+
+class DevicectlProcesses(unittest.TestCase):
+    """`device info processes` maps pmd3's dvt proclist; `device process
+    terminate` sends the pid to dvt kill."""
+
+    def setUp(self):
+        self._d = Devicectl()
+        self._d.setUpClass() if hasattr(Devicectl, "setUpClass") else None
+
+    def run_devicectl(self, *args, **kw):
+        return self._d.run_devicectl(*args, **kw)
+
+    def test_info_processes_maps_proclist(self):
+        r, calls, doc = self.run_devicectl("device", "info", "processes", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "proclist", "--udid", UDID], calls)
+        self.assertIn("4321  Example", r.stdout)
+        self.assertIn("42  SpringBoard", r.stdout)
+        procs = {p["processIdentifier"]: p for p in doc["result"]["processes"]}
+        self.assertEqual(procs[4321]["bundleIdentifier"], "com.example.app")
+        self.assertEqual(procs[42]["name"], "SpringBoard")
+
+    def test_process_terminate_kills_the_pid(self):
+        r, calls, doc = self.run_devicectl("device", "process", "terminate", "--device", UDID, "4321")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "kill", "4321", "--udid", UDID], calls)
+        self.assertEqual(doc["info"]["outcome"], "success")
+
+    def test_process_terminate_accepts_the_pid_flag(self):
+        r, calls, _ = self.run_devicectl("device", "process", "terminate", "--device", UDID, "--pid", "42")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "kill", "42", "--udid", UDID], calls)
+
+    def test_process_terminate_needs_a_pid(self):
+        r, calls, _ = self.run_devicectl("device", "process", "terminate", "--device", UDID)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("pid", r.stderr.lower())
 
 
 if __name__ == "__main__":

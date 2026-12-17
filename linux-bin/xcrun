@@ -315,7 +315,8 @@ def bundle_id(app):
 
 # devicectl options that take a value -> where it is kept (None: accepted and ignored)
 DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variables": "env",
-                    "-j": "json", "--json-output": "json", "--timeout": None, "--log-output": None}
+                    "-j": "json", "--json-output": "json", "-p": "pid", "--pid": "pid",
+                    "--timeout": None, "--log-output": None}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
 
@@ -386,12 +387,39 @@ def dc_info_apps(run, dev, opts, pos):
     return {"apps": apps}
 
 
+def devicectl_process(p):
+    """One `pymobiledevice3 developer dvt proclist` record as a devicectl info-processes record."""
+    pid = p.get("pid") or p.get("processIdentifier")
+    return {"processIdentifier": pid, "name": p.get("realAppName") or p.get("name"),
+            "executable": p.get("name"), "bundleIdentifier": p.get("bundleIdentifier"),
+            "startDate": str(p["startDate"]) if p.get("startDate") else None}
+
+
+def dc_info_processes(run, dev, opts, pos):
+    procs = [devicectl_process(p) for p in json.loads(run("developer", "dvt", "proclist", "--udid", dev))
+             if isinstance(p, dict)]
+    for p in procs:
+        print(f"{p['processIdentifier']}  {p['name'] or ''}")
+    return {"processes": procs}
+
+
+def dc_process_terminate(run, dev, opts, pos):
+    pid = opts.get("pid") or (pos[0] if pos else None)
+    if not pid:
+        raise RuntimeError("devicectl device process terminate needs a pid")
+    run("developer", "dvt", "kill", str(pid), "--udid", dev)  # dvt kill is SIGKILL, like devicectl's
+    print(f"Process {pid} terminated.")
+    return {"terminated": {"processIdentifier": int(pid)}}
+
+
 # verb -> (handler, what it needs after the options if anything, passes the app's own arguments through)
 DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "install", "app"): (dc_install_app, "the app", False),
                    ("device", "uninstall", "app"): (dc_uninstall_app, "a bundle id", False),
                    ("device", "process", "launch"): (dc_launch, "a bundle id", True),
-                   ("device", "info", "apps"): (dc_info_apps, None, False)}
+                   ("device", "process", "terminate"): (dc_process_terminate, None, False),
+                   ("device", "info", "apps"): (dc_info_apps, None, False),
+                   ("device", "info", "processes"): (dc_info_processes, None, False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
