@@ -54,6 +54,8 @@ def device_models():
     out = subprocess.run([x, "device", "models"], capture_output=True, text=True).stdout
     rows = []
     for line in out.splitlines():
+        # the two-or-more-space column gap is the contract: names contain
+        # single spaces ("iPhone 17 Pro"), so \s+ would split inside one
         m = re.match(r"^(.+?)\s{2,}(\S+)\s+\d+x\d+\s+@[\d.]+x(?:\s+\S+)?\s*$", line)
         if m:
             name, model = m.group(1), m.group(2)
@@ -65,14 +67,14 @@ def device_type_identifier(name):
     """Apple's `com.apple.CoreSimulator.SimDeviceType.<dashed-name>`:
     'iPhone SE (3rd generation)' -> 'iPhone-SE-3rd-generation'."""
     dashed = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-")
-    return f"com.apple.CoreSimulator.SimDeviceType.{dashed}"
+    return f"com.apple.CoreSimulator.SimDeviceType.{dashed}" if dashed else ""
 
 
 def product_family(name):
     for family in ("Apple Vision", "Apple TV", "Apple Watch", "iPhone", "iPad"):
         if name.startswith(family):
             return "Apple Vision Pro" if family == "Apple Vision" else family
-    return name.split(" ", 1)[0]
+    return name.split(" ", 1)[0]  # unknown make: Apple's catalog has no others; the first word is close enough
 
 
 def simctl(args):
