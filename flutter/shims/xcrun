@@ -27,8 +27,30 @@ case "${SDKROOT:-}" in
   /*) sdk=$(basename "$SDKROOT" .sdk | tr 'A-Z' 'a-z' | sed 's/[0-9.]*$//') ;;
   ?*) sdk=$SDKROOT ;;
 esac
+# the SDK platform the tools are installed into (install-toolchain.sh's
+# install_darwin_tools puts actool/ibtool/momc/xcstringstool here)
+platform_usrbin() {
+  local p=iPhoneOS
+  case "$sdk" in
+    iphonesimulator*) p=iPhoneSimulator ;;
+    iphoneos*) p=iPhoneOS ;;
+    appletvsimulator*) p=AppleTVSimulator ;;
+    appletvos*) p=AppleTVOS ;;
+    watchsimulator*) p=WatchSimulator ;;
+    watchos*) p=WatchOS ;;
+    xrsimulator*) p=XRSimulator ;;
+    xros*) p=XROS ;;
+    macosx*) p=MacOSX ;;
+  esac
+  echo "$SDKB/Developer/Platforms/$p.platform/Developer/usr/bin"
+}
+
 args=()
+seen_tool=
 while [ $# -gt 0 ]; do
+  # xcrun's own options precede the tool name; once a positional appears the
+  # rest of argv is the tool's (`xcrun ibtool --version` is ibtool's flag).
+  if [ -n "$seen_tool" ]; then args+=("$1"); shift; continue; fi
   case "$1" in
     --sdk | -sdk) sdk=$2; shift 2 ;;
     --version) echo "xcrun version 71."; exit 0 ;;
@@ -38,11 +60,11 @@ while [ $# -gt 0 ]; do
       exit 0 ;;
     --find | -f)
       case "$2" in clang | clang++ | cc) echo "$here/clang-darwin.d/clang"; exit 0 ;; esac
-      for c in "$here/$2" "llvm-$2" "$2"; do
+      for c in "$here/$2" "$(platform_usrbin)/$2" "llvm-$2" "$2"; do
         if p=$(command -v "$c"); then echo "$p"; exit 0; fi
       done
       exit 1 ;;
-    *) args+=("$1"); shift ;;
+    *) args+=("$1"); seen_tool=1; shift ;;
   esac
 done
 [ ${#args[@]} -gt 0 ] || exit 0
@@ -82,6 +104,8 @@ case "$tool" in
   codesign) exit 0 ;;
   *)
     if [ -x "$here/$tool" ]; then exec "$here/$tool" "${rest[@]}"; fi
+    usrbin=$(platform_usrbin)
+    if [ -x "$usrbin/$tool" ]; then exec "$usrbin/$tool" "${rest[@]}"; fi
     if command -v "llvm-${tool//_/-}" >/dev/null; then exec "llvm-${tool//_/-}" "${rest[@]}"; fi
     exec "$tool" "${rest[@]}" ;;
 esac
