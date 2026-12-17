@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""xcrun on Linux, next to linux-bin/xcodebuild: `xcrun simctl list [devices|runtimes] [-j]` lists x86Sim's phones as
-simulators (fastlane scan picks its destination from that list; the name is the phone's), `simctl boot / shutdown`
+"""xcrun on Linux, next to linux-bin/xcodebuild: `xcrun simctl list [devices|devicetypes|runtimes|pairs] [-j]` lists
+x86Sim's phones and its device-model catalog as simulators (fastlane scan picks its destination from the devices
+list; the name is the phone's), `simctl boot / shutdown`
 of a listed phone are answered as done (xcodebuild test starts nothing: the phone must be running). Device-touch
 verbs — install/launch/terminate/listapps, uninstall, get_app_container, appinfo, install_app_data, icloud_sync,
 getenv, upgrade, push, privacy, location, addmedia, erase, clone, io screenshot/recordVideo, spawn (so `simctl
@@ -42,6 +43,38 @@ def phones():
             folder, model, _res, osname, ver, name = m.groups()
             rows.append((name, folder, model, osname, ver))
     return rows
+
+
+def device_models():
+    """[(name, model)] from `x86sim device models` — the a64 device-type
+    catalog `x86sim device create --model` offers."""
+    x = x86sim()
+    if not x:
+        return []
+    out = subprocess.run([x, "device", "models"], capture_output=True, text=True).stdout
+    rows = []
+    for line in out.splitlines():
+        # the two-or-more-space column gap is the contract: names contain
+        # single spaces ("iPhone 17 Pro"), so \s+ would split inside one
+        m = re.match(r"^(.+?)\s{2,}(\S+)\s+\d+x\d+\s+@[\d.]+x(?:\s+\S+)?\s*$", line)
+        if m:
+            name, model = m.group(1), m.group(2)
+            rows.append((name, model))
+    return rows
+
+
+def device_type_identifier(name):
+    """Apple's `com.apple.CoreSimulator.SimDeviceType.<dashed-name>`:
+    'iPhone SE (3rd generation)' -> 'iPhone-SE-3rd-generation'."""
+    dashed = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-")
+    return f"com.apple.CoreSimulator.SimDeviceType.{dashed}" if dashed else ""
+
+
+def product_family(name):
+    for family in ("Apple Vision", "Apple TV", "Apple Watch", "iPhone", "iPad"):
+        if name.startswith(family):
+            return "Apple Vision Pro" if family == "Apple Vision" else family
+    return name.split(" ", 1)[0]  # unknown make: Apple's catalog has no others; the first word is close enough
 
 
 def simctl(args):
@@ -117,14 +150,45 @@ def simctl(args):
             return 0
         sys.stderr.write(f"xcrun simctl {' '.join(args)}: not routed on Linux (use x86sim for the phones)\n")
         return 1
+    # Apple's `simctl list <kind> available` filters by availability; every
+    # phone and model x86Sim lists is available, so the filter is a no-op.
+    args = args[:2] if len(args) > 2 and args[2] == "available" else args
     what = args[1] if len(args) > 1 else ""
+    if what == "available":
+        what = "devices"
+    if what == "pairs":
+        # Watch pairing is x86Sim's own catalog; its text already prints
+        # Apple's "== Device Pairs ==" shape and --json is its own object.
+        x = x86sim()
+        if not x:
+            print("{}" if j else "== Device Pairs ==")
+            return 0
+        r = subprocess.run([x, "list", "pairs"] + (["--json"] if j else []),
+                           capture_output=True, text=True)
+        sys.stdout.write(r.stdout)
+        sys.stderr.write(r.stderr)
+        return r.returncode
+    if what == "devicetypes":
+        models = device_models()
+        if j:
+            print(json.dumps({"devicetypes": [
+                {"name": n, "identifier": (ident := device_type_identifier(n)),
+                 "shortIdentifier": ident.rsplit(".", 1)[-1],
+                 "productFamily": product_family(n), "modelIdentifier": m}
+                for n, m in models]}, indent=2))
+            return 0
+        print("== Device Types ==")
+        for n, _m in models:
+            print(f"{n} ({device_type_identifier(n)})")
+        return 0
     ps = phones()
     runtimes = sorted({(o, v) for _, _, _, o, v in ps})
     if j:
         out = {}
         if what in ("", "devices"):
             out["devices"] = {f"com.apple.CoreSimulator.SimRuntime.{o}-{v.replace('.', '-')}":
-                              [{"name": n, "udid": f, "state": "Booted", "isAvailable": True, "deviceTypeIdentifier": m}
+                              [{"name": n, "udid": f, "state": "Booted", "isAvailable": True,
+                                "deviceTypeIdentifier": device_type_identifier(m)}
                                for n, f, m, o2, v2 in ps if (o2, v2) == (o, v)] for o, v in runtimes}
         if what in ("", "runtimes"):
             out["runtimes"] = [{"name": f"{o} {v}", "version": v, "isAvailable": True,
