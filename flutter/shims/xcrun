@@ -102,6 +102,18 @@ case "$tool" in
     case " ${rest[*]} " in *" -isysroot "*) ;; *) extra+=(-isysroot "$(sdk_path "$sdk")") ;; esac
     exec "$here/clang-darwin.d/clang" "${extra[@]}" "${rest[@]}" ;;
   codesign) exit 0 ;;
+  swiftc | swift-frontend)
+    # Same trap as clang: the host toolchain's swiftc targets Linux. Give it the
+    # SDK's target/sysroot and, when the bundle ships them, the iOS Swift modules.
+    extra=()
+    if t=$(darwin_target "${rest[@]}"); then extra+=(-target "$t"); fi
+    case " ${rest[*]} " in *" -sdk "* | *" -isysroot "*) ;; *) extra+=(-sdk "$(sdk_path "$sdk")") ;; esac
+    res=$SDKB/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift
+    case " ${rest[*]} " in *" -resource-dir "*) ;; *) [ -d "$res" ] && extra+=(-resource-dir "$res") ;; esac
+    if ! command -v "$tool" >/dev/null; then
+      echo "xcrun $tool: no Swift toolchain on PATH" >&2; exit 1
+    fi
+    exec "$tool" "${extra[@]}" "${rest[@]}" ;;
   *)
     if [ -x "$here/$tool" ]; then exec "$here/$tool" "${rest[@]}"; fi
     usrbin=$(platform_usrbin)
