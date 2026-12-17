@@ -113,6 +113,12 @@ case "$tool" in
     if ! command -v "$tool" >/dev/null; then
       echo "xcrun $tool: no Swift toolchain on PATH" >&2; exit 1
     fi
+    # swift-frontend mode is argv[1]-keyed (lib/DriverTool/driver.cpp): a leading
+    # -frontend/-modulewrap must stay first or the binary runs in driver mode and
+    # rejects it. The driver passes its own -target/-sdk; ours ride along harmlessly.
+    case "${rest[0]:-}" in
+      -frontend | -modulewrap) exec "$tool" "${rest[0]}" "${extra[@]}" "${rest[@]:1}" ;;
+    esac
     exec "$tool" "${extra[@]}" "${rest[@]}" ;;
   *)
     if [ -x "$here/$tool" ]; then exec "$here/$tool" "${rest[@]}"; fi

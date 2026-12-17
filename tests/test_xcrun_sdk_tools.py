@@ -106,6 +106,21 @@ class XcrunSwiftc(unittest.TestCase):
         self.assertIn("iPhoneOS.sdk", r.stdout)
         self.assertNotIn("-resource-dir", r.stdout)
 
+    def test_swift_frontend_keeps_frontend_first(self):
+        # argv[1] keys frontend mode in swift's driver.cpp; injected flags must land after it.
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / "bin"
+            bindir.mkdir()
+            stub = bindir / "swift-frontend"
+            stub.write_text("#!/bin/sh\necho FRONTEND $*\n")
+            stub.chmod(0o755)
+            r = subprocess.run([str(XCRUN), "swift-frontend", "-frontend", "-c", "x.swift"],
+                               capture_output=True, text=True,
+                               env={**os.environ, "DARWIN_SDK_BUNDLE": str(self.sdk_tree(tmp)),
+                                    "PATH": f"{bindir}:{os.environ['PATH']}"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("FRONTEND -frontend "), r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
