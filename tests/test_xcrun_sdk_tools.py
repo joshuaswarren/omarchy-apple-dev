@@ -59,5 +59,68 @@ class XcrunSdkTools(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "faketool-ran --sdk abc")
 
 
+class XcrunSwiftc(unittest.TestCase):
+    """`xcrun swiftc` must cross-compile for the SDK it picked, like clang:
+    -target/-sdk injected when the caller does not name them, and the
+    bundle's iOS stdlib as -resource-dir when it ships — never a bare host
+    swiftc producing a Linux binary for an iOS intent."""
+
+    def sdk_tree(self, tmp, with_res=True):
+        bundle = XcrunSdkTools().sdk_tree(tmp)
+        if with_res:
+            (bundle / "Developer" / "Toolchains" / "XcodeDefault.xctoolchain"
+             / "usr" / "lib" / "swift").mkdir(parents=True)
+        return bundle
+
+    def run_xcrun_swiftc(self, bundle, tmp, *args):
+        bindir = Path(tmp) / "bin"
+        bindir.mkdir(exist_ok=True)
+        stub = bindir / "swiftc"
+        stub.write_text("#!/bin/sh\necho SWIFTC $*\n")
+        stub.chmod(0o755)
+        return subprocess.run([str(XCRUN), "swiftc", *args], capture_output=True, text=True,
+                              env={**os.environ, "DARWIN_SDK_BUNDLE": str(bundle),
+                                   "PATH": f"{bindir}:{os.environ['PATH']}"})
+
+    def test_swiftc_gets_the_ios_target_sdk_and_resource_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self.run_xcrun_swiftc(self.sdk_tree(tmp), tmp, "-o", "out", "main.swift")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("-target arm64-apple-ios", r.stdout)
+        self.assertIn("-sdk ", r.stdout)
+        self.assertIn("iPhoneOS.sdk", r.stdout)
+        self.assertIn("-resource-dir ", r.stdout)
+        self.assertIn("XcodeDefault.xctoolchain/usr/lib/swift", r.stdout)
+
+    def test_swiftc_keeps_the_callers_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self.run_xcrun_swiftc(self.sdk_tree(tmp), tmp,
+                                      "-target", "x86_64-apple-ios18.0-simulator", "main.swift")
+        self.assertIn("x86_64-apple-ios18.0-simulator", r.stdout)
+        self.assertNotIn("arm64-apple-ios -", r.stdout)
+
+    def test_swiftc_without_bundle_res_still_injects_target_and_sdk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self.run_xcrun_swiftc(self.sdk_tree(tmp, with_res=False), tmp, "main.swift")
+        self.assertIn("-target arm64-apple-ios", r.stdout)
+        self.assertIn("iPhoneOS.sdk", r.stdout)
+        self.assertNotIn("-resource-dir", r.stdout)
+
+    def test_swift_frontend_keeps_frontend_first(self):
+        # argv[1] keys frontend mode in swift's driver.cpp; injected flags must land after it.
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / "bin"
+            bindir.mkdir()
+            stub = bindir / "swift-frontend"
+            stub.write_text("#!/bin/sh\necho FRONTEND $*\n")
+            stub.chmod(0o755)
+            r = subprocess.run([str(XCRUN), "swift-frontend", "-frontend", "-c", "x.swift"],
+                               capture_output=True, text=True,
+                               env={**os.environ, "DARWIN_SDK_BUNDLE": str(self.sdk_tree(tmp)),
+                                    "PATH": f"{bindir}:{os.environ['PATH']}"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("FRONTEND -frontend "), r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
