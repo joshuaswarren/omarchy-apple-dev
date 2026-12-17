@@ -102,7 +102,7 @@ class SimctlDeviceVerbs(unittest.TestCase):
             x86sim = Path(tmp) / "x86sim"
             x86sim.write_text("#!/bin/sh\nexit 0")
             x86sim.chmod(0o755)
-            r = subprocess.run([str(XCRUN), "simctl", "diagnose", "device-a64-ph1"],
+            r = subprocess.run([str(XCRUN), "simctl", "darwinup", "device-a64-ph1"],
                                capture_output=True, text=True,
                                env={**os.environ, "X86SIM": str(x86sim)})
             self.assertNotEqual(r.returncode, 0)
@@ -408,3 +408,51 @@ class SimctlListCatalogs(unittest.TestCase):
             x86sim_body=f"if [ \"$1 $2\" = \"device list\" ]; then cat <<'DEVICES'\n{DEVICE_LIST}DEVICES\nfi\n")
         self.assertIn("== Devices ==", r.stdout)
         self.assertIn("phone1", r.stdout)
+
+class SimctlPairAndQueryVerbs(unittest.TestCase):
+    """pidof routes device-first like the app verbs; the pair family and
+    diagnose pass their argv through to x86sim verbatim (x86sim's pairs and
+    simdevice mains parse `pair <watch> <phone>` themselves)."""
+
+    def run_simctl(self, *args, check=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log"
+            x86sim = Path(tmp) / "x86sim"
+            x86sim.write_text(f"#!/bin/sh\necho x86sim $* >> {log}\n")
+            x86sim.chmod(0o755)
+            r = subprocess.run([str(XCRUN), "simctl", *args], check=check,
+                               capture_output=True, text=True,
+                               env={**os.environ, "X86SIM": str(x86sim)})
+            return r, log.read_text()
+
+    def test_pidof_routes_device_first(self):
+        r, log = self.run_simctl("pidof", "booted", "com.example.app")
+        self.assertIn("x86sim pidof booted com.example.app", log)
+
+    def test_pair_verbs_pass_their_args_through_verbatim(self):
+        # watch+phone pairing is x86sim's own argument contract: the shim
+        # relays `simctl pair <watch> <phone>` untouched.
+        for verb, rest in [
+            ("pair", ["device-a64-w1", "device-a64-ph1"]),
+            ("unpair", ["pair-uuid-1"]),
+            ("pair_activate", ["pair-uuid-1"]),
+            ("pair_set", ["add", "device-a64-w1", "device-a64-ph1"]),
+        ]:
+            with self.subTest(verb=verb):
+                r, log = self.run_simctl(verb, *rest)
+                want = " ".join(["x86sim", verb, *rest])
+                self.assertIn(want, log)
+
+    def test_diagnose_passes_its_args_through_verbatim(self):
+        r, log = self.run_simctl("diagnose", "-l", "-b", "device-a64-ph1")
+        self.assertIn("x86sim diagnose -l -b device-a64-ph1", log)
+
+    def test_pair_and_diagnose_refuse_without_x86sim(self):
+        for verb in ("pidof", "pair", "diagnose"):
+            with self.subTest(verb=verb):
+                with tempfile.TemporaryDirectory() as tmp:
+                    r = subprocess.run([str(XCRUN), "simctl", verb, "booted"],
+                                       capture_output=True, text=True,
+                                       env={**os.environ, "X86SIM": str(Path(tmp) / "absent")})
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(f"xcrun simctl {verb}: needs x86Sim", r.stderr)
