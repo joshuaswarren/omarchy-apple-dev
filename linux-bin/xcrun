@@ -11,7 +11,8 @@ and `delete` translate to `x86sim device create --model --ios` / `device delete`
 identifiers mapped; `create` prints the new folder, the udid `list devices` reports). `rename` has no x86sim
 verb and stays refused. `xcrun devicectl` drives a physical device through pymobiledevice3 (what device-run.sh
 uses): list devices, device install/uninstall app, device process launch, device process terminate, device info
-apps and device info processes, with devicectl's -j/--json-output. And `xcrun
+apps, device info processes, and device copy to/from (appDataContainer, mobileData), with devicectl's
+-j/--json-output. And `xcrun
 xcresulttool` is Apple's own
 (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything else goes to the fork's xcrun stand-in
 (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
@@ -316,7 +317,9 @@ def bundle_id(app):
 # devicectl options that take a value -> where it is kept (None: accepted and ignored)
 DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variables": "env",
                     "-j": "json", "--json-output": "json", "-p": "pid", "--pid": "pid",
-                    "--timeout": None, "--log-output": None}
+                    "--source": "source", "--destination": "destination",
+                    "--domain-type": "domain_type", "--domain-identifier": "domain_id",
+                    "--username": None, "--timeout": None, "--log-output": None}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
 
@@ -423,6 +426,36 @@ def dc_process_terminate(run, dev, opts, pos):
     return {"terminated": {"processIdentifier": pid}}
 
 
+def dc_copy(direction):
+    """`device copy to|from`: appDataContainer goes through house_arrest (apps push/pull),
+    mobileData through afc's /var/mobile/Media root. Argument order is (source, destination)
+    in every case — apps/afc push take (local, remote), pull takes (remote, local), and
+    devicectl's --source/--destination mean exactly those."""
+    def handler(run, dev, opts, pos):
+        src, dst = opts.get("source"), opts.get("destination")
+        if not src or not dst:
+            raise RuntimeError(f"devicectl device copy {direction} needs --source and --destination")
+        domain = opts.get("domain_type") or ("appDataContainer" if opts.get("domain_id") else "mobileData")
+        verb = "push" if direction == "to" else "pull"
+        if domain == "appDataContainer":
+            bid = opts.get("domain_id")
+            if not bid:
+                raise RuntimeError(f"devicectl device copy {direction} --domain-type appDataContainer "
+                                   "needs --domain-identifier <bundle id>")
+            run("apps", verb, bid, src, dst, "--udid", dev)
+        elif domain == "mobileData":
+            if opts.get("domain_id"):
+                sys.stderr.write(f"devicectl: --domain-identifier {opts['domain_id']} "
+                                 "is ignored for mobileData\n")
+            run("afc", verb, src, dst, "--udid", dev)
+        else:
+            raise RuntimeError(f"devicectl device copy {direction}: --domain-type {domain} is not "
+                               "routed on Linux (appDataContainer and mobileData only)")
+        print(f"Copied {src} {direction} {dst} on {dev}.")
+        return {}
+    return handler
+
+
 # verb -> (handler, what it needs after the options if anything, passes the app's own arguments through)
 DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "install", "app"): (dc_install_app, "the app", False),
@@ -430,7 +463,9 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "process", "launch"): (dc_launch, "a bundle id", True),
                    ("device", "process", "terminate"): (dc_process_terminate, None, False),
                    ("device", "info", "apps"): (dc_info_apps, None, False),
-                   ("device", "info", "processes"): (dc_info_processes, None, False)}
+                   ("device", "info", "processes"): (dc_info_processes, None, False),
+                   ("device", "copy", "to"): (dc_copy("to"), None, False),
+                   ("device", "copy", "from"): (dc_copy("from"), None, False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
@@ -477,7 +512,7 @@ def devicectl(args):
         return devicectl_finish(json_out, args, error=problem)
     try:
         return devicectl_finish(json_out, args, handler(pmd3_runner(pmd), opts.get("device"), opts, pos))
-    except (RuntimeError, ValueError) as e:
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError) as e:
         return devicectl_finish(json_out, args, error=str(e))
 
 

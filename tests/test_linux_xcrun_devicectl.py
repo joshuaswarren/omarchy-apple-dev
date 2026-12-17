@@ -208,7 +208,7 @@ class Devicectl(unittest.TestCase):
         self.assertIn("--device", r.stderr)
 
     def test_unrouted_verbs_say_so(self):
-        r, calls, _ = self.run_devicectl("device", "copy", "to", "--device", UDID, json_output=False)
+        r, calls, _ = self.run_devicectl("device", "info", "files", "--device", UDID, json_output=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("not routed on Linux", r.stderr)
@@ -278,6 +278,71 @@ class DevicectlProcesses(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("pid", r.stderr.lower())
+
+
+class DevicectlCopy(unittest.TestCase):
+    """`device copy to/from` maps house_arrest `apps push/pull` for
+    appDataContainer, and afc `push/pull` (/var/mobile/Media) for mobileData."""
+
+    def setUp(self):
+        self._d = Devicectl()
+
+    def run_devicectl(self, *args, **kw):
+        return self._d.run_devicectl(*args, **kw)
+
+    def test_copy_to_an_app_container_routes_to_apps_push(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--domain-type", "appDataContainer",
+            "--domain-identifier", "com.example.app", "--source", "/tmp/in.log", "--destination", "logs/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["apps", "push", "com.example.app", "/tmp/in.log", "logs/", "--udid", UDID], calls)
+        self.assertEqual(doc["info"]["outcome"], "success")
+
+    def test_copy_from_an_app_container_routes_to_apps_pull(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "from", "--device", UDID, "--domain-type", "appDataContainer",
+            "--domain-identifier", "com.example.app", "--source", "logs/out.log", "--destination", "/tmp/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["apps", "pull", "com.example.app", "logs/out.log", "/tmp/", "--udid", UDID], calls)
+
+    def test_copy_via_mobile_data_routes_to_afc(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--domain-type", "mobileData",
+            "--source", "/tmp/photo.jpg", "--destination", "DCIM/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["afc", "push", "/tmp/photo.jpg", "DCIM/", "--udid", UDID], calls)
+
+    def test_mobile_data_copy_warns_a_domain_identifier_is_ignored(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--domain-type", "mobileData",
+            "--domain-identifier", "com.example.app",
+            "--source", "/tmp/photo.jpg", "--destination", "DCIM/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["afc", "push", "/tmp/photo.jpg", "DCIM/", "--udid", UDID], calls)
+        self.assertIn("--domain-identifier com.example.app is ignored for mobileData", r.stderr)
+
+    def test_app_container_copy_needs_the_bundle_identifier(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--domain-type", "appDataContainer",
+            "--source", "x", "--destination", "y")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("domain-identifier", r.stderr)
+
+    def test_an_unrouted_domain_type_says_so(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--domain-type", "crashReports",
+            "--source", "x", "--destination", "y")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("crashReports", r.stderr)
+
+    def test_copy_needs_source_and_destination(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--source", "x")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--destination", r.stderr)
 
 
 if __name__ == "__main__":
