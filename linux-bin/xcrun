@@ -452,8 +452,8 @@ def dc_copy(direction):
             run("afc", verb, src, dst, "--udid", dev)
         else:
             raise RuntimeError(f"devicectl device copy {direction}: --domain-type {domain} is not "
-                               "routed on Linux (appDataContainer, or mobileData for the "
-                               "AFC media root, only; temporary, appGroupDataContainer and "
+                               "routed on Linux (supported domains: appDataContainer, mobileData "
+                               "for the AFC media root; temporary, appGroupDataContainer and "
                                "systemCrashLogs have no Linux route)")
         print(f"Copied {src} to {dst} on {dev}.")
         return {}
