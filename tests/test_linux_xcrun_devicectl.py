@@ -54,6 +54,7 @@ elif a[:3] == ["developer", "dvt", "proclist"]:
 
 # `pymobiledevice3 developer dvt proclist`: the instrumented runningProcesses records.
 PROCS_LIST = [
+    {"pid": 0, "name": "kernel_task", "isApplication": False},
     {"pid": 4321, "name": "Example", "realAppName": "Example", "bundleIdentifier": "com.example.app",
      "isApplication": True, "startDate": "2026-12-17 19:50:00 +0000"},
     {"pid": 42, "name": "SpringBoard", "isApplication": False},
@@ -150,6 +151,26 @@ class Devicectl(unittest.TestCase):
         self.assertEqual(calls, [["apps", "uninstall", "com.example.app", "--udid", UDID]])
         self.assertEqual(doc["info"]["outcome"], "success")
 
+    def test_a_flag_with_an_equals_value_counts_by_name(self):
+        # `--terminate-existing=x` is the flag --terminate-existing; its =x is not part of the name.
+        r, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
+                                       "--terminate-existing=yes", "com.example.app")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--kill-existing", calls[0])
+
+    def test_environment_variables_must_be_a_json_object(self):
+        r, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
+                                       "--environment-variables", "[1,2]", "com.example.app")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("JSON object", r.stderr)
+
+    def test_an_unwritable_json_output_fails_with_a_named_error(self):
+        r, calls, _ = self.run_devicectl("device", "uninstall", "app", "--device", UDID, "com.example.app",
+                                       "-j", "/nonexistent-dir-xyz/out.json")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot write --json-output", r.stderr)
+
     def test_launch_options_map_to_dvt_launch_options(self):
         _, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
                                          "--terminate-existing", "--start-stopped",
@@ -205,7 +226,7 @@ class Devicectl(unittest.TestCase):
 
 class DevicectlProcesses(unittest.TestCase):
     """`device info processes` maps pmd3's dvt proclist; `device process
-    terminate` sends the pid to dvt kill."""
+    terminate` sends SIGTERM via dvt signal (SIGKILL on --kill)."""
 
     def setUp(self):
         self._d = Devicectl()
@@ -218,22 +239,39 @@ class DevicectlProcesses(unittest.TestCase):
         r, calls, doc = self.run_devicectl("device", "info", "processes", "--device", UDID)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(["developer", "dvt", "proclist", "--udid", UDID], calls)
+        self.assertIn("0  kernel_task", r.stdout)
         self.assertIn("4321  Example", r.stdout)
         self.assertIn("42  SpringBoard", r.stdout)
-        procs = {p["processIdentifier"]: p for p in doc["result"]["processes"]}
+        procs = {p["processIdentifier"]: p for p in doc["result"]["runningProcesses"]}
+        self.assertEqual(procs[0]["processIdentifier"], 0)
         self.assertEqual(procs[4321]["bundleIdentifier"], "com.example.app")
         self.assertEqual(procs[42]["name"], "SpringBoard")
 
-    def test_process_terminate_kills_the_pid(self):
+    def test_process_terminate_signals_the_pid(self):
         r, calls, doc = self.run_devicectl("device", "process", "terminate", "--device", UDID, "4321")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(["developer", "dvt", "kill", "4321", "--udid", UDID], calls)
+        self.assertIn(["developer", "dvt", "signal", "4321", "--signal-name", "TERM", "--udid", UDID],
+                      calls)
         self.assertEqual(doc["info"]["outcome"], "success")
+
+    def test_process_terminate_kill_flag_sends_sigkill(self):
+        r, calls, _ = self.run_devicectl("device", "process", "terminate", "--device", UDID, "--pid",
+                                       "42", "--kill")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "kill", "42", "--udid", UDID], calls)
 
     def test_process_terminate_accepts_the_pid_flag(self):
         r, calls, _ = self.run_devicectl("device", "process", "terminate", "--device", UDID, "--pid", "42")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(["developer", "dvt", "kill", "42", "--udid", UDID], calls)
+        self.assertIn(["developer", "dvt", "signal", "42", "--signal-name", "TERM", "--udid", UDID],
+                      calls)
+
+    def test_process_terminate_needs_a_numeric_pid(self):
+        r, calls, _ = self.run_devicectl("device", "process", "terminate", "--device", UDID, "abc")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("numeric pid", r.stderr)
+        self.assertNotIn("terminated", r.stdout)
 
     def test_process_terminate_needs_a_pid(self):
         r, calls, _ = self.run_devicectl("device", "process", "terminate", "--device", UDID)

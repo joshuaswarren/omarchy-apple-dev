@@ -349,9 +349,10 @@ def dc_info_apps(run, dev, opts, pos):
 
 def devicectl_process(p):
     """One `pymobiledevice3 developer dvt proclist` record as a devicectl info-processes record."""
-    pid = p.get("pid") or p.get("processIdentifier")
+    pid = p["pid"] if "pid" in p else p.get("processIdentifier")  # pid 0 is a real process (kernel_task)
     return {"processIdentifier": pid, "name": p.get("realAppName") or p.get("name"),
-            "executable": p.get("name"), "bundleIdentifier": p.get("bundleIdentifier"),
+            "executable": p.get("executable") or p.get("name"),
+            "bundleIdentifier": p.get("bundleIdentifier"),
             "startDate": str(p["startDate"]) if p.get("startDate") else None}
 
 
@@ -360,16 +361,23 @@ def dc_info_processes(run, dev, opts, pos):
              if isinstance(p, dict)]
     for p in procs:
         print(f"{p['processIdentifier']}  {p['name'] or ''}")
-    return {"processes": procs}
+    return {"runningProcesses": procs}
 
 
 def dc_process_terminate(run, dev, opts, pos):
     pid = opts.get("pid") or (pos[0] if pos else None)
     if not pid:
         raise RuntimeError("devicectl device process terminate needs a pid")
-    run("developer", "dvt", "kill", str(pid), "--udid", dev)  # dvt kill is SIGKILL, like devicectl's
+    try:
+        pid = int(pid)
+    except ValueError:
+        raise RuntimeError(f"devicectl device process terminate needs a numeric pid, not {pid}")
+    if opts.get("--kill"):  # devicectl's default is SIGTERM; --kill is SIGKILL
+        run("developer", "dvt", "kill", str(pid), "--udid", dev)
+    else:
+        run("developer", "dvt", "signal", str(pid), "--signal-name", "TERM", "--udid", dev)
     print(f"Process {pid} terminated.")
-    return {"terminated": {"processIdentifier": int(pid)}}
+    return {"terminated": {"processIdentifier": pid}}
 
 
 # verb -> (handler, what it needs after the options if anything, passes the app's own arguments through)
