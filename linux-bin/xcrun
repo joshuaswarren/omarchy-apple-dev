@@ -189,29 +189,25 @@ def bundle_id(app):
         return None  # an .ipa, or no readable Info.plist: the install still runs
 
 
-def devicectl_globals(args):
-    """(-j/--json-output path, the rest): devicectl's global options may sit anywhere."""
-    json_out, rest, it = None, [], iter(args)
-    for a in it:
-        if a in ("-j", "--json-output", "--timeout", "--log-output"):
-            v = next(it, None)
-            json_out = v if a in ("-j", "--json-output") else json_out
-        elif a not in ("-q", "--quiet", "-v", "--verbose"):
-            rest.append(a)
-    return json_out, rest
+# devicectl options that take a value -> where it is kept (None: accepted and ignored)
+DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variables": "env",
+                    "-j": "json", "--json-output": "json", "--timeout": None, "--log-output": None}
+DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
 
-def devicectl_options(tokens):
-    """(options, positionals) of a verb. Options come before the app; after it, the rest are its arguments."""
+def devicectl_options(tokens, passthrough):
+    """(options, positionals) of a verb, devicectl's own -j/-v/-q/--timeout included; --opt=value works.
+    With passthrough (process launch) every token after the app is the app's own argument, as on macOS."""
     opts, pos, it = {}, [], iter(tokens)
     for a in it:
-        if pos or not a.startswith("-"):
+        name, eq, val = a.partition("=")
+        if (pos and passthrough) or not a.startswith("-"):
             pos.append(a)
-        elif a in ("-d", "--device"):
-            opts["device"] = next(it, None)
-        elif a == "--environment-variables":
-            opts["env"] = next(it, None)
-        else:
+        elif name in DEVICECTL_VALUED:
+            v = val if eq else next(it, None)
+            if DEVICECTL_VALUED[name]:
+                opts[DEVICECTL_VALUED[name]] = v
+        elif a not in DEVICECTL_IGNORED:
             opts[a] = True
     return opts, pos
 
@@ -266,12 +262,12 @@ def dc_info_apps(run, dev, opts, pos):
     return {"apps": apps}
 
 
-# verb -> (handler, what it needs after the options, if anything)
-DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None),
-                   ("device", "install", "app"): (dc_install_app, "the app"),
-                   ("device", "uninstall", "app"): (dc_uninstall_app, "a bundle id"),
-                   ("device", "process", "launch"): (dc_launch, "a bundle id"),
-                   ("device", "info", "apps"): (dc_info_apps, None)}
+# verb -> (handler, what it needs after the options if anything, passes the app's own arguments through)
+DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
+                   ("device", "install", "app"): (dc_install_app, "the app", False),
+                   ("device", "uninstall", "app"): (dc_uninstall_app, "a bundle id", False),
+                   ("device", "process", "launch"): (dc_launch, "a bundle id", True),
+                   ("device", "info", "apps"): (dc_info_apps, None, False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
@@ -301,13 +297,13 @@ def devicectl_finish(json_out, args, result=None, error=None):
 
 def devicectl(args):
     """Xcode's devicectl for a physical device, routed to pymobiledevice3 (what device-run.sh drives)."""
-    json_out, rest = devicectl_globals(args)
-    verb = next((v for v in DEVICECTL_VERBS if tuple(rest[:len(v)]) == v), None)
+    verb = next((v for v in DEVICECTL_VERBS if tuple(args[:len(v)]) == v), None)
     if not verb:
         sys.stderr.write(f"xcrun devicectl {' '.join(args)}: not routed on Linux (device-run.sh drives the phone)\n")
         return 1
-    opts, pos = devicectl_options(rest[len(verb):])
-    handler, needs = DEVICECTL_VERBS[verb]
+    handler, needs, passthrough = DEVICECTL_VERBS[verb]
+    opts, pos = devicectl_options(args[len(verb):], passthrough)
+    json_out = opts.get("json")
     pmd = pymobiledevice3()
     problem = devicectl_problem(verb, opts, pos, needs, pmd)
     if problem:

@@ -65,7 +65,11 @@ class Devicectl(unittest.TestCase):
                 env["FAKE_PMD3_FAIL"] = "1"
             if silent_fail:
                 env["FAKE_PMD3_SILENT_FAIL"] = "1"
-            argv = [str(XCRUN), "devicectl", *args] + (["--json-output", str(out)] if json_output else [])
+            # The verb, then --json-output: after a launch's app it would be the app's own argument.
+            n = 2 if args[:1] == ("list",) else 3
+            args = [a.replace("{out}", str(out)) for a in args]
+            argv = [str(XCRUN), "devicectl", *args[:n], *(["--json-output", str(out)] if json_output else []),
+                    *args[n:]]
             r = subprocess.run(argv, capture_output=True, text=True, env=env)
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             doc = json.loads(out.read_text()) if out.exists() else None
@@ -112,6 +116,29 @@ class Devicectl(unittest.TestCase):
                                   "--udid", UDID, "--no-kill-existing"]])
         self.assertEqual(doc["result"]["process"]["processIdentifier"], 4321)
         self.assertIn("Launched application with com.example.app bundle identifier.", r.stdout)
+
+    def test_launch_passes_the_apps_own_arguments_through_untouched(self):
+        # devicectl's own -v/-q/-j/--timeout after the app belong to the app, as on macOS.
+        r, calls, doc = self.run_devicectl("device", "process", "launch", "--device", UDID, "com.example.app",
+                                           "-v", "--flag", "-j", "x", "--quiet", "--timeout", "5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "dvt", "launch", "com.example.app -v --flag -j x --quiet --timeout 5",
+                                  "--udid", UDID, "--no-kill-existing"]])
+        self.assertEqual(doc["info"]["outcome"], "success")
+
+    def test_options_take_the_equals_form(self):
+        r, calls, doc = self.run_devicectl("device", "uninstall", "app", f"--device={UDID}",
+                                           "--json-output={out}", "com.example.app", json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["apps", "uninstall", "com.example.app", "--udid", UDID]])
+        self.assertEqual(doc["info"]["outcome"], "success")
+
+    def test_options_after_the_app_still_count_outside_launch(self):
+        r, calls, doc = self.run_devicectl("device", "uninstall", "app", "com.example.app", "--device", UDID,
+                                           "-j", "{out}", json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["apps", "uninstall", "com.example.app", "--udid", UDID]])
+        self.assertEqual(doc["info"]["outcome"], "success")
 
     def test_launch_options_map_to_dvt_launch_options(self):
         _, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
