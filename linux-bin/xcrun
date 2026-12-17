@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """xcrun on Linux, next to linux-bin/xcodebuild: `xcrun simctl list [devices|runtimes] [-j]` lists x86Sim's phones as
 simulators (fastlane scan picks its destination from that list; the name is the phone's), `simctl boot / shutdown`
-of a listed phone are answered as done (xcodebuild test starts nothing: the phone must be running). And
-`xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
-else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
+of a listed phone are answered as done (xcodebuild test starts nothing: the phone must be running). Device-touch
+verbs — install/launch/terminate/listapps, io screenshot, spawn (so `simctl spawn booted log stream` reaches the
+phone's own `log`), logverbose — route to x86sim with their argv unchanged. And `xcrun xcresulttool` is Apple's own
+(x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything else goes to the fork's xcrun stand-in
+(flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
 import os
 import re
@@ -40,13 +42,28 @@ def phones():
 
 
 def simctl(args):
-    j = "-j" in args or "--json" in args
-    args = [a for a in args if a not in ("-j", "--json")]
+    # -j/--json is the list verbs' switch; anywhere else (after spawn, say)
+    # it is the spawned program's own flag and passes through untouched.
+    j = False
+    if args and args[0] == "list":
+        j = "-j" in args or "--json" in args
+        args = ["list"] + [a for a in args[1:] if a not in ("-j", "--json")]
     # Device-touch verbs route to x86sim, the same exec-through xcresulttool
     # uses: fastlane snapshot and CI drivers call install/launch/terminate/
     # io screenshot/listapps against a booted phone. boot / shutdown stay
     # answered as done (xcodebuild test starts nothing on its own).
     DEVICE_VERBS = ("install", "launch", "terminate", "listapps")
+    # spawn is a stream, not a call: `spawn booted log stream` runs until it
+    # is killed, so the caller must see each line as the phone writes it and
+    # the signal must reach x86sim (its handlers stop the in-device process).
+    # exec puts the caller straight on x86sim's stdout/stderr and exit status.
+    STREAM_VERBS = ("spawn", "logverbose")
+    if args and args[0] in STREAM_VERBS and len(args) >= 2:
+        x = x86sim()
+        if not x:
+            sys.stderr.write(f"xcrun simctl {args[0]}: needs x86Sim (x86sim {args[0]} ...)\n")
+            return 1
+        os.execv(x, [x, args[0], *args[1:]])
     if args and args[0] == "io" and len(args) >= 3 and args[2] == "screenshot":
         x = x86sim()
         if not x:

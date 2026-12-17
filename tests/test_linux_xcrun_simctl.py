@@ -105,3 +105,83 @@ class SimctlDeviceVerbs(unittest.TestCase):
                                env={**os.environ, "X86SIM": str(x86sim)})
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("not routed", r.stderr)
+
+
+class SimctlLogVerbs(unittest.TestCase):
+    """spawn and logverbose route to x86sim: `simctl spawn booted log stream`
+    is the simulator's unified-log path CI drivers capture, and logverbose
+    toggles it before the stream starts."""
+
+    def run_simctl(self, *args, x86sim_body="", want_log=True, check=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log"
+            x86sim = Path(tmp) / "x86sim"
+            x86sim.write_text(f"#!/bin/sh\necho x86sim $* >> {log}\n{x86sim_body}")
+            x86sim.chmod(0o755)
+            r = subprocess.run([str(XCRUN), "simctl", *args], check=check,
+                               capture_output=True, text=True,
+                               env={**os.environ, "X86SIM": str(x86sim)})
+            return r, log.read_text() if want_log else ""
+
+    def test_spawn_log_stream_routes_to_x86sim(self):
+        r, log = self.run_simctl("spawn", "device-a64-ph1", "log", "stream")
+        self.assertIn("x86sim spawn device-a64-ph1 log stream", log)
+
+    def test_spawn_passes_the_programs_options_through(self):
+        r, log = self.run_simctl("spawn", "booted", "log", "stream",
+                                 "--level", "debug", "--style", "compact")
+        self.assertIn("x86sim spawn booted log stream --level debug --style compact", log)
+
+    def test_spawn_relays_the_streams_output(self):
+        r, _ = self.run_simctl("spawn", "device-a64-ph1", "log", "stream",
+                               x86sim_body='echo "evt: hello from logd"\n')
+        self.assertIn("hello from logd", r.stdout)
+
+    def test_spawn_passes_on_the_programs_exit_status(self):
+        r, _ = self.run_simctl("spawn", "device-a64-ph1", "log", "stream",
+                               x86sim_body="exit 7\n", check=False)
+        self.assertEqual(r.returncode, 7)
+
+    def test_spawn_streams_as_the_program_writes(self):
+        # `log stream` does not exit by itself: its lines must reach the
+        # caller's stdout while the shim still runs, not one buffered burst
+        # at the end (or nothing, when the capture is killed).
+        with tempfile.TemporaryDirectory() as tmp:
+            x86sim = Path(tmp) / "x86sim"
+            x86sim.write_text("#!/bin/sh\necho first-line\nsleep 30\necho last-line\n")
+            x86sim.chmod(0o755)
+            p = subprocess.Popen([str(XCRUN), "simctl", "spawn", "booted", "log", "stream"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 env={**os.environ, "X86SIM": str(x86sim)})
+            try:
+                p.stdout.flush()
+                fd = p.stdout.fileno()
+                import select
+                self.assertTrue(select.select([fd], [], [], 5)[0],
+                                "no streamed line within 5 s")
+                line = p.stdout.readline()
+                self.assertEqual(line.strip(), "first-line")
+                self.assertIsNone(p.poll(), "shim exited while the stream still runs")
+            finally:
+                p.terminate()
+                p.wait(timeout=5)
+
+    def test_spawn_keeps_program_flags_that_look_like_shim_flags(self):
+        # `-j` belongs to the list verbs' JSON output only; after `spawn` it
+        # is the program's own flag (log show --style json -j) and must reach
+        # the phone unchanged.
+        r, log = self.run_simctl("spawn", "booted", "log", "show", "-j")
+        self.assertIn("x86sim spawn booted log show -j", log)
+
+    def test_spawn_without_a_device_still_refuses(self):
+        r, _ = self.run_simctl("spawn", want_log=False, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not routed", r.stderr)
+
+    def test_logverbose_routes_to_x86sim(self):
+        r, log = self.run_simctl("logverbose", "device-a64-ph1", "enable")
+        self.assertIn("x86sim logverbose device-a64-ph1 enable", log)
+
+    def test_logverbose_without_a_device_routes_to_the_booted_one(self):
+        r, log = self.run_simctl("logverbose", "disable")
+        self.assertIn("x86sim logverbose disable", log)
