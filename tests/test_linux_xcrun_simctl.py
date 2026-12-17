@@ -100,7 +100,7 @@ class SimctlDeviceVerbs(unittest.TestCase):
             x86sim = Path(tmp) / "x86sim"
             x86sim.write_text("#!/bin/sh\nexit 0")
             x86sim.chmod(0o755)
-            r = subprocess.run([str(XCRUN), "simctl", "erase", "device-a64-ph1"],
+            r = subprocess.run([str(XCRUN), "simctl", "diagnose", "device-a64-ph1"],
                                capture_output=True, text=True,
                                env={**os.environ, "X86SIM": str(x86sim)})
             self.assertNotEqual(r.returncode, 0)
@@ -185,3 +185,128 @@ class SimctlLogVerbs(unittest.TestCase):
     def test_logverbose_without_a_device_routes_to_the_booted_one(self):
         r, log = self.run_simctl("logverbose", "disable")
         self.assertIn("x86sim logverbose disable", log)
+
+
+class SimctlEverydayVerbs(unittest.TestCase):
+    """The rest of simctl's device verbs route to x86sim: the app-lifecycle
+    set CI drivers call (uninstall, get_app_container, appinfo, push,
+    privacy, location, addmedia), the data verbs (install_app_data,
+    icloud_sync, getenv, upgrade), the reset verbs (erase, clone), and the
+    device-settings verbs whose device goes on x86sim's --phone flag
+    (ui, status_bar, keychain, pbcopy, pbpaste, openurl)."""
+
+    def run_simctl(self, *args, x86sim_body="", want_log=True, check=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log"
+            x86sim = Path(tmp) / "x86sim"
+            x86sim.write_text(f"#!/bin/sh\necho x86sim $* >> {log}\n{x86sim_body}")
+            x86sim.chmod(0o755)
+            r = subprocess.run([str(XCRUN), "simctl", *args], check=check,
+                               capture_output=True, text=True,
+                               env={**os.environ, "X86SIM": str(x86sim)})
+            return r, log.read_text() if want_log else ""
+
+    def test_device_first_verbs_route_to_x86sim(self):
+        # x86sim consumes a leading device name on these verbs; the shim
+        # passes its argv through unchanged.
+        for verb, rest in [
+            ("uninstall", ["com.example.app"]),
+            ("get_app_container", ["com.example.app", "data"]),
+            ("appinfo", ["com.example.app"]),
+            ("install_app_data", ["/stage/App.xcappdata"]),
+            ("icloud_sync", []),
+            ("getenv", ["SIMULATOR_UDID"]),
+            ("upgrade", ["iOS 27.2"]),
+            ("push", ["com.example.app", "/stage/payload.json"]),
+            ("privacy", ["grant", "photos", "com.example.app"]),
+            ("location", ["set", "59.33,18.06"]),
+            ("addmedia", ["/stage/shot.png"]),
+            ("erase", []),
+            ("clone", ["Copy of phone1"]),
+        ]:
+            with self.subTest(verb=verb):
+                r, log = self.run_simctl(verb, "booted", *rest)
+                want = " ".join(["x86sim", verb, "booted", *rest])
+                self.assertIn(want, log)
+
+    def test_phone_flag_verbs_route_the_device_on_dash_phone(self):
+        # x86sim's settings verbs take the device on --phone: a bare
+        # `x86sim pbcopy booted` would read "booted" as pasteboard text.
+        for verb, rest in [
+            ("ui", ["appearance", "dark"]),
+            ("status_bar", ["override", "--time", "9:41"]),
+            ("keychain", ["reset"]),
+            ("pbcopy", []),
+            ("pbpaste", []),
+            ("openurl", ["https://example.com/deep"]),
+        ]:
+            with self.subTest(verb=verb):
+                r, log = self.run_simctl(verb, "booted", *rest)
+                want = " ".join(["x86sim --phone booted", verb, *rest])
+                self.assertIn(want, log)
+
+    def test_pbcopy_feeds_stdin_not_the_device_name(self):
+        # `simctl pbcopy booted` copies stdin to the device pasteboard; the
+        # device must land on --phone or x86sim copies the word "booted".
+        r, log = self.run_simctl("pbcopy", "booted",
+                                 x86sim_body="cat > /dev/null\n")
+        self.assertIn("x86sim --phone booted pbcopy", log)
+        self.assertNotIn("x86sim pbcopy booted", log)
+
+    def test_io_record_video_routes_and_streams(self):
+        # recordVideo runs until Ctrl-C: like spawn it goes through exec so
+        # the signal reaches x86sim and it finalizes the file.
+        with tempfile.TemporaryDirectory() as tmp:
+            x86sim = Path(tmp) / "x86sim"
+            x86sim.write_text("#!/bin/sh\necho x86sim $* >> /dev/stderr\necho recording\nsleep 30\n")
+            x86sim.chmod(0o755)
+            log = Path(tmp) / "log"
+            p = subprocess.Popen([str(XCRUN), "simctl", "io", "booted",
+                                  "recordVideo", str(log / "clip.mov")],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True,
+                                 env={**os.environ, "X86SIM": str(x86sim)})
+            try:
+                import select
+                self.assertTrue(select.select([p.stdout.fileno()], [], [], 5)[0],
+                                "recordVideo produced no line within 5 s")
+                self.assertIn("recording", p.stdout.readline())
+                self.assertIsNone(p.poll(), "shim exited while the recording runs")
+            finally:
+                p.terminate()
+                p.wait(timeout=5)
+
+    def test_pbsync_routes_through_exec_until_stopped(self):
+        # pbsync holds the pasteboard in sync until Ctrl-C; it streams like
+        # spawn, not like a call that exits.
+        with tempfile.TemporaryDirectory() as tmp:
+            x86sim = Path(tmp) / "x86sim"
+            x86sim.write_text("#!/bin/sh\necho sync-started\nsleep 30\n")
+            x86sim.chmod(0o755)
+            p = subprocess.Popen([str(XCRUN), "simctl", "pbsync", "booted"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True,
+                                 env={**os.environ, "X86SIM": str(x86sim)})
+            try:
+                import select
+                self.assertTrue(select.select([p.stdout.fileno()], [], [], 5)[0],
+                                "pbsync produced no line within 5 s")
+                self.assertIn("sync-started", p.stdout.readline())
+                self.assertIsNone(p.poll(), "shim exited while pbsync runs")
+            finally:
+                p.terminate()
+                p.wait(timeout=5)
+
+    def test_verbs_without_a_device_still_refuse(self):
+        for verb in ["uninstall", "get_app_container", "appinfo", "push",
+                     "privacy", "location", "addmedia", "ui", "status_bar",
+                     "keychain", "pbcopy", "pbpaste", "openurl", "erase",
+                     "clone", "install_app_data", "getenv", "upgrade"]:
+            with self.subTest(verb=verb):
+                r, _ = self.run_simctl(verb, want_log=False, check=False)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("not routed", r.stderr)
+
+    def test_io_screenshot_still_routes(self):
+        r, log = self.run_simctl("io", "booted", "screenshot", "/tmp/s.png")
+        self.assertIn("x86sim io booted screenshot /tmp/s.png", log)

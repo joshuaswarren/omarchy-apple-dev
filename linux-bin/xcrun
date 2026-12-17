@@ -2,8 +2,11 @@
 """xcrun on Linux, next to linux-bin/xcodebuild: `xcrun simctl list [devices|runtimes] [-j]` lists x86Sim's phones as
 simulators (fastlane scan picks its destination from that list; the name is the phone's), `simctl boot / shutdown`
 of a listed phone are answered as done (xcodebuild test starts nothing: the phone must be running). Device-touch
-verbs — install/launch/terminate/listapps, io screenshot, spawn (so `simctl spawn booted log stream` reaches the
-phone's own `log`), logverbose — route to x86sim with their argv unchanged. And `xcrun xcresulttool` is Apple's own
+verbs — install/launch/terminate/listapps, uninstall, get_app_container, appinfo, install_app_data, icloud_sync,
+getenv, upgrade, push, privacy, location, addmedia, erase, clone, io screenshot/recordVideo, spawn (so `simctl
+spawn booted log stream` reaches the phone's own `log`), logverbose — route to x86sim with their argv unchanged;
+ui, status_bar, keychain, pbcopy/pbpaste/pbsync and openurl route the device on x86sim's --phone flag. And `xcrun
+xcresulttool` is Apple's own
 (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything else goes to the fork's xcrun stand-in
 (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
@@ -52,11 +55,22 @@ def simctl(args):
     # uses: fastlane snapshot and CI drivers call install/launch/terminate/
     # io screenshot/listapps against a booted phone. boot / shutdown stay
     # answered as done (xcodebuild test starts nothing on its own).
-    DEVICE_VERBS = ("install", "launch", "terminate", "listapps")
+    # These take the device first, the way x86sim parses it.
+    DEVICE_VERBS = ("install", "launch", "terminate", "listapps",
+                    "uninstall", "get_app_container", "appinfo",
+                    "install_app_data", "icloud_sync", "getenv", "upgrade",
+                    "push", "privacy", "location", "addmedia",
+                    "erase", "clone")
+    # x86sim's settings verbs (and openurl, a simtouch verb) take the device
+    # on its --phone flag, not as a leading name: `x86sim pbcopy booted`
+    # would read "booted" as the text to copy.
+    PHONE_VERBS = ("ui", "status_bar", "keychain", "pbcopy", "pbpaste",
+                   "openurl")
     # spawn is a stream, not a call: `spawn booted log stream` runs until it
     # is killed, so the caller must see each line as the phone writes it and
     # the signal must reach x86sim (its handlers stop the in-device process).
-    # exec puts the caller straight on x86sim's stdout/stderr and exit status.
+    # exec puts the caller straight on x86sim's stdout/stderr and exit
+    # status. pbsync and io recordVideo run until Ctrl-C the same way.
     STREAM_VERBS = ("spawn", "logverbose")
     if args and args[0] in STREAM_VERBS and len(args) >= 2:
         x = x86sim()
@@ -64,11 +78,29 @@ def simctl(args):
             sys.stderr.write(f"xcrun simctl {args[0]}: needs x86Sim (x86sim {args[0]} ...)\n")
             return 1
         os.execv(x, [x, args[0], *args[1:]])
-    if args and args[0] == "io" and len(args) >= 3 and args[2] == "screenshot":
+    if args and args[0] in PHONE_VERBS and len(args) >= 2:
+        x = x86sim()
+        if not x:
+            sys.stderr.write(f"xcrun simctl {args[0]}: needs x86Sim (x86sim {args[0]} ...)\n")
+            return 1
+        argv = [x, "--phone", args[1], args[0], *args[2:]]
+        r = subprocess.run(argv, capture_output=True, text=True)
+        sys.stdout.write(r.stdout)
+        sys.stderr.write(r.stderr)
+        return r.returncode
+    if args and args[0] == "pbsync" and len(args) >= 2:
+        x = x86sim()
+        if not x:
+            sys.stderr.write("xcrun simctl pbsync: needs x86Sim (x86sim pbsync ...)\n")
+            return 1
+        os.execv(x, [x, "--phone", args[1], "pbsync", *args[2:]])
+    if args and args[0] == "io" and len(args) >= 3 and args[2] in ("screenshot", "recordVideo"):
         x = x86sim()
         if not x:
             sys.stderr.write("xcrun simctl io: needs x86Sim (x86sim io ...)\n")
             return 1
+        if args[2] == "recordVideo":
+            os.execv(x, [x, "io", *args[1:]])
         rc = subprocess.run([x, "io", *args[1:]]).returncode
         return rc
     if args and args[0] in DEVICE_VERBS and len(args) >= 2:
