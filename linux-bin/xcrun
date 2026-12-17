@@ -6,13 +6,17 @@ of a listed phone are answered as done (xcodebuild test starts nothing: the phon
 verbs — install/launch/terminate/listapps, uninstall, get_app_container, appinfo, install_app_data, icloud_sync,
 getenv, upgrade, push, privacy, location, addmedia, erase, clone, io screenshot/recordVideo, spawn (so `simctl
 spawn booted log stream` reaches the phone's own `log`), logverbose — route to x86sim with their argv unchanged;
-ui, status_bar, keychain, pbcopy/pbpaste/pbsync and openurl route the device on x86sim's --phone flag. And `xcrun
+ui, status_bar, keychain, pbcopy/pbpaste/pbsync and openurl route the device on x86sim's --phone flag. `xcrun
+devicectl` drives a physical device through pymobiledevice3 (what device-run.sh uses): list devices, device
+install/uninstall app, device process launch and device info apps, with devicectl's -j/--json-output. And `xcrun
 xcresulttool` is Apple's own
 (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything else goes to the fork's xcrun stand-in
 (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
 import os
+import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -223,9 +227,176 @@ def simctl(args):
     return 0
 
 
+def pymobiledevice3():
+    """The pymobiledevice3 device-run.sh uses: $PYMOBILEDEVICE3, its venv, then PATH."""
+    for p in (os.environ.get("PYMOBILEDEVICE3"), os.path.expanduser("~/pymobile3-venv/bin/pymobiledevice3"),
+              shutil.which("pymobiledevice3")):
+        if p and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+# lockdown's DeviceClass as devicectl's hardwareProperties.platform
+DEVICECTL_PLATFORMS = {"iPhone": "iOS", "iPad": "iOS", "iPod": "iOS", "AppleTV": "tvOS", "Watch": "watchOS"}
+
+
+def devicectl_device(d):
+    """One `pymobiledevice3 usbmux list` entry (lockdown short_info) as a devicectl list-devices record."""
+    return {"identifier": d.get("Identifier"),
+            "deviceProperties": {"name": d.get("DeviceName"), "osVersionNumber": d.get("ProductVersion"),
+                                 "osBuildUpdate": d.get("BuildVersion")},
+            "hardwareProperties": {"udid": d.get("Identifier"), "productType": d.get("ProductType"),
+                                   "deviceType": d.get("DeviceClass"),
+                                   "platform": DEVICECTL_PLATFORMS.get(d.get("DeviceClass"), d.get("DeviceClass"))},
+            "connectionProperties": {"transportType": "wired" if d.get("ConnectionType") == "USB" else "localNetwork"}}
+
+
+def devicectl_app(bid, a):
+    """One `pymobiledevice3 apps list` record as a devicectl info-apps record."""
+    path = a.get("Path", "")
+    return {"bundleIdentifier": bid, "name": a.get("CFBundleDisplayName") or a.get("CFBundleName"),
+            "version": a.get("CFBundleShortVersionString"), "bundleVersion": a.get("CFBundleVersion"),
+            "url": "file://" + path.rstrip("/") + "/" if path else None}
+
+
+def bundle_id(app):
+    try:
+        with open(os.path.join(app, "Info.plist"), "rb") as f:
+            return plistlib.load(f).get("CFBundleIdentifier")
+    except (OSError, plistlib.InvalidFileException):
+        return None  # an .ipa, or no readable Info.plist: the install still runs
+
+
+# devicectl options that take a value -> where it is kept (None: accepted and ignored)
+DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variables": "env",
+                    "-j": "json", "--json-output": "json", "--timeout": None, "--log-output": None}
+DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
+
+
+def devicectl_options(tokens, passthrough):
+    """(options, positionals) of a verb, devicectl's own -j/-v/-q/--timeout included; --opt=value works.
+    With passthrough (process launch) every token after the app is the app's own argument, as on macOS."""
+    opts, pos, it = {}, [], iter(tokens)
+    for a in it:
+        name, eq, val = a.partition("=")
+        if (pos and passthrough) or not a.startswith("-"):
+            pos.append(a)
+        elif name in DEVICECTL_VALUED:
+            v = val if eq else next(it, None)
+            if DEVICECTL_VALUED[name]:
+                opts[DEVICECTL_VALUED[name]] = v
+        elif a not in DEVICECTL_IGNORED:
+            opts[a] = True
+    return opts, pos
+
+
+def pmd3_runner(pmd):
+    """Run a pymobiledevice3 command; its stdout, or RuntimeError with its last error line."""
+    def run(*cmd):
+        r = subprocess.run([pmd, *cmd], capture_output=True, text=True)
+        if r.returncode:
+            lines = [ln for ln in (r.stderr + r.stdout).splitlines() if ln.strip()]
+            raise RuntimeError(lines[-1] if lines else f"pymobiledevice3 {cmd[0]} exited {r.returncode}")
+        return r.stdout
+    return run
+
+
+def dc_list_devices(run, dev, opts, pos):
+    devices = [devicectl_device(d) for d in json.loads(run("usbmux", "list")) if isinstance(d, dict)]
+    for d in devices:
+        print(f"{d['deviceProperties']['name']}  {d['identifier']}  available (paired)  "
+              f"{d['hardwareProperties']['productType']}")
+    return {"devices": devices}
+
+
+def dc_install_app(run, dev, opts, pos):
+    run("apps", "install", pos[0], "--udid", dev)
+    print(f"App installed: {pos[0]}")
+    return {"installedApplications": [{"bundleID": bundle_id(pos[0])}]}
+
+
+def dc_uninstall_app(run, dev, opts, pos):
+    run("apps", "uninstall", pos[0], "--udid", dev)
+    print(f"App uninstalled: {pos[0]}")
+    return {}
+
+
+def dc_launch(run, dev, opts, pos):
+    # dvt launch kills a running instance by default; devicectl only does on --terminate-existing.
+    cmd = ["developer", "dvt", "launch", shlex.join(pos), "--udid", dev,
+           "--kill-existing" if opts.get("--terminate-existing") else "--no-kill-existing"]
+    cmd += ["--suspended"] if opts.get("--start-stopped") else []
+    for k, v in json.loads(opts.get("env") or "{}").items():
+        cmd += ["--env", f"{k}={v}"]
+    m = re.search(r"Process launched with pid (\d+)", run(*cmd))
+    print(f"Launched application with {pos[0]} bundle identifier.")
+    return {"process": {"processIdentifier": int(m.group(1)) if m else None}}
+
+
+def dc_info_apps(run, dev, opts, pos):
+    apps = [devicectl_app(b, a) for b, a in sorted(json.loads(run("apps", "list", "--udid", dev)).items())]
+    for a in apps:
+        print(f"{a['name'] or a['bundleIdentifier']}  {a['bundleIdentifier']}  {a['version'] or ''}")
+    return {"apps": apps}
+
+
+# verb -> (handler, what it needs after the options if anything, passes the app's own arguments through)
+DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
+                   ("device", "install", "app"): (dc_install_app, "the app", False),
+                   ("device", "uninstall", "app"): (dc_uninstall_app, "a bundle id", False),
+                   ("device", "process", "launch"): (dc_launch, "a bundle id", True),
+                   ("device", "info", "apps"): (dc_info_apps, None, False)}
+
+
+def devicectl_problem(verb, opts, pos, needs, pmd):
+    """Why this call cannot run, in devicectl's words, or None."""
+    if verb[0] == "device" and not opts.get("device"):
+        return f"devicectl {' '.join(verb)} needs --device <udid> (devicectl list devices prints it)"
+    if needs and not pos:
+        return f"devicectl {' '.join(verb)} needs {needs}"
+    if not pmd:
+        return "xcrun devicectl needs pymobiledevice3 (device-run.sh installs it in ~/pymobile3-venv)"
+    return None
+
+
+def devicectl_finish(json_out, args, result=None, error=None):
+    """Write devicectl's JSON (info.outcome, result or error) when asked; the exit status."""
+    if json_out:
+        doc = {"info": {"arguments": ["devicectl", *args], "jsonVersion": 2,
+                        "outcome": "failed" if error else "success"}}
+        doc.update({"error": {"userInfo": {"NSLocalizedDescription": {"string": error}}}} if error
+                   else {"result": result})
+        with open(json_out, "w") as f:
+            json.dump(doc, f, indent=2)
+    if error:
+        sys.stderr.write(f"ERROR: {error}\n")
+    return 1 if error else 0
+
+
+def devicectl(args):
+    """Xcode's devicectl for a physical device, routed to pymobiledevice3 (what device-run.sh drives)."""
+    verb = next((v for v in DEVICECTL_VERBS if tuple(args[:len(v)]) == v), None)
+    if not verb:
+        sys.stderr.write(f"xcrun devicectl {' '.join(args)}: not routed on Linux (device-run.sh drives the phone)\n")
+        return 1
+    handler, needs, passthrough = DEVICECTL_VERBS[verb]
+    opts, pos = devicectl_options(args[len(verb):], passthrough)
+    json_out = opts.get("json")
+    pmd = pymobiledevice3()
+    problem = devicectl_problem(verb, opts, pos, needs, pmd)
+    if problem:
+        return devicectl_finish(json_out, args, error=problem)
+    try:
+        return devicectl_finish(json_out, args, handler(pmd3_runner(pmd), opts.get("device"), opts, pos))
+    except (RuntimeError, ValueError) as e:
+        return devicectl_finish(json_out, args, error=str(e))
+
+
 def main(argv):
     if argv[:1] == ["simctl"]:
         return simctl(argv[1:])
+    if argv[:1] == ["devicectl"]:
+        return devicectl(argv[1:])
     if argv[:1] == ["xcresulttool"]:
         # Apple's own xcresulttool, from the user's Xcode.xip, run in a booted x86Sim device (x86sim xcresulttool)
         x = x86sim()
