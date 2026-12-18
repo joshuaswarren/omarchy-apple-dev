@@ -126,6 +126,11 @@ elif a[:2] in (["lockdown", "pair"], ["lockdown", "unpair"]):
     print(f"{a[1]}ed")
 elif a[:2] == ["springboard", "orientation"]:
     print("1")
+elif a[:3] == ["developer", "core-device", "list-directory"]:
+    tree = {".": ["sub", "file.txt"], "sub": ["inner.log"], "empty": []}
+    print(json.dumps(tree.get(a[4], [])))
+elif a[:3] == ["developer", "core-device", "stat"]:
+    print(json.dumps({"fileType": "directory" if a[4].endswith("sub") else "regular"}))
 elif a[:3] == ["developer", "core-device", "fetch-app-icon"]:
     with open(a[4], "wb") as f:
         f.write(b"png")
@@ -295,7 +300,8 @@ class Devicectl(unittest.TestCase):
         self.assertIn("--device", r.stderr)
 
     def test_unrouted_verbs_say_so(self):
-        r, calls, _ = self.run_devicectl("device", "info", "files", "--device", UDID, json_output=False)
+        r, calls, _ = self.run_devicectl("device", "info", "mountpoint", "--device", UDID,
+                                        json_output=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("not routed on Linux", r.stderr)
@@ -1395,6 +1401,79 @@ class DevicectlManage(Devicectl):
             self.assertNotEqual(r.returncode, 0, verb)
             self.assertEqual(calls, [], verb)
             self.assertIn("--device", r.stderr)
+
+
+class DevicectlInfoFiles(Devicectl):
+    def test_lists_the_domain_root_recursively_by_default(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "systemCrashLogs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [
+            ["developer", "core-device", "list-directory", "systemCrashLogs", ".", "--udid", UDID],
+            ["developer", "core-device", "stat", "systemCrashLogs", "sub", "--udid", UDID],
+            ["developer", "core-device", "list-directory", "systemCrashLogs", "sub", "--udid", UDID],
+            ["developer", "core-device", "stat", "systemCrashLogs", "sub/inner.log",
+             "--udid", UDID],
+            ["developer", "core-device", "stat", "systemCrashLogs", "file.txt", "--udid", UDID]])
+        self.assertEqual(doc["result"], {"files": ["sub", "sub/inner.log", "file.txt"]})
+
+    def test_no_recurse_lists_the_root_flat(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "systemCrashLogs", "--no-recurse")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "list-directory", "systemCrashLogs",
+                                  ".", "--udid", UDID]])
+        self.assertEqual(doc["result"], {"files": ["sub", "file.txt"]})
+
+    def test_subdirectory_starts_the_walk_below_the_root(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "systemCrashLogs", "--subdirectory", "sub", "--no-recurse")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "list-directory", "systemCrashLogs",
+                                  "sub", "--udid", UDID]])
+        self.assertEqual(doc["result"], {"files": ["sub/inner.log"]})
+
+    def test_search_filters_names_case_insensitively(self):
+        for flag in ("--search", "-s"):
+            r, calls, doc = self.run_devicectl(
+                "device", "info", "files", "-j", "{out}", "--device", UDID,
+                "--domain-type", "systemCrashLogs", "--no-recurse", flag, "FILE")
+            self.assertEqual(r.returncode, 0, flag + r.stderr)
+            self.assertEqual(doc["result"], {"files": ["file.txt"]}, flag)
+
+    def test_needs_a_domain_type_and_a_valid_one(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--domain-type", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "mobileData")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("not a file domain", r.stderr)
+
+    def test_container_domains_need_the_identifier(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "appDataContainer")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--domain-identifier", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "appDataContainer", "--domain-identifier", "com.example.app",
+            "--no-recurse")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "list-directory",
+                                  "appDataContainer", ".", "--udid", UDID,
+                                  "--identifier", "com.example.app"]])
 
 
 if __name__ == "__main__":
