@@ -17,10 +17,12 @@ XCRUN = Path(__file__).resolve().parent.parent / "linux-bin" / "xcrun"
 USBMUX_LIST = [
     {"Identifier": "00008140-0011223344556677", "DeviceClass": "iPhone", "DeviceName": "Josh's iPhone",
      "BuildVersion": "23C55", "ProductVersion": "27.2", "ProductType": "iPhone18,1",
-     "UniqueDeviceID": "00008140-0011223344556677", "ConnectionType": "USB"},
+     "UniqueDeviceID": "00008140-0011223344556677", "SerialNumber": "F2LXPHONE1",
+     "UniqueChipID": 700001, "ConnectionType": "USB"},
     {"Identifier": "00008112-8899AABBCCDDEEFF", "DeviceClass": "iPad", "DeviceName": "Studio iPad",
      "BuildVersion": "23C55", "ProductVersion": "27.2", "ProductType": "iPad16,3",
-     "UniqueDeviceID": "00008112-8899AABBCCDDEEFF", "ConnectionType": "Network"},
+     "UniqueDeviceID": "00008112-8899AABBCCDDEEFF", "SerialNumber": "DMPPAD0002",
+     "UniqueChipID": 700002, "ConnectionType": "Network"},
 ]
 
 # `pymobiledevice3 apps list`: installation_proxy's records, keyed by bundle id.
@@ -1924,6 +1926,38 @@ class DevicectlPairingsAndReset(Devicectl):
             "--no-auto-mount-ddis")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls, [["remote", "rsd-info", "--udid", UDID]])
+
+    def test_device_name_resolves_through_usbmux(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "lockState", "--device", "Josh's iPhone",
+            json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["usbmux", "list"],
+                                 ["developer", "core-device", "get-lockstate",
+                                  "--udid", UDID]])
+
+    def test_device_serial_and_ecid_resolve(self):
+        for want in ("F2LXPHONE1", "700001", "aae61"):  # serial, decimal ecid, hex ecid
+            r, calls, _ = self.run_devicectl(
+                "device", "reboot", "--device", want, json_output=False)
+            self.assertEqual(r.returncode, 0, want + r.stderr)
+            self.assertEqual(calls[0], ["usbmux", "list"], want)
+            self.assertEqual(calls[1][:2], ["diagnostics", "restart"], want)
+            self.assertIn(UDID, calls[1], want)
+
+    def test_device_udid_passes_without_a_lookup(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "lockState", "--device", UDID, json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "get-lockstate",
+                                  "--udid", UDID]])
+
+    def test_unmatched_device_name_fails_before_the_service(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "reboot", "--device", "Nobody's Phone", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [["usbmux", "list"]])
+        self.assertIn("no connected device matches", r.stderr)
 
 
 if __name__ == "__main__":

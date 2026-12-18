@@ -58,7 +58,10 @@ Apple's does. Apple's list-style FILTERING OPTIONS are honored where they have a
 dotted key path, while --filter (an NSPredicate) and --columns/--hide-default-columns/
 --hide-headers (Apple's table shape) are refused. -l/--log-output tees everything the run writes
 to stdout and stderr into its file, like Apple's. The file-transfer verbs refuse -u/--user,
---username and a true --remove-existing-content — none has a service route. And
+--username and a true --remove-existing-content — none has a service route. --device accepts a
+UDID or anything `usbmux list` names — identifier, serial, ECID (decimal or hex), connection/dns
+address or device name, all case-insensitive; no match or an ambiguous match errors before the
+service call, like Apple's. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import datetime
@@ -569,8 +572,7 @@ def dc_info_details(run, dev, opts, pos):
     """`device info details`: the phone's own report. The device is found by its identifier, its udid
     or its name (Apple matches a name exactly)."""
     devices = [d for d in json.loads(run("usbmux", "list")) if isinstance(d, dict)]
-    d = next((x for x in devices
-              if dev in (x.get("Identifier"), x.get("UniqueDeviceID"), x.get("DeviceName"))), None)
+    d = next((x for x in devices if dc_device_matches(x, dev)), None)
     if not d:
         raise RuntimeError(f"The specified device was not found. (Name: {dev})")
     rec = devicectl_device(d)
@@ -1369,11 +1371,43 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "info", "ddiServices"): (dc_info_ddi_services, None, False)}
 
 
+UDID_SHAPE = re.compile(r"([0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9a-fA-F]{24,40})$")
+
+
+def dc_device_matches(d, want):
+    """A usbmux record a `--device` string names: exact on identifier, udid, serial, ECID
+    (decimal or hex), connection or dns address; case-insensitive everywhere."""
+    chip = d.get("UniqueChipID")
+    keys = (d.get("Identifier"), d.get("UniqueDeviceID"), d.get("SerialNumber"),
+            d.get("ConnectionAddress"), d.get("NetworkAddress"), d.get("DNSName"),
+            d.get("DeviceName"), str(chip) if chip else "",
+            format(chip, "x") if isinstance(chip, int) else "")
+    return any(want.lower() == (k or "").lower() for k in keys)
+
+
+def dc_resolve_device(run, want):
+    """--device takes a uuid, ecid, serial number, udid, name or dns name like Apple's.
+    A UDID passes through; anything else resolves against `usbmux list`. Zero matches
+    and ambiguous matches are both devicectl-style errors."""
+    if not want or UDID_SHAPE.search(want):
+        return want
+    rows = [d for d in json.loads(run("usbmux", "list")) if isinstance(d, dict)]
+    hits = [d for d in rows if dc_device_matches(d, want)]
+    if not hits:
+        raise RuntimeError(f"devicectl: no connected device matches --device {want} "
+                           "(devicectl list devices shows them)")
+    if len(hits) > 1:
+        who = ", ".join(d.get("DeviceName") or d.get("Identifier") or "?" for d in hits)
+        raise RuntimeError(f"devicectl: --device {want} matches {len(hits)} devices "
+                           f"({who}); give a UDID")
+    return hits[0].get("Identifier")
+
+
 def devicectl_problem(verb, opts, pos, needs, pmd):
     """Why this call cannot run, in devicectl's words, or None."""
     local = verb == ("device", "profile", "validate")
     if not local and verb[0] != "list" and not opts.get("device"):
-        return f"devicectl {' '.join(verb)} needs --device <udid> (devicectl list devices prints it)"
+        return f"devicectl {' '.join(verb)} needs --device <uuid|ecid|serial|udid|name>"
     if needs and not pos:
         return f"devicectl {' '.join(verb)} needs {needs}"
     if not local and not pmd:
@@ -1445,15 +1479,21 @@ def devicectl(args):
         problem = devicectl_problem(verb, opts, pos, needs, pmd)
         if problem:
             return devicectl_finish(json_out, args, error=problem)
+        run = pmd3_runner(pmd)
+        dev = opts.get("device")
+        if dev and verb[0] != "list" and verb not in (("device", "profile", "validate"),
+                                                    ("device", "info", "details")):
+            # info details fetches the record itself; it resolves names in the handler.
+            dev = dc_resolve_device(run, dev)
         if json_out in JSON_STDOUT:
             # Apple's contract: human-readable output moves to stderr when the JSON is on stdout.
             real, sys.stdout = sys.stdout, sys.stderr
             try:
-                result = handler(pmd3_runner(pmd), opts.get("device"), opts, pos)
+                result = handler(run, dev, opts, pos)
             finally:
                 sys.stdout = real
             return devicectl_finish(json_out, args, result)
-        return devicectl_finish(json_out, args, handler(pmd3_runner(pmd), opts.get("device"), opts, pos))
+        return devicectl_finish(json_out, args, handler(run, dev, opts, pos))
     except (RuntimeError, ValueError, KeyError, TypeError, OSError) as e:
         return devicectl_finish(json_out, args, error=str(e))
     finally:
