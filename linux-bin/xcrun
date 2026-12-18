@@ -23,9 +23,11 @@ repeatable --name, and observe is bounded by --session-timeout, default 300s, wh
 --timeout like Apple's), and device profile install/list/remove (the misagent service carries
 .mobileprovision, MobileConfig carries .mobileconfig — type auto-detected like Apple's, --type forces;
 --no-replace-existing is refused since install-over-identifier always replaces), device info lockState
-(the CoreDevice getlockstate feature, passed through), and device reboot (the diagnostics service;
+(the CoreDevice getlockstate feature, passed through), device reboot (the diagnostics service;
 --wait-for-device is pmd3's --reconnect, --style userspace is refused — the service restarts fully),
-with devicectl's -j/--json-output. And
+and device pasteboard copy/paste (the CoreDevice pasteboard service is text-only: copy takes stdin
+or one --file, --type is refused off the text UTIs; paste writes the device's text to stdout and,
+like Apple's, refuses -j -), with devicectl's -j/--json-output. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
@@ -338,7 +340,8 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--source": "source", "--destination": "destination",
                     "--domain-type": "domain_type", "--domain-identifier": "domain_id",
                     "--name": "names", "--session-timeout": "session_timeout", "--type": "type",
-                    "--style": "style",
+                    "--style": "style", "--file": "files", "--device-pasteboard": "device_pasteboard",
+                    "--item": "item",
                     "--username": None, "-t": "timeout", "--timeout": "timeout", "--log-output": None}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
@@ -354,8 +357,8 @@ def devicectl_options(tokens, passthrough):
         elif name in DEVICECTL_VALUED:
             v = val if eq else next(it, None)
             key = DEVICECTL_VALUED[name]
-            if key == "names":
-                opts.setdefault("names", []).append(v)
+            if key in ("names", "files"):
+                opts.setdefault(key, []).append(v)
             elif key:
                 opts[key] = v
         elif name not in DEVICECTL_IGNORED:
@@ -367,9 +370,10 @@ def pmd3_runner(pmd):
     """Run a pymobiledevice3 command; its stdout, or RuntimeError with its last error line.
     With timeout= the child is killed after that many seconds and its partial stdout returned —
     that is an answer, not a failure, for `notification observe` bounded by --session-timeout."""
-    def run(*cmd, timeout=None):
+    def run(*cmd, timeout=None, input=None):
         try:
-            r = subprocess.run([pmd, *cmd], capture_output=True, text=True, timeout=timeout)
+            r = subprocess.run([pmd, *cmd], capture_output=True, text=True, timeout=timeout,
+                               input=input)
         except subprocess.TimeoutExpired as e:
             return (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         if r.returncode:
@@ -795,6 +799,59 @@ def dc_reboot(run, dev, opts, pos):
     return {}
 
 
+TEXT_UTIS = ("public.utf8-plain-text", "public.plain-text", "public.text")
+
+
+def dc_pasteboard_copy(run, dev, opts, pos):
+    """`device pasteboard copy`: stdin or --file text onto the device pasteboard via the CoreDevice
+    pasteboard service. The service writes UTF-8 text items only, so non-text --type is refused and
+    so is more than one --file (each would be a separate pasteboard item; the service writes one)."""
+    t = opts.get("type")
+    if t is not None and t not in TEXT_UTIS:
+        raise RuntimeError(f"devicectl device pasteboard copy: --type {t} is not supported "
+                           "(the pasteboard service writes UTF-8 text items only)")
+    files = opts.get("files") or []
+    if len(files) > 1:
+        raise RuntimeError("devicectl device pasteboard copy takes at most one --file "
+                           "(each file is a separate item; the service writes a single item)")
+    if files:
+        try:
+            with open(files[0], encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            raise RuntimeError(f"devicectl device pasteboard copy: cannot read {files[0]} "
+                               f"as UTF-8 text ({e})")
+    else:
+        text = sys.stdin.read()
+    pb = opts.get("device_pasteboard")
+    # The text goes over stdin, never argv: a leading "-" would parse as an option and a
+    # NUL would blow up subprocess, while the service reads stdin when no argument is given.
+    run("developer", "core-device", "copy", "--udid", dev,
+        *(["--pasteboard", pb] if pb else []), input=text)
+    print("Copied text to the device pasteboard.")
+    return {"pasteboardItems": [{"uti": "public.utf8-plain-text"}]}
+
+
+def dc_pasteboard_paste(run, dev, opts, pos):
+    """`device pasteboard paste`: the device pasteboard's text to stdout. Apple refuses -j - here
+    (the pasteboard payload IS stdout) and so do we. --item and non-text --type cannot be honored:
+    the service answers text (or a whole snapshot, whose item shape is not specified)."""
+    if opts.get("json") == "-":
+        raise RuntimeError("devicectl device pasteboard paste: --json-output - is not supported "
+                           "for this verb (the pasteboard payload is stdout itself)")
+    t = opts.get("type")
+    if t is not None and t not in TEXT_UTIS:
+        raise RuntimeError(f"devicectl device pasteboard paste: --type {t} is not supported "
+                           "(the service answers text)")
+    if opts.get("item") is not None:
+        raise RuntimeError("devicectl device pasteboard paste: --item is not supported "
+                           "(the service answers the pasteboard's text, not indexed items)")
+    pb = opts.get("device_pasteboard")
+    out = run("developer", "core-device", "paste", "--udid", dev, *(["--pasteboard", pb] if pb else []))
+    sys.stdout.write(out)
+    return {}
+
+
 DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "install", "app"): (dc_install_app, "the app", False),
                    ("device", "uninstall", "app"): (dc_uninstall_app, "a bundle id", False),
@@ -817,7 +874,9 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "notification", "observe"): (dc_notification_observe, None, False),
                    ("device", "profile", "install"): (dc_profile_install, "a profile path", False),
                    ("device", "profile", "list"): (dc_profile_list, None, False),
-                   ("device", "profile", "remove"): (dc_profile_remove, "a profile identifier", False)}
+                   ("device", "profile", "remove"): (dc_profile_remove, "a profile identifier", False),
+                   ("device", "pasteboard", "copy"): (dc_pasteboard_copy, None, False),
+                   ("device", "pasteboard", "paste"): (dc_pasteboard_paste, None, False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
