@@ -448,9 +448,17 @@ def dc_filter_rows(opts, rows):
                     return None
                 cur = cur.get(part)
             return cur
-        rows = (sorted(rows, key=lambda r: (at(r) is None, str(at(r)).lower()))
+        def k(v):
+            # Numbers compare as numbers — a text sort puts pid 10 before 9;
+            # strings case-fold; None sorts last.
+            if v is None:
+                return (2, 0)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return (0, v)
+            return (1, str(v).lower())
+        rows = (sorted(rows, key=lambda r: k(at(r)))
                 if all(isinstance(r, dict) for r in rows)
-                else sorted(rows, key=lambda r: str(r).lower()))
+                else sorted(rows, key=k))
     return rows
 
 

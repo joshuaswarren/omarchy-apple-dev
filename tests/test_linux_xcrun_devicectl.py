@@ -159,7 +159,7 @@ PROCS_LIST = [
 
 class Devicectl(unittest.TestCase):
     def run_devicectl(self, *args, fail=False, silent_fail=False, json_output=True, dev_mode="true",
-                      dev_mode_fail=False, running_polls=0, stdin_text=None):
+                      dev_mode_fail=False, running_polls=0, stdin_text=None, procs=None):
         with tempfile.TemporaryDirectory() as tmp:
             pmd3 = Path(tmp) / "pymobiledevice3"
             pmd3.write_text(FAKE)
@@ -168,7 +168,8 @@ class Devicectl(unittest.TestCase):
             out = Path(tmp) / "out.json"
             env = {**os.environ, "PYMOBILEDEVICE3": str(pmd3), "FAKE_PMD3_LOG": str(log),
                    "FAKE_USBMUX": json.dumps(USBMUX_LIST), "FAKE_APPS": json.dumps(APPS_LIST),
-                   "FAKE_PROCS": json.dumps(PROCS_LIST), "FAKE_DEV_MODE": dev_mode,
+                   "FAKE_PROCS": json.dumps(procs if procs is not None else PROCS_LIST),
+                   "FAKE_DEV_MODE": dev_mode,
                    "FAKE_RUNNING_POLLS": str(running_polls)}
             if fail:
                 env["FAKE_PMD3_FAIL"] = "1"
@@ -1455,6 +1456,21 @@ class DevicectlFiltering(Devicectl):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([d["deviceProperties"]["name"] for d in doc["result"]["devices"]],
                          ["Josh's iPhone", "Studio iPad"])
+
+    def test_sort_by_compares_numbers_as_numbers(self):
+        # w71 CHANGES on #259: a text sort puts pid 10 before 9; numbers compare
+        # as numbers and a missing key sorts last.
+        procs = [{"pid": 9, "name": "nine", "isApplication": False},
+                 {"pid": 100, "name": "hundred", "isApplication": False},
+                 {"pid": 10, "name": "ten", "isApplication": False},
+                 {"pid": 2, "name": "two", "isApplication": False},
+                 {"name": "no-pid", "isApplication": False}]
+        r, calls, doc = self.run_devicectl("device", "info", "processes", "-j", "{out}",
+                                         "--device", UDID, "--sort-by", "processIdentifier",
+                                         procs=procs)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([p["name"] for p in doc["result"]["runningProcesses"]],
+                         ["two", "nine", "ten", "hundred", "no-pid"])
 
     def test_sort_by_on_files_sorts_names(self):
         r, calls, doc = self.run_devicectl(
