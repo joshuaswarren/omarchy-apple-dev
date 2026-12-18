@@ -35,7 +35,10 @@ service route and stay unrouted), device info displays and device info authListi
 service's answers, passed through), and device info appIcon (the icon service: --app-bundle-id plus
 a required .png --destination, --width/--height/--scale pass through, and Apple's false-by-default
 --allow-placeholder is inverted onto the service's allow-by-default via --no-placeholder; --app-path
-has no route and is refused), with devicectl's -j/--json-output. And
+has no route and is refused), and device simulate location list/coordinate/clear (the devicecontrol
+location service lists the scenarios; coordinate and clear drive the DVT simulate-location service,
+the iOS <17 channel — newer devices fail at the service; route and scenario have no equivalent and
+stay unrouted), with devicectl's -j/--json-output. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
@@ -358,6 +361,7 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--app-bundle-id": "app_bundle_id", "--app-path": "app_path",
                     "--allow-placeholder": "allow_placeholder",
                     "--width": "width", "--height": "height", "--scale": "scale",
+                    "--latitude": "latitude", "--longitude": "longitude",
                     "--username": None, "-t": "timeout", "--timeout": "timeout", "--log-output": None}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
@@ -984,6 +988,40 @@ def dc_info_app_icon(run, dev, opts, pos):
     return {"iconPath": out}
 
 
+def dc_simulate_location_list(run, dev, opts, pos):
+    """`device simulate location list`: the devicecontrol location service's built-in
+    simulation scenarios, passed through."""
+    out = run("developer", "core-device", "location", "available-scenarios", "--udid", dev)
+    sys.stdout.write(out)
+    return {"locationScenarios": json.loads(out or "{}")}
+
+
+def dc_simulate_location_coordinate(run, dev, opts, pos):
+    """`device simulate location coordinate`: a fixed simulated location via the DVT
+    simulate-location service (the iOS <17 channel — newer devices fail at the service)."""
+    lat, lng = opts.get("latitude"), opts.get("longitude")
+    if lat is None or lng is None:
+        raise RuntimeError("devicectl device simulate location coordinate needs "
+                           "--latitude <deg> and --longitude <deg>")
+    for name, v in (("--latitude", lat), ("--longitude", lng)):
+        try:
+            float(v)
+        except ValueError:
+            raise RuntimeError(f"devicectl device simulate location coordinate: {name} must be "
+                               f"a number, not {v}")
+    run("developer", "simulate-location", "set", lat, lng, "--udid", dev)
+    print(f"Simulated location set to {lat}, {lng}.")
+    return {"location": {"latitude": float(lat), "longitude": float(lng)}}
+
+
+def dc_simulate_location_clear(run, dev, opts, pos):
+    """`device simulate location clear`: stop simulation and resume real GPS through the same
+    DVT service as coordinate."""
+    run("developer", "simulate-location", "clear", "--udid", dev)
+    print("Cleared the simulated location.")
+    return {}
+
+
 def dc_orientation_rotate(run, dev, opts, pos):
     """`device orientation rotate`: a 90-degree step left (CCW) or right (CW) through the
     devicecontrol orientation feature; the service's reply carries the resulting orientation."""
@@ -1030,7 +1068,13 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                                                          "a rotation direction (left or right)", False),
                    ("device", "info", "displays"): (dc_info_displays, None, False),
                    ("device", "info", "authListing"): (dc_info_auth_listing, None, False),
-                   ("device", "info", "appIcon"): (dc_info_app_icon, None, False)}
+                   ("device", "info", "appIcon"): (dc_info_app_icon, None, False),
+                   ("device", "simulate", "location", "list"): (dc_simulate_location_list,
+                                                                None, False),
+                   ("device", "simulate", "location", "coordinate"): (dc_simulate_location_coordinate,
+                                                                      None, False),
+                   ("device", "simulate", "location", "clear"): (dc_simulate_location_clear,
+                                                                 None, False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):

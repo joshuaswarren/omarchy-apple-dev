@@ -118,6 +118,10 @@ elif a[:3] == ["developer", "core-device", "get-display-info"]:
     print(json.dumps([{"uniqueId": "disp1", "localizedName": "Built-in"}]))
 elif a[:3] == ["developer", "core-device", "get-auth-listing-identifiers"]:
     print(json.dumps({"ECID": 123, "SerialNumber": "X1"}))
+elif a[:4] == ["developer", "core-device", "location", "available-scenarios"]:
+    print(json.dumps({"scenarios": [{"name": "freeway-drive"}]}))
+elif a[:2] == ["developer", "simulate-location"]:
+    print(f"location {a[2]}")
 elif a[:3] == ["developer", "core-device", "fetch-app-icon"]:
     with open(a[4], "wb") as f:
         f.write(b"png")
@@ -155,7 +159,8 @@ class Devicectl(unittest.TestCase):
             if dev_mode_fail:
                 env["FAKE_DEV_MODE_FAIL"] = "1"
             # The verb, then --json-output: after a launch's app it would be the app's own argument.
-            n = 2 if args[:1] == ("list",) else 3
+            n = 4 if args[:3] == ("device", "simulate", "location") else (
+                2 if args[:1] == ("list",) else 3)
             args = [a.replace("{out}", str(out)) for a in args]
             argv = [str(XCRUN), "devicectl", *args[:n], *(["--json-output", str(out)] if json_output else []),
                     *args[n:]]
@@ -1342,6 +1347,57 @@ class DevicectlInfoServices(Devicectl):
                 "--allow-placeholder", "false")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("--no-placeholder", calls[0])
+
+
+class DevicectlSimulateLocation(Devicectl):
+    def test_list_passes_the_scenarios_through(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "simulate", "location", "list", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "location", "available-scenarios",
+                                  "--udid", UDID]])
+        self.assertEqual(doc["result"], {"locationScenarios":
+                                         {"scenarios": [{"name": "freeway-drive"}]}})
+
+    def test_coordinate_sets_a_fixed_location(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "simulate", "location", "coordinate", "-j", "{out}", "--device", UDID,
+            "--latitude", "37.7749", "--longitude", "-122.4194")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "simulate-location", "set", "37.7749",
+                                  "-122.4194", "--udid", UDID]])
+        self.assertEqual(doc["result"], {"location": {"latitude": 37.7749,
+                                                      "longitude": -122.4194}})
+
+    def test_coordinate_needs_both_angles_and_numeric_ones(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "coordinate", "-j", "{out}", "--device", UDID,
+            "--latitude", "37.7749")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--longitude", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "coordinate", "-j", "{out}", "--device", UDID,
+            "--latitude", "north", "--longitude", "west")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--latitude", r.stderr)
+
+    def test_clear_routes_to_the_simulate_location_service(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "clear", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "simulate-location", "clear", "--udid", UDID]])
+
+    def test_route_and_scenario_stay_unrouted(self):
+        for sub in ("route", "scenario"):
+            r, calls, _ = self.run_devicectl(
+                "device", "simulate", "location", sub, "-j", "{out}", "--device", UDID,
+                json_output=False)
+            self.assertNotEqual(r.returncode, 0, sub)
+            self.assertEqual(calls, [], sub)
+            self.assertIn("not routed on Linux", r.stderr)
 
 
 if __name__ == "__main__":
