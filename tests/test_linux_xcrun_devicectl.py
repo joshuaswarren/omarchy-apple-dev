@@ -122,6 +122,8 @@ elif a[:4] == ["developer", "core-device", "location", "available-scenarios"]:
     print(json.dumps({"scenarios": [{"name": "freeway-drive"}]}))
 elif a[:2] == ["developer", "simulate-location"]:
     print(f"location {a[2]}")
+elif a[:2] in (["lockdown", "pair"], ["lockdown", "unpair"]):
+    print(f"{a[1]}ed")
 elif a[:3] == ["developer", "core-device", "fetch-app-icon"]:
     with open(a[4], "wb") as f:
         f.write(b"png")
@@ -160,7 +162,7 @@ class Devicectl(unittest.TestCase):
                 env["FAKE_DEV_MODE_FAIL"] = "1"
             # The verb, then --json-output: after a launch's app it would be the app's own argument.
             n = 4 if args[:3] == ("device", "simulate", "location") else (
-                2 if args[:1] == ("list",) else 3)
+                2 if args[0] in ("list", "manage") else 3)
             args = [a.replace("{out}", str(out)) for a in args]
             argv = [str(XCRUN), "devicectl", *args[:n], *(["--json-output", str(out)] if json_output else []),
                     *args[n:]]
@@ -1362,6 +1364,29 @@ class DevicectlSimulateLocation(Devicectl):
             self.assertNotEqual(r.returncode, 0, sub)
             self.assertEqual(calls, [], sub)
             self.assertIn("not routed on Linux", r.stderr)
+
+
+class DevicectlManage(Devicectl):
+    def test_pair_routes_to_lockdown_pair(self):
+        r, calls, _ = self.run_devicectl(
+            "manage", "pair", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["lockdown", "pair", "--udid", UDID]])
+        self.assertIn("Paired", r.stdout)
+
+    def test_unpair_routes_to_lockdown_unpair(self):
+        r, calls, _ = self.run_devicectl(
+            "manage", "unpair", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["lockdown", "unpair", "--udid", UDID]])
+        self.assertIn("Unpaired", r.stdout)
+
+    def test_manage_verbs_need_the_device_too(self):
+        for verb in ("pair", "unpair"):
+            r, calls, _ = self.run_devicectl("manage", verb, "-j", "{out}")
+            self.assertNotEqual(r.returncode, 0, verb)
+            self.assertEqual(calls, [], verb)
+            self.assertIn("--device", r.stderr)
 
 
 if __name__ == "__main__":

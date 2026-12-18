@@ -38,7 +38,8 @@ a required .png --destination, --width/--height/--scale pass through, and Apple'
 has no route and is refused), and device simulate location list/coordinate/clear (the devicecontrol
 location service lists the scenarios; coordinate and clear drive the DVT simulate-location service,
 the iOS <17 channel — newer devices fail at the service; route and scenario have no equivalent and
-stay unrouted), with devicectl's -j/--json-output. And
+stay unrouted), and manage pair/unpair (the lockdown pairing service — the device asks Trust This
+Computer), with devicectl's -j/--json-output. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
@@ -996,6 +997,21 @@ def dc_simulate_location_clear(run, dev, opts, pos):
     return {}
 
 
+def dc_manage_pair(run, dev, opts, pos):
+    """`manage pair`: pair this computer with the device over lockdown — the device asks
+    Trust This Computer, as Apple's pair does."""
+    run("lockdown", "pair", "--udid", dev)
+    print("Paired.")
+    return {}
+
+
+def dc_manage_unpair(run, dev, opts, pos):
+    """`manage unpair`: remove this host's pairing and its local record."""
+    run("lockdown", "unpair", "--udid", dev)
+    print("Unpaired.")
+    return {}
+
+
 def dc_orientation_rotate(run, dev, opts, pos):
     """`device orientation rotate`: a 90-degree step left (CCW) or right (CW) through the
     devicecontrol orientation feature; the service's reply carries the resulting orientation."""
@@ -1048,12 +1064,14 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "simulate", "location", "coordinate"): (dc_simulate_location_coordinate,
                                                                       None, False),
                    ("device", "simulate", "location", "clear"): (dc_simulate_location_clear,
-                                                                 None, False)}
+                                                                 None, False),
+                   ("manage", "pair"): (dc_manage_pair, None, False),
+                   ("manage", "unpair"): (dc_manage_unpair, None, False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
     """Why this call cannot run, in devicectl's words, or None."""
-    if verb[0] == "device" and not opts.get("device"):
+    if verb[0] != "list" and not opts.get("device"):
         return f"devicectl {' '.join(verb)} needs --device <udid> (devicectl list devices prints it)"
     if needs and not pos:
         return f"devicectl {' '.join(verb)} needs {needs}"
