@@ -1429,6 +1429,46 @@ class DevicectlRename(Devicectl):
             self.assertIn("--name", r.stderr, argv)
 
 
+class DevicectlJsonStdout(Devicectl):
+    def test_dash_j_writes_the_doc_to_stdout_and_moves_human_output(self):
+        r, calls, _ = self.run_devicectl("device", "info", "lockState", "--device", UDID,
+                                       "-j", "-", json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        doc = json.loads(r.stdout[r.stdout.find("{"):])
+        self.assertEqual(doc["info"]["outcome"], "success")
+        self.assertIn("lockState", doc["result"])
+        self.assertIn("unlocked", r.stderr)  # the human-readable line moved off stdout
+
+    def test_dev_stdout_and_dev_fd1_also_select_stdout(self):
+        for sel in ("/dev/stdout", "/dev/fd/1"):
+            r, calls, _ = self.run_devicectl("device", "info", "lockState", "--device", UDID,
+                                           "-j", sel, json_output=False)
+            self.assertEqual(r.returncode, 0, sel + r.stderr)
+            self.assertEqual(json.loads(r.stdout[r.stdout.find("{"):])["info"]["outcome"],
+                             "success", sel)
+
+    def test_no_literal_dash_file_is_written(self):
+        self.run_devicectl("device", "info", "lockState", "--device", UDID, "-j", "-",
+                           json_output=False)
+        self.assertFalse(os.path.exists("-"))
+
+    def test_an_error_still_writes_the_doc_to_stdout(self):
+        r, calls, _ = self.run_devicectl("device", "info", "lockState", "-j", "-",
+                                       json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        doc = json.loads(r.stdout[r.stdout.find("{"):])
+        self.assertEqual(doc["info"]["outcome"], "failed")
+        self.assertIn("--device", r.stderr)
+
+    def test_paste_still_refuses_stdout_json(self):
+        for sel in ("-", "/dev/stdout"):
+            r, calls, _ = self.run_devicectl("device", "pasteboard", "paste", "--device", UDID,
+                                             "-j", sel, json_output=False)
+            self.assertNotEqual(r.returncode, 0, sel)
+            self.assertEqual(calls, [], sel)
+            self.assertIn("--json-output", r.stderr, sel)
+
+
 @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
 class DevicectlProfileValidate(Devicectl):
     def _profiles(self, tmp):

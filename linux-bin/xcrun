@@ -45,7 +45,9 @@ Apple domain enum, recursing by default — each entry's fileType comes from a s
 location service lists the scenarios; coordinate and clear drive the DVT simulate-location service,
 the iOS <17 channel — newer devices fail at the service; route and scenario have no equivalent and
 stay unrouted), and manage pair/unpair (the lockdown pairing service — the device asks Trust This
-Computer) and device rename (the lockdown DeviceName value), with devicectl's -j/--json-output. And
+Computer) and device rename (the lockdown DeviceName value), with devicectl's -j/--json-output —
+'-', '/dev/stdout' and '/dev/fd/1' put the document on stdout and move human output to stderr, as
+Apple's does. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import datetime
@@ -941,8 +943,8 @@ def dc_pasteboard_paste(run, dev, opts, pos):
     """`device pasteboard paste`: the device pasteboard's text to stdout. Apple refuses -j - here
     (the pasteboard payload IS stdout) and so do we. --item and non-text --type cannot be honored:
     the service answers text (or a whole snapshot, whose item shape is not specified)."""
-    if opts.get("json") == "-":
-        raise RuntimeError("devicectl device pasteboard paste: --json-output - is not supported "
+    if opts.get("json") in JSON_STDOUT:
+        raise RuntimeError("devicectl device pasteboard paste: --json-output to stdout is not supported "
                            "for this verb (the pasteboard payload is stdout itself)")
     t = opts.get("type")
     if t is not None and t not in TEXT_UTIS:
@@ -1244,19 +1246,27 @@ def devicectl_problem(verb, opts, pos, needs, pmd):
     return None
 
 
+JSON_STDOUT = ("-", "/dev/stdout", "/dev/fd/1")
+
+
 def devicectl_finish(json_out, args, result=None, error=None):
-    """Write devicectl's JSON (info.outcome, result or error) when asked; the exit status."""
+    """Write devicectl's JSON (info.outcome, result or error) when asked; the exit status.
+    Like Apple's, '-', '/dev/stdout' and '/dev/fd/1' put the document on stdout itself."""
     if json_out:
         doc = {"info": {"arguments": ["devicectl", *args], "jsonVersion": 2,
                         "outcome": "failed" if error else "success"}}
         doc.update({"error": {"userInfo": {"NSLocalizedDescription": {"string": error}}}} if error
                    else {"result": result})
-        try:
-            with open(json_out, "w") as f:
-                json.dump(doc, f, indent=2)
-        except OSError as e:
-            sys.stderr.write(f"ERROR: cannot write --json-output {json_out}: {e.strerror or e}\n")
-            return 1
+        if json_out in JSON_STDOUT:
+            json.dump(doc, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+        else:
+            try:
+                with open(json_out, "w") as f:
+                    json.dump(doc, f, indent=2)
+            except OSError as e:
+                sys.stderr.write(f"ERROR: cannot write --json-output {json_out}: {e.strerror or e}\n")
+                return 1
     if error:
         sys.stderr.write(f"ERROR: {error}\n")
     return 1 if error else 0
@@ -1276,6 +1286,14 @@ def devicectl(args):
     if problem:
         return devicectl_finish(json_out, args, error=problem)
     try:
+        if json_out in JSON_STDOUT:
+            # Apple's contract: human-readable output moves to stderr when the JSON is on stdout.
+            real, sys.stdout = sys.stdout, sys.stderr
+            try:
+                result = handler(pmd3_runner(pmd), opts.get("device"), opts, pos)
+            finally:
+                sys.stdout = real
+            return devicectl_finish(json_out, args, result)
         return devicectl_finish(json_out, args, handler(pmd3_runner(pmd), opts.get("device"), opts, pos))
     except (RuntimeError, ValueError, KeyError, TypeError, OSError) as e:
         return devicectl_finish(json_out, args, error=str(e))
