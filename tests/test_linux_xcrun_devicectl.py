@@ -96,6 +96,11 @@ elif a[:2] in (["provision", "remove"], ["profile", "remove"]):
     print(f"removed {a[2]}")
 elif a[:2] in (["provision", "install"], ["profile", "install"]):
     print(f"installed {a[2]}")
+elif a[:3] == ["developer", "core-device", "get-lockstate"]:
+    print('{"lockState": "unlocked"}')
+elif a[:2] == ["diagnostics", "restart"]:
+    if "--reconnect" in a:
+        print(f"Device Reconnected ({a[a.index('--udid') + 1]}).")
 """
 
 # `pymobiledevice3 developer dvt proclist`: the instrumented runningProcesses records.
@@ -942,6 +947,46 @@ class DevicectlProfile(Devicectl):
         self.assertIn("--force-removal", r.stderr)
         self.assertEqual(doc["result"]["removedProfiles"],
                          [{"identifier": "com.example.vpn", "type": "configuration"}])
+
+
+class DevicectlDeviceState(Devicectl):
+    def test_lockstate_routes_to_core_device_and_passes_the_answer_through(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "lockState", "-j", "{out}", "--device", UDID, json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "get-lockstate", "--udid", UDID]])
+        self.assertEqual(doc["result"]["lockState"], {"lockState": "unlocked"})
+        self.assertIn("unlocked", r.stdout)
+
+    def test_reboot_routes_to_diagnostics_restart(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "reboot", "-j", "{out}", "--device", UDID, json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["diagnostics", "restart", "--udid", UDID]])
+        self.assertIn("Rebooted device", r.stdout)
+
+    def test_reboot_wait_for_device_maps_to_reconnect(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "reboot", "-j", "{out}", "--device", UDID, "--wait-for-device",
+            json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["diagnostics", "restart", "--udid", UDID, "--reconnect"]])
+        self.assertIn("Device Reconnected", r.stdout)
+
+    def test_reboot_accepts_style_full(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "reboot", "-j", "{out}", "--device", UDID, "--style", "full",
+            json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["diagnostics", "restart", "--udid", UDID]])
+
+    def test_reboot_refuses_style_userspace(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "reboot", "-j", "{out}", "--device", UDID, "--style", "userspace",
+            json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--style", r.stderr)
 
 
 if __name__ == "__main__":

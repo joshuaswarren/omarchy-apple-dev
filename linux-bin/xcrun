@@ -22,8 +22,10 @@ service offers no equivalent), device notification post/observe (the device's no
 repeatable --name, and observe is bounded by --session-timeout, default 300s, which must be less than
 --timeout like Apple's), and device profile install/list/remove (the misagent service carries
 .mobileprovision, MobileConfig carries .mobileconfig — type auto-detected like Apple's, --type forces;
---no-replace-existing is refused since install-over-identifier always replaces), with devicectl's
--j/--json-output. And
+--no-replace-existing is refused since install-over-identifier always replaces), device info lockState
+(the CoreDevice getlockstate feature, passed through), and device reboot (the diagnostics service;
+--wait-for-device is pmd3's --reconnect, --style userspace is refused — the service restarts fully),
+with devicectl's -j/--json-output. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
@@ -336,6 +338,7 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--source": "source", "--destination": "destination",
                     "--domain-type": "domain_type", "--domain-identifier": "domain_id",
                     "--name": "names", "--session-timeout": "session_timeout", "--type": "type",
+                    "--style": "style",
                     "--username": None, "-t": "timeout", "--timeout": "timeout", "--log-output": None}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
@@ -770,6 +773,28 @@ def dc_profile_remove(run, dev, opts, pos):
     return {"removedProfiles": removed}
 
 
+def dc_info_lockstate(run, dev, opts, pos):
+    """`device info lockState`: the CoreDevice device-info feature's answer, passed through as-is
+    (the service's own JSON keys carry the locked state)."""
+    state = json.loads(run("developer", "core-device", "get-lockstate", "--udid", dev) or "{}")
+    print(json.dumps(state))
+    return {"lockState": state}
+
+
+def dc_reboot(run, dev, opts, pos):
+    """`device reboot`: the diagnostics service restarts the device. --wait-for-device is pmd3's
+    --reconnect; --style userspace has no service equivalent and is refused (Apple defaults full)."""
+    style = opts.get("style") or "full"
+    if style != "full":
+        raise RuntimeError(f"devicectl device reboot: --style {style} is not supported "
+                           "(the diagnostics service restarts fully only)")
+    cmd = ["diagnostics", "restart", "--udid", dev]
+    cmd += ["--reconnect"] if opts.get("--wait-for-device") else []
+    run(*cmd)
+    print(f"Device Reconnected ({dev})." if opts.get("--wait-for-device") else "Rebooted device.")
+    return {}
+
+
 DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "install", "app"): (dc_install_app, "the app", False),
                    ("device", "uninstall", "app"): (dc_uninstall_app, "a bundle id", False),
@@ -782,6 +807,8 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "info", "apps"): (dc_info_apps, None, False),
                    ("device", "info", "processes"): (dc_info_processes, None, False),
                    ("device", "info", "details"): (dc_info_details, None, False),
+                   ("device", "info", "lockState"): (dc_info_lockstate, None, False),
+                   ("device", "reboot"): (dc_reboot, None, False),
                    ("device", "capture", "screenshot"): (dc_capture_screenshot, None, False),
                    ("device", "copy", "to"): (dc_copy("to"), None, False),
                    ("device", "copy", "from"): (dc_copy("from"), None, False),
