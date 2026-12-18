@@ -38,14 +38,17 @@ Compose resources) through `ios-kmp.init.gradle`, and writes
 `<module>/build/omarchy-kmp/ios_arm64/<Name>.framework` (`--out` elsewhere),
 with `compose-resources/` next to it when the project has some, and
 `<Name>.xcframework` with `--xcframework`. `--target ios_simulator_arm64`
-links for the simulator (xcframework slice `ios-arm64-simulator`). The first run takes the iOS runtime of the macOS
+links for the arm64 simulator (xcframework slice `ios-arm64-simulator`), and
+`--target ios_x64` links for the x86_64 simulator (declared as `iosX64()` in
+Gradle; xcframework slice `ios-x86_64-simulator`). The first run takes the iOS runtime of the macOS
 Kotlin/Native distribution from Maven Central (about 300 MB, kept in
 `~/.cache/omarchy-apple-dev/kmp`) and, on x86_64, LLVM and libffi for the host
 from the JetBrains server the compiler uses (about 580 MB extracted, in the same
 cache; each archive checked against a SHA-256 pinned in the script, for
 Kotlin/Native 2.3 and 2.4, or against `KMP_X64_SUMS`, a SHA256SUMS file you
 trust, for another version: an archive with no digest is not fetched); the link
-itself takes a few minutes.
+itself takes a few minutes. An existing cache without `ios_x64` downloads the
+archive once more the first time `ios_x64` is requested.
 
 - The build is optimized and has no debug info: the Linux LLVM asserts on the
   debug info of Apple targets.
