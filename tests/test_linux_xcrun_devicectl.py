@@ -50,6 +50,11 @@ elif a[:3] == ["developer", "dvt", "launch"]:
     print("Process launched with pid 4321")
 elif a[:3] == ["developer", "dvt", "proclist"]:
     print(os.environ["FAKE_PROCS"])
+elif a[:2] == ["amfi", "developer-mode-status"]:
+    if os.environ.get("FAKE_DEV_MODE_FAIL"):
+        sys.stderr.write("ERROR: Developer Mode is not available on this device\\n")
+        sys.exit(1)
+    print(os.environ["FAKE_DEV_MODE"])
 """
 
 # `pymobiledevice3 developer dvt proclist`: the instrumented runningProcesses records.
@@ -62,7 +67,8 @@ PROCS_LIST = [
 
 
 class Devicectl(unittest.TestCase):
-    def run_devicectl(self, *args, fail=False, silent_fail=False, json_output=True):
+    def run_devicectl(self, *args, fail=False, silent_fail=False, json_output=True, dev_mode="true",
+                      dev_mode_fail=False):
         with tempfile.TemporaryDirectory() as tmp:
             pmd3 = Path(tmp) / "pymobiledevice3"
             pmd3.write_text(FAKE)
@@ -71,11 +77,13 @@ class Devicectl(unittest.TestCase):
             out = Path(tmp) / "out.json"
             env = {**os.environ, "PYMOBILEDEVICE3": str(pmd3), "FAKE_PMD3_LOG": str(log),
                    "FAKE_USBMUX": json.dumps(USBMUX_LIST), "FAKE_APPS": json.dumps(APPS_LIST),
-                   "FAKE_PROCS": json.dumps(PROCS_LIST)}
+                   "FAKE_PROCS": json.dumps(PROCS_LIST), "FAKE_DEV_MODE": dev_mode}
             if fail:
                 env["FAKE_PMD3_FAIL"] = "1"
             if silent_fail:
                 env["FAKE_PMD3_SILENT_FAIL"] = "1"
+            if dev_mode_fail:
+                env["FAKE_DEV_MODE_FAIL"] = "1"
             # The verb, then --json-output: after a launch's app it would be the app's own argument.
             n = 2 if args[:1] == ("list",) else 3
             args = [a.replace("{out}", str(out)) for a in args]
@@ -345,6 +353,59 @@ class DevicectlCopy(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("--destination", r.stderr)
+
+
+class DevicectlInfoDetails(unittest.TestCase):
+    """`device info details`: the phone's own report in Apple's three property groups, with the
+    Developer Mode the phone's amfi service answers."""
+
+    def setUp(self):
+        self._d = Devicectl()
+
+    def run_devicectl(self, *args, **kw):
+        return self._d.run_devicectl(*args, **kw)
+
+    def test_details_reports_the_device_and_its_developer_mode(self):
+        r, calls, doc = self.run_devicectl("device", "info", "details", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["usbmux", "list"], ["amfi", "developer-mode-status", "--udid", UDID]])
+        res = doc["result"]
+        self.assertEqual(res["identifier"], UDID)
+        self.assertEqual(res["hardwareProperties"]["udid"], UDID)
+        self.assertEqual(res["hardwareProperties"]["productType"], "iPhone18,1")
+        self.assertEqual(res["hardwareProperties"]["deviceType"], "iPhone")
+        self.assertEqual(res["hardwareProperties"]["platform"], "iOS")
+        self.assertEqual(res["deviceProperties"]["osVersionNumber"], "27.2")
+        self.assertEqual(res["deviceProperties"]["osBuildUpdate"], "23C55")
+        self.assertEqual(res["deviceProperties"]["developerModeStatus"], "enabled")
+        self.assertEqual(res["connectionProperties"]["transportType"], "wired")
+        self.assertIn("Current device information:", r.stdout)
+        self.assertIn("developerModeStatus: enabled", r.stdout)
+        self.assertIn("osVersionNumber: 27.2", r.stdout)
+
+    def test_details_finds_the_device_by_its_name(self):
+        r, calls, doc = self.run_devicectl("device", "info", "details", "--device", "Josh's iPhone")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["usbmux", "list"], ["amfi", "developer-mode-status", "--udid", UDID]])
+        self.assertEqual(doc["result"]["identifier"], UDID)
+
+    def test_details_says_disabled_when_developer_mode_is_off(self):
+        r, _, doc = self.run_devicectl("device", "info", "details", "--device", UDID, dev_mode="false")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(doc["result"]["deviceProperties"]["developerModeStatus"], "disabled")
+
+    def test_details_says_unknown_when_the_phone_cannot_answer(self):
+        r, calls, doc = self.run_devicectl("device", "info", "details", "--device", UDID, dev_mode_fail=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(doc["result"]["deviceProperties"]["developerModeStatus"], "unknown")
+
+    def test_details_refuses_a_device_it_cannot_find(self):
+        r, calls, doc = self.run_devicectl("device", "info", "details", "--device", "00008030-nope")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [["usbmux", "list"]])
+        self.assertEqual(doc["info"]["outcome"], "failed")
+        self.assertIn("The specified device was not found",
+                      doc["error"]["userInfo"]["NSLocalizedDescription"]["string"])
 
 
 if __name__ == "__main__":

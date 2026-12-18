@@ -11,12 +11,11 @@ and `delete` translate to `x86sim device create --model --ios` / `device delete`
 identifiers mapped; `create` prints the new folder, the udid `list devices` reports). `rename` has no x86sim
 verb and stays refused. `xcrun devicectl` drives a physical device through pymobiledevice3 (what device-run.sh
 uses): list devices, device install/uninstall app, device process launch, device process terminate, device info
-apps, device info processes, and device copy to/from (appDataContainer; `mobileData` is a Linux-only name for
-the AFC media root — Apple's domain list is temporary/appDataContainer/appGroupDataContainer/systemCrashLogs),
-with devicectl's -j/--json-output. And `xcrun
-xcresulttool` is Apple's own
-(x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything else goes to the fork's xcrun stand-in
-(flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
+apps, device info processes, device info details, and device copy to/from (appDataContainer; `mobileData` is a
+Linux-only name for the AFC media root — Apple's domain list is temporary/appDataContainer/appGroupDataContainer/
+systemCrashLogs), with devicectl's -j/--json-output. And `xcrun xcresulttool` is Apple's own (x86sim xcresulttool:
+from Xcode.xip, run in a booted phone); everything else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK
+paths, clang, ld, lipo, ...)."""
 import json
 import os
 import plistlib
@@ -289,14 +288,17 @@ DEVICECTL_PLATFORMS = {"iPhone": "iOS", "iPad": "iOS", "iPod": "iOS", "AppleTV":
 
 
 def devicectl_device(d):
-    """One `pymobiledevice3 usbmux list` entry (lockdown short_info) as a devicectl list-devices record."""
+    """One `pymobiledevice3 usbmux list` entry (lockdown short_info) as a devicectl list-devices record.
+    The identifier is the phone's udid here: lockdown knows no CoreDevice uuid (Apple's own identifier
+    is one, and its udid is a second, different id)."""
     return {"identifier": d.get("Identifier"),
             "deviceProperties": {"name": d.get("DeviceName"), "osVersionNumber": d.get("ProductVersion"),
                                  "osBuildUpdate": d.get("BuildVersion")},
             "hardwareProperties": {"udid": d.get("Identifier"), "productType": d.get("ProductType"),
-                                   "deviceType": d.get("DeviceClass"),
+                                   "deviceType": d.get("DeviceClass"), "reality": "physical",
                                    "platform": DEVICECTL_PLATFORMS.get(d.get("DeviceClass"), d.get("DeviceClass"))},
-            "connectionProperties": {"transportType": "wired" if d.get("ConnectionType") == "USB" else "localNetwork"}}
+            "connectionProperties": {"transportType": "wired" if d.get("ConnectionType") == "USB" else "localNetwork",
+                                     "pairingState": "paired", "tunnelState": "disconnected"}}
 
 
 def devicectl_app(bid, a):
@@ -403,6 +405,41 @@ def devicectl_process(p):
             "startDate": str(p["startDate"]) if p.get("startDate") else None}
 
 
+def developer_mode(run, udid):
+    """The phone's Developer Mode, as Apple's devicectl reports it: the amfi service answers it.
+    A phone that cannot answer it (an older iOS, no developer services) is 'unknown', not a failed call."""
+    try:
+        out = run("amfi", "developer-mode-status", "--udid", udid).strip().lower()
+    except RuntimeError:
+        return "unknown"
+    return {"true": "enabled", "false": "disabled"}.get(out, "unknown")
+
+
+def print_device_details(rec):
+    """Apple's devicectl prints the device's details as a tree: the identifier, then the three groups."""
+    print("Current device information:")
+    print(f"▿ identifier: {rec['identifier']}")
+    for group in ("hardwareProperties", "deviceProperties", "connectionProperties"):
+        print(f"▿ {group}:")
+        for k, v in sorted(rec[group].items()):
+            if v is not None:
+                print(f"    • {k}: {v}")
+
+
+def dc_info_details(run, dev, opts, pos):
+    """`device info details`: the phone's own report. The device is found by its identifier, its udid
+    or its name (Apple matches a name exactly)."""
+    devices = [d for d in json.loads(run("usbmux", "list")) if isinstance(d, dict)]
+    d = next((x for x in devices
+              if dev in (x.get("Identifier"), x.get("UniqueDeviceID"), x.get("DeviceName"))), None)
+    if not d:
+        raise RuntimeError(f"The specified device was not found. (Name: {dev})")
+    rec = devicectl_device(d)
+    rec["deviceProperties"]["developerModeStatus"] = developer_mode(run, rec["hardwareProperties"]["udid"])
+    print_device_details(rec)
+    return rec
+
+
 def dc_info_processes(run, dev, opts, pos):
     procs = [devicectl_process(p) for p in json.loads(run("developer", "dvt", "proclist", "--udid", dev))
              if isinstance(p, dict)]
@@ -469,6 +506,7 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "process", "terminate"): (dc_process_terminate, None, False),
                    ("device", "info", "apps"): (dc_info_apps, None, False),
                    ("device", "info", "processes"): (dc_info_processes, None, False),
+                   ("device", "info", "details"): (dc_info_details, None, False),
                    ("device", "copy", "to"): (dc_copy("to"), None, False),
                    ("device", "copy", "from"): (dc_copy("from"), None, False)}
 
