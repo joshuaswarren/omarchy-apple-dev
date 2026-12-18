@@ -46,6 +46,13 @@ if os.environ.get("FAKE_PMD3_FAIL"):
 if os.environ.get("FAKE_PMD3_SILENT_FAIL"):
     sys.exit(3)
 a = sys.argv[1:]
+_s = float(os.environ.get("FAKE_PMD3_SLEEP", "0") or 0)
+if _s and os.environ.get("FAKE_PMD3_SLEEP_MATCH", "") in a:
+    # Emit a parseable partial answer, then hang until the caller's timeout kills us —
+    # the -t deadline must fail the command, not hand this to the handler.
+    print('{"partial": true}', flush=True)
+    import time
+    time.sleep(_s)
 if a[:2] == ["usbmux", "list"]:
     print(os.environ["FAKE_USBMUX"])
 elif a[:2] == ["apps", "list"]:
@@ -174,7 +181,8 @@ PROCS_LIST = [
 
 class Devicectl(unittest.TestCase):
     def run_devicectl(self, *args, fail=False, silent_fail=False, json_output=True, dev_mode="true",
-                      dev_mode_fail=False, running_polls=0, stdin_text=None, procs=None):
+                      dev_mode_fail=False, running_polls=0, stdin_text=None, procs=None,
+                      sleep=0, sleep_match=""):
         with tempfile.TemporaryDirectory() as tmp:
             pmd3 = Path(tmp) / "pymobiledevice3"
             pmd3.write_text(FAKE)
@@ -192,6 +200,9 @@ class Devicectl(unittest.TestCase):
                 env["FAKE_PMD3_SILENT_FAIL"] = "1"
             if dev_mode_fail:
                 env["FAKE_DEV_MODE_FAIL"] = "1"
+            if sleep:
+                env["FAKE_PMD3_SLEEP"] = str(sleep)
+                env["FAKE_PMD3_SLEEP_MATCH"] = sleep_match
             # The verb, then --json-output: after a launch's app it would be the app's own argument.
             n = 4 if args[:3] == ("device", "simulate", "location") else (
                 2 if args[0] in ("list", "manage") else 3)
@@ -1989,6 +2000,16 @@ class DevicectlGlobalSurface(Devicectl):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("timed out", r.stderr)
+
+    def test_a_call_outlasting_the_budget_fails_the_command(self):
+        # The fake prints a parseable partial answer for "install", then hangs: the call
+        # is killed at the -t deadline and the command must fail, not exit 0 on that output.
+        r, calls, doc = self.run_devicectl(
+            "device", "install", "app", "/tmp/x.app", "--device", UDID, "-t", "0.4",
+            sleep=10, sleep_match="install", json_output=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("timed out", r.stderr)
+        self.assertEqual(doc["info"]["outcome"], "failed")
 
     def test_timeout_needs_a_number(self):
         r, calls, _ = self.run_devicectl(

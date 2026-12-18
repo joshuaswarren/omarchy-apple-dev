@@ -426,14 +426,17 @@ def devicectl_options(tokens, passthrough):
 
 def pmd3_runner(pmd):
     """Run a pymobiledevice3 command; its stdout, or RuntimeError with its last error line.
-    With timeout= the child is killed after that many seconds and its partial stdout returned —
-    that is an answer, not a failure, for `notification observe` bounded by --session-timeout."""
-    def run(*cmd, timeout=None, input=None):
+    With timeout= the child is killed after that many seconds. With partial=True its partial
+    stdout is returned — an answer, not a failure, only for `notification observe` bounded by
+    --session-timeout; every other call propagates TimeoutExpired (a cut call is a failure)."""
+    def run(*cmd, timeout=None, input=None, partial=False):
         try:
             r = subprocess.run([pmd, *cmd], capture_output=True, text=True, timeout=timeout,
                                input=input)
         except subprocess.TimeoutExpired as e:
-            return (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            if partial:
+                return (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            raise
         if r.returncode:
             lines = [ln for ln in (r.stderr + r.stdout).splitlines() if ln.strip()]
             raise RuntimeError(lines[-1] if lines else f"pymobiledevice3 {cmd[0]} exited {r.returncode}")
@@ -823,7 +826,8 @@ def dc_notification_observe(run, dev, opts, pos):
             raise RuntimeError(f"devicectl device notification observe: --session-timeout "
                                f"({session_timeout:g}) must be less than --timeout ({timeout:g})")
         session_timeout = min(session_timeout, timeout)
-    out = run("notification", "observe", *names, "--udid", dev, timeout=session_timeout)
+    out = run("notification", "observe", *names, "--udid", dev, timeout=session_timeout,
+              partial=True)
     for line in out.splitlines():
         if line.strip():
             print(line)
@@ -1521,12 +1525,15 @@ def devicectl(args):
                 raise RuntimeError(f"devicectl needs a numeric --timeout, not {t}")
             base_run = run
 
-            def run(*cmd, timeout=None, input=None):
+            def run(*cmd, timeout=None, input=None, partial=False):
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise RuntimeError(f"devicectl: command timed out after {t}s")
-                return base_run(*cmd, timeout=min(timeout, left) if timeout is not None else left,
-                                input=input)
+                try:
+                    return base_run(*cmd, timeout=min(timeout, left) if timeout is not None else left,
+                                    input=input, partial=partial)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f"devicectl: command timed out after {t}s")
 
         dev = opts.get("device")
         if dev and verb[0] != "list" and verb not in (("device", "profile", "validate"),
