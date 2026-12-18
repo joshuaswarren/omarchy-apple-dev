@@ -3,6 +3,7 @@
 import json
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,13 @@ elif a[:2] == ["amfi", "developer-mode-status"]:
 elif a[:4] == ["developer", "core-device", "screen-capture", "screenshot"]:
     with open(a[4], "wb") as f:
         f.write(b"\\x89PNG\\r\\n\\x1a\\nFAKE")
+elif a[:3] == ["developer", "core-device", "sysdiagnose"]:
+    out = a[3]
+    if os.path.isdir(out):
+        out = os.path.join(out, "sysdiagnose_2026.12.18_04-00-00_fake.tar.gz")
+    with open(out, "wb") as f:
+        f.write(b"FAKESYSDIAGNOSE")
+    print(f"sysdiagnose written to {out}")
 """
 
 # `pymobiledevice3 developer dvt proclist`: the instrumented runningProcesses records.
@@ -636,6 +644,74 @@ class DevicectlCaptureScreenshot(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("--display-unique-id", r.stderr)
+
+
+class DevicectlSysdiagnose(unittest.TestCase):
+    """`device sysdiagnose`: the device's diagnostic archive through the same CoreDevice sysdiagnose
+    service devicectl drives, here pymobiledevice3's `developer core-device sysdiagnose`."""
+
+    def setUp(self):
+        self._d = Devicectl()
+
+    def run_devicectl(self, *args, **kw):
+        return self._d.run_devicectl(*args, **kw)
+
+    def test_sysdiagnose_routes_to_the_core_device_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = os.path.join(tmp, "sysdiagnose.tar.gz")
+            r, calls, doc = self.run_devicectl(
+                "device", "sysdiagnose", "-j", "{out}", "--device", UDID, "--destination", dst,
+                json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "sysdiagnose", dst, "--udid", UDID]])
+        self.assertEqual(doc["info"]["outcome"], "success")
+        self.assertEqual(doc["result"]["sysdiagnosePath"], dst)
+        self.assertIn(f"Gathered sysdiagnose to {dst}.", r.stdout)
+
+    def test_a_missing_destination_uses_a_unique_temporary_directory(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "sysdiagnose", "-j", "{out}", "--device", UDID, json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        dst = doc["result"]["sysdiagnosePath"]
+        self.assertTrue(os.path.isdir(dst), dst)
+        self.assertTrue(os.path.basename(dst).startswith("devicectl-sysdiagnose-"), dst)
+        self.assertEqual(calls[0][3], dst)
+        self.assertTrue(os.path.exists(os.path.join(dst, "sysdiagnose_2026.12.18_04-00-00_fake.tar.gz")))
+        shutil.rmtree(dst)
+
+    def test_gather_full_logs_is_refused_not_silently_dropped(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "sysdiagnose", "-j", "{out}", "--device", UDID, "--gather-full-logs",
+            json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--gather-full-logs", r.stderr)
+        self.assertEqual(doc["info"]["outcome"], "failed")
+
+    def test_dry_run_only_is_refused_not_silently_dropped(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "sysdiagnose", "-j", "{out}", "--device", UDID, "--dry-run-only",
+            json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--dry-run-only", r.stderr)
+        self.assertEqual(doc["info"]["outcome"], "failed")
+
+    def test_json_output_to_stdout_is_refused_like_apples(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "sysdiagnose", "-j", "-", "--device", UDID, json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--json-output -", r.stderr)
+        Path("-").unlink(missing_ok=True)  # devicectl_finish writes the error doc to a literal `-`
+
+    def test_a_device_error_reaches_the_json(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "sysdiagnose", "-j", "{out}", "--device", UDID, fail=True, json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(doc["info"]["outcome"], "failed")
+        self.assertIn("Device is not connected",
+                      doc["error"]["userInfo"]["NSLocalizedDescription"]["string"])
 
 
 if __name__ == "__main__":

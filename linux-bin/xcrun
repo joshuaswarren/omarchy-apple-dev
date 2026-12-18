@@ -12,10 +12,13 @@ identifiers mapped; `create` prints the new folder, the udid `list devices` repo
 verb and stays refused. `xcrun devicectl` drives a physical device through pymobiledevice3 (what device-run.sh
 uses): list devices, device install/uninstall app, device process launch, device process terminate, device
 process signal/suspend/resume, device process awaitTermination, device info
-apps, device info processes, device info details, device capture screenshot, and device copy to/from
+apps, device info processes, device info details, device capture screenshot, device copy to/from
 (appDataContainer, plus systemCrashLogs for copy from via `crash pull`; `mobileData` is a Linux-only
 name for the AFC media root — Apple's domain list is
-temporary/appDataContainer/appGroupDataContainer/systemCrashLogs), with devicectl's -j/--json-output. And
+temporary/appDataContainer/appGroupDataContainer/systemCrashLogs), and device sysdiagnose
+(the CoreDevice sysdiagnose service gathers the archive and downloads it; a missing --destination lands in a
+unique temporary directory like Apple's, and --gather-full-logs/--dry-run-only/-j - stay refused because the
+service offers no equivalent), with devicectl's -j/--json-output. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
@@ -26,6 +29,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -605,6 +609,24 @@ def dc_copy(direction):
     return handler
 
 
+def dc_sysdiagnose(run, dev, opts, pos):
+    """`device sysdiagnose`: the device's own diagnostic archive through the CoreDevice sysdiagnose
+    service devicectl itself drives. Apple places the archive in a unique temporary directory when
+    --destination is missing; --gather-full-logs and --dry-run-only have no service equivalent and stay
+    refused rather than silently ignored, and Apple refuses -j - for this verb outright."""
+    if opts.get("json") in ("-", "/dev/stdout", "/dev/fd/1"):
+        raise RuntimeError("devicectl device sysdiagnose: --json-output - is not supported "
+                           "(Apple refuses it for this command; pass --json-output <path>)")
+    for flag in ("--gather-full-logs", "--dry-run-only"):
+        if opts.get(flag):
+            raise RuntimeError(f"devicectl device sysdiagnose: {flag} is not routed on Linux "
+                               "(the CoreDevice sysdiagnose service gathers the standard archive)")
+    out = opts.get("destination") or tempfile.mkdtemp(prefix="devicectl-sysdiagnose-")
+    run("developer", "core-device", "sysdiagnose", out, "--udid", dev)
+    print(f"Gathered sysdiagnose to {out}.")
+    return {"sysdiagnosePath": out}
+
+
 # verb -> (handler, what it needs after the options if anything, passes the app's own arguments through)
 DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "install", "app"): (dc_install_app, "the app", False),
@@ -620,7 +642,8 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "info", "details"): (dc_info_details, None, False),
                    ("device", "capture", "screenshot"): (dc_capture_screenshot, None, False),
                    ("device", "copy", "to"): (dc_copy("to"), None, False),
-                   ("device", "copy", "from"): (dc_copy("from"), None, False)}
+                   ("device", "copy", "from"): (dc_copy("from"), None, False),
+                   ("device", "sysdiagnose"): (dc_sysdiagnose, None, False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
