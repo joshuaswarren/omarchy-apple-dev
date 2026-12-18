@@ -11,11 +11,11 @@ and `delete` translate to `x86sim device create --model --ios` / `device delete`
 identifiers mapped; `create` prints the new folder, the udid `list devices` reports). `rename` has no x86sim
 verb and stays refused. `xcrun devicectl` drives a physical device through pymobiledevice3 (what device-run.sh
 uses): list devices, device install/uninstall app, device process launch, device process terminate, device info
-apps, device info processes, device info details, and device copy to/from (appDataContainer; `mobileData` is a
-Linux-only name for the AFC media root — Apple's domain list is temporary/appDataContainer/appGroupDataContainer/
-systemCrashLogs), with devicectl's -j/--json-output. And `xcrun xcresulttool` is Apple's own (x86sim xcresulttool:
-from Xcode.xip, run in a booted phone); everything else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK
-paths, clang, ld, lipo, ...)."""
+apps, device info processes, device info details, device capture screenshot, and device copy to/from
+(appDataContainer; `mobileData` is a Linux-only name for the AFC media root — Apple's domain list is
+temporary/appDataContainer/appGroupDataContainer/systemCrashLogs), with devicectl's -j/--json-output. And
+`xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
+else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
 import os
 import plistlib
@@ -464,6 +464,27 @@ def dc_process_terminate(run, dev, opts, pos):
     return {"terminated": {"processIdentifier": pid}}
 
 
+def dc_capture_screenshot(run, dev, opts, pos):
+    """`device capture screenshot`: the phone's screen as a PNG, through the CoreDevice screen-capture
+    service devicectl itself drives. Apple refuses a destination whose extension is not .png instead of
+    coercing it, and captures the primary display: another one is refused here, not silently ignored."""
+    out = opts.get("destination")
+    if not out:
+        raise RuntimeError("devicectl device capture screenshot needs --destination <file.png>")
+    if not out.endswith(".png"):
+        raise RuntimeError(f"devicectl device capture screenshot: --destination {out} is not a .png file "
+                           "(devicectl refuses the wrong extension, it does not coerce it)")
+    if opts.get("--display-unique-id"):
+        raise RuntimeError("devicectl device capture screenshot: --display-unique-id is not routed on Linux "
+                           "(the phone's primary display is captured)")
+    where = os.path.dirname(out) or "."
+    if not os.path.isdir(where):
+        raise RuntimeError(f"devicectl device capture screenshot: the directory {where} does not exist")
+    run("developer", "core-device", "screen-capture", "screenshot", out, "--udid", dev)
+    print(f"Captured screenshot to {out}.")
+    return {}
+
+
 def dc_copy(direction):
     """`device copy to|from`: appDataContainer goes through house_arrest (apps push/pull),
     mobileData — a Linux-only extension, not a devicectl domain — through afc's
@@ -507,6 +528,7 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "info", "apps"): (dc_info_apps, None, False),
                    ("device", "info", "processes"): (dc_info_processes, None, False),
                    ("device", "info", "details"): (dc_info_details, None, False),
+                   ("device", "capture", "screenshot"): (dc_capture_screenshot, None, False),
                    ("device", "copy", "to"): (dc_copy("to"), None, False),
                    ("device", "copy", "from"): (dc_copy("from"), None, False)}
 

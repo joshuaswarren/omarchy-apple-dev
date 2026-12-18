@@ -55,6 +55,9 @@ elif a[:2] == ["amfi", "developer-mode-status"]:
         sys.stderr.write("ERROR: Developer Mode is not available on this device\\n")
         sys.exit(1)
     print(os.environ["FAKE_DEV_MODE"])
+elif a[:4] == ["developer", "core-device", "screen-capture", "screenshot"]:
+    with open(a[4], "wb") as f:
+        f.write(b"\\x89PNG\\r\\n\\x1a\\nFAKE")
 """
 
 # `pymobiledevice3 developer dvt proclist`: the instrumented runningProcesses records.
@@ -406,6 +409,62 @@ class DevicectlInfoDetails(unittest.TestCase):
         self.assertEqual(doc["info"]["outcome"], "failed")
         self.assertIn("The specified device was not found",
                       doc["error"]["userInfo"]["NSLocalizedDescription"]["string"])
+
+
+class DevicectlCaptureScreenshot(unittest.TestCase):
+    """`device capture screenshot`: Apple's CoreDevice screen capture (the service devicectl itself
+    drives), through pymobiledevice3's `developer core-device screen-capture screenshot`."""
+
+    def setUp(self):
+        self._d = Devicectl()
+
+    def run_devicectl(self, *args, **kw):
+        return self._d.run_devicectl(*args, **kw)
+
+    def capture(self, tmp, *extra):
+        out = str(Path(tmp) / "shot.png")
+        r, calls, doc = self.run_devicectl("device", "capture", "screenshot", "--device", UDID,
+                                           "--destination", out, *extra)
+        return r, calls, doc, out
+
+    def test_the_screenshot_is_captured_to_the_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, calls, doc, out = self.capture(tmp)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(calls, [["developer", "core-device", "screen-capture", "screenshot", out,
+                                      "--udid", UDID]])
+            self.assertEqual(Path(out).read_bytes()[:4], b"\x89PNG")
+            self.assertIn(out, r.stdout)
+            self.assertEqual(doc["info"]["outcome"], "success")
+
+    def test_the_destination_option_is_required(self):
+        r, calls, _ = self.run_devicectl("device", "capture", "screenshot", "--device", UDID)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--destination", r.stderr)
+
+    def test_a_destination_that_is_not_a_png_is_refused(self):
+        # Apple refuses the wrong extension rather than coercing it; so does the stand-in.
+        with tempfile.TemporaryDirectory() as tmp:
+            r, calls, _ = self.run_devicectl("device", "capture", "screenshot", "--device", UDID,
+                                             "--destination", str(Path(tmp) / "shot.jpg"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn(".png", r.stderr)
+
+    def test_a_destination_outside_an_existing_directory_is_refused(self):
+        r, calls, _ = self.run_devicectl("device", "capture", "screenshot", "--device", UDID,
+                                         "--destination", "/no-such-dir/shot.png")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("directory", r.stderr)
+
+    def test_another_display_is_refused_not_silently_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, calls, _doc, _out = self.capture(tmp, "--display-unique-id", "LCD-2")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--display-unique-id", r.stderr)
 
 
 if __name__ == "__main__":
