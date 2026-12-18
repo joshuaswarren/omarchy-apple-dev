@@ -261,6 +261,16 @@ def compile_tables(catalog, languages, diags):
     return out
 
 
+def _write_if_changed(path, data):
+    try:
+        st = path.stat()
+        if st.st_size == len(data) and path.is_file() and path.read_bytes() == data:
+            return
+    except OSError:
+        pass
+    path.write_bytes(data)
+
+
 def cmd_compile(args):
     catalog = json.loads(Path(args.input).read_text())
     table = Path(args.input).stem
@@ -284,7 +294,7 @@ def cmd_compile(args):
     fmt = plistlib.FMT_BINARY if args.serialization_format == "binary" else plistlib.FMT_XML
     for path, data in planned:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(plistlib.dumps(data, fmt=fmt, sort_keys=True))
+        _write_if_changed(path, plistlib.dumps(data, fmt=fmt, sort_keys=True))
     if any(k == "error" for k, _ in diags):
         sys.exit(1)
 
@@ -296,8 +306,9 @@ def cmd_generate_symbols(args):
     path = Path(args.input)
     outdir = Path(args.output_directory)
     outdir.mkdir(parents=True, exist_ok=True)
-    (outdir / f"GeneratedStringSymbols_{path.stem}.swift").write_text(
-        swift_symbols(json.loads(path.read_text()), path.name, path.stem))
+    out_path = outdir / f"GeneratedStringSymbols_{path.stem}.swift"
+    data = swift_symbols(json.loads(path.read_text()), path.name, path.stem).encode("utf-8")
+    _write_if_changed(out_path, data)
 
 
 def main():
