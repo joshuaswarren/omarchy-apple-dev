@@ -98,6 +98,10 @@ elif a[:2] in (["provision", "install"], ["profile", "install"]):
     print(f"installed {a[2]}")
 elif a[:3] == ["developer", "core-device", "get-lockstate"]:
     print('{"lockState": "unlocked"}')
+elif a[:3] == ["developer", "core-device", "copy"]:
+    print(f"copied {len(a[3])} chars")
+elif a[:3] == ["developer", "core-device", "paste"]:
+    sys.stdout.write("device clipboard text")
 elif a[:2] == ["diagnostics", "restart"]:
     if "--reconnect" in a:
         print(f"Device Reconnected ({a[a.index('--udid') + 1]}).")
@@ -114,7 +118,7 @@ PROCS_LIST = [
 
 class Devicectl(unittest.TestCase):
     def run_devicectl(self, *args, fail=False, silent_fail=False, json_output=True, dev_mode="true",
-                      dev_mode_fail=False, running_polls=0):
+                      dev_mode_fail=False, running_polls=0, stdin_text=None):
         with tempfile.TemporaryDirectory() as tmp:
             pmd3 = Path(tmp) / "pymobiledevice3"
             pmd3.write_text(FAKE)
@@ -136,7 +140,7 @@ class Devicectl(unittest.TestCase):
             args = [a.replace("{out}", str(out)) for a in args]
             argv = [str(XCRUN), "devicectl", *args[:n], *(["--json-output", str(out)] if json_output else []),
                     *args[n:]]
-            r = subprocess.run(argv, capture_output=True, text=True, env=env)
+            r = subprocess.run(argv, capture_output=True, text=True, env=env, input=stdin_text)
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             doc = json.loads(out.read_text()) if out.exists() else None
             return r, calls, doc
@@ -987,6 +991,84 @@ class DevicectlDeviceState(Devicectl):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("--style", r.stderr)
+
+
+class DevicectlPasteboard(Devicectl):
+    def test_copy_sends_stdin_text_to_the_pasteboard_service(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "pasteboard", "copy", "-j", "{out}", "--device", UDID,
+            stdin_text="hello clipboard")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "copy", "hello clipboard",
+                                  "--udid", UDID]])
+        self.assertEqual(doc["result"], {"pasteboardItems": [{"uti": "public.utf8-plain-text"}]})
+
+    def test_copy_file_contents_become_the_pasteboard_text(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+            f.write("file text")
+        try:
+            r, calls, _ = self.run_devicectl(
+                "device", "pasteboard", "copy", "-j", "{out}", "--device", UDID,
+                "--file", f.name)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(calls, [["developer", "core-device", "copy", "file text",
+                                      "--udid", UDID]])
+        finally:
+            os.unlink(f.name)
+
+    def test_copy_named_pasteboard_passes_through(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "pasteboard", "copy", "-j", "{out}", "--device", UDID,
+            "--device-pasteboard", "com.apple.find", stdin_text="x")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "copy", "x",
+                                  "--udid", UDID, "--pasteboard", "com.apple.find"]])
+
+    def test_copy_refuses_a_non_text_type(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "pasteboard", "copy", "-j", "{out}", "--device", UDID,
+            "--type", "public.png", stdin_text="x")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--type", r.stderr)
+
+    def test_copy_refuses_more_than_one_file(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "pasteboard", "copy", "-j", "{out}", "--device", UDID,
+            "--file", "a.txt", "--file", "b.txt")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--file", r.stderr)
+
+    def test_paste_writes_the_device_text_to_stdout(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "pasteboard", "paste", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "paste", "--udid", UDID]])
+        self.assertEqual(r.stdout, "device clipboard text")
+
+    def test_paste_named_pasteboard_passes_through(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "pasteboard", "paste", "-j", "{out}", "--device", UDID,
+            "--device-pasteboard", "com.apple.find")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "paste", "--udid", UDID,
+                                  "--pasteboard", "com.apple.find"]])
+
+    def test_paste_refuses_json_stdout_like_apple(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "pasteboard", "paste", "-j", "-", "--device", UDID,
+            json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("json", r.stderr)
+
+    def test_paste_refuses_a_non_text_type_and_an_item_index(self):
+        for extra in (["--type", "public.png"], ["--item", "2"]):
+            r, calls, _ = self.run_devicectl(
+                "device", "pasteboard", "paste", "-j", "{out}", "--device", UDID, *extra)
+            self.assertNotEqual(r.returncode, 0, extra)
+            self.assertEqual(calls, [], extra)
 
 
 if __name__ == "__main__":
