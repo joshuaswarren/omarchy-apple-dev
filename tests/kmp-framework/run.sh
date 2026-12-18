@@ -31,6 +31,10 @@
 #                             failed download, a digest mismatch or an archive
 #                             with no pinned digest stops before the compiler,
 #                             extracts and marks nothing
+#  15  ios_x64 simulator:     Gradle iosX64, simulator SDK, slice
+#                             ios-x86_64-simulator with x86_64 arch and variant
+#                             simulator; older cache lacking ios_x64 upgrades
+#                             when ios_x64 is requested
 # Mutants (each must fail its row):
 #   M1  drop `|| return 1` after kmp_distribution -> row 1 goes on to the link
 #   M2  drop the cp check of the Compose resources -> row 4 succeeds
@@ -84,7 +88,7 @@ mk_archive() { # $1: archive, then the runtimes it carries
   tar -czf "$archive" -C "$tmp/arch" "kotlin-native-prebuilt-macos-x86_64-$V"
 }
 mkdir -p "$tmp/archives"
-mk_archive "$tmp/archives/good.tgz" ios_arm64 ios_simulator_arm64
+mk_archive "$tmp/archives/good.tgz" ios_arm64 ios_simulator_arm64 ios_x64
 mk_archive "$tmp/archives/partial.tgz" ios_arm64
 
 # Host LLVM and libffi archives (x86_64): directories llvm-x and ffi-x
@@ -192,7 +196,8 @@ plist() { python3 -c 'import plistlib,sys,json; print(json.dumps(plistlib.load(o
 if kmp_link "$(block "$tmp/b6" "$tmp/res")" ios_arm64 "" true >/dev/null 2>&1 &&
   libs=$(plist "$tmp/b6/omarchy-kmp/ios_arm64/Shared.xcframework/Info.plist") &&
   [ -f "$tmp/b6/omarchy-kmp/ios_arm64/Shared.xcframework/ios-arm64/Shared.framework/Shared" ] &&
-  grep -q '"LibraryIdentifier": "ios-arm64"' <<<"$libs" && ! grep -q SupportedPlatformVariant <<<"$libs"; then
+  grep -q '"LibraryIdentifier": "ios-arm64"' <<<"$libs" &&
+  grep -Fq '"SupportedArchitectures": ["arm64"]' <<<"$libs" && ! grep -q SupportedPlatformVariant <<<"$libs"; then
   ok "row 6: device xcframework, slice ios-arm64 without a variant"
 else bad "row 6: device xcframework metadata: ${libs:-none}"; fi
 
@@ -202,6 +207,7 @@ if kmp_link "$(block "$tmp/b7" "")" ios_simulator_arm64 "" true >/dev/null 2>&1 
   libs=$(plist "$tmp/b7/omarchy-kmp/ios_simulator_arm64/Shared.xcframework/Info.plist") &&
   [ -f "$tmp/b7/omarchy-kmp/ios_simulator_arm64/Shared.xcframework/ios-arm64-simulator/Shared.framework/Shared" ] &&
   grep -q '"LibraryIdentifier": "ios-arm64-simulator"' <<<"$libs" &&
+  grep -Fq '"SupportedArchitectures": ["arm64"]' <<<"$libs" &&
   grep -q '"SupportedPlatformVariant": "simulator"' <<<"$libs" &&
   [ "$(readlink "$tmp/cache/omarchy-apple-dev/kmp/data/dependencies/omarchy-kmp-sdk")" = \
     "$bundle/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator27.1.sdk" ] &&
@@ -290,6 +296,29 @@ else
     else bad "row 14: host LLVM and libffi downloaded again"; fi
   fi
 fi
+
+# 15 ios_x64 simulator xcframework and older-cache upgrade
+reset_logs
+if [ "$(kmp_gradle_target ios_x64)" = iosX64 ] &&
+  kmp_link "$(block "$tmp/b15" "")" ios_x64 "" true >/dev/null 2>&1 &&
+  libs=$(plist "$tmp/b15/omarchy-kmp/ios_x64/Shared.xcframework/Info.plist") &&
+  [ -f "$tmp/b15/omarchy-kmp/ios_x64/Shared.xcframework/ios-x86_64-simulator/Shared.framework/Shared" ] &&
+  grep -q '"LibraryIdentifier": "ios-x86_64-simulator"' <<<"$libs" &&
+  grep -Fq '"SupportedArchitectures": ["x86_64"]' <<<"$libs" &&
+  grep -q '"SupportedPlatformVariant": "simulator"' <<<"$libs" &&
+  [ "$(readlink "$tmp/cache/omarchy-apple-dev/kmp/data/dependencies/omarchy-kmp-sdk")" = \
+    "$bundle/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator27.1.sdk" ] &&
+  grep -qx ios_x64 "$KMP_TEST_LOG/kotlinc"; then
+  # Simulate an older cache that only extracted ios_arm64 and ios_simulator_arm64.
+  rm -rf "$dist/konan/targets/ios_x64"
+  reset_logs
+  if KMP_TEST_ARCHIVE="" kmp_link "$(block "$tmp/b15a" "")" ios_arm64 "" true >/dev/null 2>&1 &&
+    [ ! -e "$KMP_TEST_LOG/curl" ] &&
+    KMP_TEST_ARCHIVE="$tmp/archives/good.tgz" kmp_link "$(block "$tmp/b15b" "")" ios_x64 "" true >/dev/null 2>&1 &&
+    [ -e "$KMP_TEST_LOG/curl" ] && [ -s "$dist/konan/targets/ios_x64/runtime.bc" ]; then
+    ok "row 15: ios_x64 links with simulator SDK, slice ios-x86_64-simulator (x86_64), and upgrades an older cache"
+  else bad "row 15: older cache did not reuse for ios_arm64 or upgrade for ios_x64"; fi
+else bad "row 15: ios_x64 dispatch or xcframework metadata: ${libs:-none}"; fi
 
 [ "$fail" = 0 ] && echo "kmp-framework: all rows passed" || echo "kmp-framework: FAILED"
 exit "$fail"

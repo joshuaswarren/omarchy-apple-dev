@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Link the iOS framework of a Kotlin Multiplatform project on Linux.
-#   kmp/build-framework.sh [project dir] [--module :path] [--target ios_arm64|ios_simulator_arm64]
+#   kmp/build-framework.sh [project dir] [--module :path] [--target ios_arm64|ios_simulator_arm64|ios_x64]
 #                          [--out dir] [--dynamic] [--xcframework]
 #
 # Gradle never links an Apple framework on Linux: Kotlin/Native turns Apple
@@ -63,7 +63,7 @@ err() { echo "kmp: $*" >&2; }
 
 kmp_usage() {
   cat <<'USAGE'
-Usage: kmp/build-framework.sh [project dir] [--module :path] [--target ios_arm64|ios_simulator_arm64] [--out dir] [--dynamic] [--xcframework]
+Usage: kmp/build-framework.sh [project dir] [--module :path] [--target ios_arm64|ios_simulator_arm64|ios_x64] [--out dir] [--dynamic] [--xcframework]
 
 Links the iOS framework a Kotlin Multiplatform project declares
 (binaries.framework), on Linux, from the klibs Gradle builds. The project
@@ -84,6 +84,7 @@ kmp_gradle_target() {
   case "$1" in
   ios_arm64) echo iosArm64 ;;
   ios_simulator_arm64) echo iosSimulatorArm64 ;;
+  ios_x64) echo iosX64 ;;
   *) return 1 ;;
   esac
 }
@@ -91,7 +92,7 @@ kmp_gradle_target() {
 kmp_platform() {
   case "$1" in
   ios_arm64) echo iPhoneOS ;;
-  ios_simulator_arm64) echo iPhoneSimulator ;;
+  ios_simulator_arm64 | ios_x64) echo iPhoneSimulator ;;
   esac
 }
 
@@ -237,12 +238,13 @@ kmp_x64_deps() {
   done
 }
 
-# A copy of the Linux distribution with the iOS runtime of the macOS one.
+# A copy of the Linux distribution with the iOS runtimes of the macOS one.
 # Built in a scratch directory and moved into the cache only once the
-# download, the copy and the extraction succeeded and both iOS runtimes are
-# there; a cached copy counts only with the mark written then.
+# download, the copy and the extraction succeeded and all iOS runtimes are
+# there; a cached copy counts only with the mark written then and the
+# requested target runtime present (older caches may lack ios_x64).
 kmp_distribution() {
-  local version="$1" linux dist archive partial target url
+  local version="$1" needed="${2:-}" linux dist archive partial target url
   dist="$KMP_CACHE/kotlin-native-$version"
   if [ "$KMP_HOST" = aarch64 ]; then
     linux="$(kmp_arm64_home)" || return 1
@@ -254,42 +256,94 @@ kmp_distribution() {
     return 1
   fi
   if [ -f "$dist/.omarchy-kmp-complete" ]; then
-    echo "$dist"
-    return 0
-  fi
-  log "Kotlin/Native $version: the iOS runtime of its macOS distribution, from Maven Central (about 300 MB, once)" >&2
-  mkdir -p "$KMP_CACHE" || return 1
-  archive="$KMP_CACHE/kotlin-native-macos-$version.tar.gz"
-  partial="$KMP_CACHE/.kotlin-native-$version.partial"
-  url="${KMP_MAVEN:-https://repo.maven.apache.org/maven2}/org/jetbrains/kotlin/kotlin-native-prebuilt/$version/kotlin-native-prebuilt-$version-macos-x86_64.tar.gz"
-  rm -rf "$partial" "$archive" || return 1
-  if ! curl -fL --progress-bar -o "$archive" "$url"; then
-    rm -f "$archive"
-    err "download failed: $url"
-    return 1
-  fi
-  if ! cp -al "$linux" "$partial"; then
-    rm -rf "$partial" "$archive"
-    err "could not copy $linux into $KMP_CACHE"
-    return 1
-  fi
-  if ! tar -xzf "$archive" --strip-components=1 -C "$partial" \
-    "kotlin-native-prebuilt-macos-x86_64-$version/konan/targets/ios_arm64" \
-    "kotlin-native-prebuilt-macos-x86_64-$version/konan/targets/ios_simulator_arm64"; then
-    rm -rf "$partial" "$archive"
-    err "the macOS distribution of Kotlin/Native $version could not be extracted (archive kept out of the cache)"
-    return 1
-  fi
-  rm -f "$archive"
-  for target in ios_arm64 ios_simulator_arm64; do
-    if [ -z "$(ls -A "$partial/konan/targets/$target" 2>/dev/null)" ]; then
-      rm -rf "$partial"
-      err "the macOS distribution of Kotlin/Native $version has no $target runtime"
-      return 1
+    if [ -n "$needed" ]; then
+      if [ -n "$(ls -A "$dist/konan/targets/$needed" 2>/dev/null)" ]; then
+        echo "$dist"
+        return 0
+      fi
+    elif [ -n "$(ls -A "$dist/konan/targets/ios_arm64" 2>/dev/null)" ] &&
+      [ -n "$(ls -A "$dist/konan/targets/ios_simulator_arm64" 2>/dev/null)" ] &&
+      [ -n "$(ls -A "$dist/konan/targets/ios_x64" 2>/dev/null)" ]; then
+      echo "$dist"
+      return 0
     fi
-  done
-  touch "$partial/.omarchy-kmp-complete" || { rm -rf "$partial"; return 1; }
-  rm -rf "$dist" && mv "$partial" "$dist" || { rm -rf "$partial"; return 1; }
+  fi
+  mkdir -p "$KMP_CACHE" || return 1
+  local lock="$KMP_CACHE/.kotlin-native-$version.lock"
+  (
+    flock 9 || exit 1
+    if [ -f "$dist/.omarchy-kmp-complete" ]; then
+      if [ -n "$needed" ]; then
+        if [ -n "$(ls -A "$dist/konan/targets/$needed" 2>/dev/null)" ]; then
+          exit 0
+        fi
+      elif [ -n "$(ls -A "$dist/konan/targets/ios_arm64" 2>/dev/null)" ] &&
+        [ -n "$(ls -A "$dist/konan/targets/ios_simulator_arm64" 2>/dev/null)" ] &&
+        [ -n "$(ls -A "$dist/konan/targets/ios_x64" 2>/dev/null)" ]; then
+        exit 0
+      fi
+    fi
+    log "Kotlin/Native $version: the iOS runtime of its macOS distribution, from Maven Central (about 300 MB, once)" >&2
+    archive="$KMP_CACHE/kotlin-native-macos-$version.$$.tar.gz"
+    partial="$KMP_CACHE/.kotlin-native-$version.$$.partial"
+    url="${KMP_MAVEN:-https://repo.maven.apache.org/maven2}/org/jetbrains/kotlin/kotlin-native-prebuilt/$version/kotlin-native-prebuilt-$version-macos-x86_64.tar.gz"
+    rm -rf "$partial" "$archive" || exit 1
+    if ! curl -fL --progress-bar -o "$archive" "$url"; then
+      rm -f "$archive"
+      err "download failed: $url"
+      exit 1
+    fi
+    if [ -f "$dist/.omarchy-kmp-complete" ]; then
+      # Existing distribution is already usable by concurrent arm64 links:
+      # stage only the missing target directories and move them in atomically.
+      mkdir -p "$partial" "$dist/konan/targets" || { rm -rf "$partial" "$archive"; exit 1; }
+      if ! tar -xzf "$archive" --strip-components=1 -C "$partial" \
+        "kotlin-native-prebuilt-macos-x86_64-$version/konan/targets/ios_arm64" \
+        "kotlin-native-prebuilt-macos-x86_64-$version/konan/targets/ios_simulator_arm64" \
+        "kotlin-native-prebuilt-macos-x86_64-$version/konan/targets/ios_x64"; then
+        rm -rf "$partial" "$archive"
+        err "the macOS distribution of Kotlin/Native $version could not be extracted (archive kept out of the cache)"
+        exit 1
+      fi
+      rm -f "$archive"
+      for target in ios_arm64 ios_simulator_arm64 ios_x64; do
+        if [ -z "$(ls -A "$partial/konan/targets/$target" 2>/dev/null)" ]; then
+          rm -rf "$partial"
+          err "the macOS distribution of Kotlin/Native $version has no $target runtime"
+          exit 1
+        fi
+        if [ -z "$(ls -A "$dist/konan/targets/$target" 2>/dev/null)" ]; then
+          rm -rf "$dist/konan/targets/$target"
+          mv "$partial/konan/targets/$target" "$dist/konan/targets/$target" || { rm -rf "$partial"; exit 1; }
+        fi
+      done
+      rm -rf "$partial"
+      exit 0
+    fi
+    if ! cp -al "$linux" "$partial"; then
+      rm -rf "$partial" "$archive"
+      err "could not copy $linux into $KMP_CACHE"
+      exit 1
+    fi
+    if ! tar -xzf "$archive" --strip-components=1 -C "$partial" \
+      "kotlin-native-prebuilt-macos-x86_64-$version/konan/targets/ios_arm64" \
+      "kotlin-native-prebuilt-macos-x86_64-$version/konan/targets/ios_simulator_arm64" \
+      "kotlin-native-prebuilt-macos-x86_64-$version/konan/targets/ios_x64"; then
+      rm -rf "$partial" "$archive"
+      err "the macOS distribution of Kotlin/Native $version could not be extracted (archive kept out of the cache)"
+      exit 1
+    fi
+    rm -f "$archive"
+    for target in ios_arm64 ios_simulator_arm64 ios_x64; do
+      if [ -z "$(ls -A "$partial/konan/targets/$target" 2>/dev/null)" ]; then
+        rm -rf "$partial"
+        err "the macOS distribution of Kotlin/Native $version has no $target runtime"
+        exit 1
+      fi
+    done
+    touch "$partial/.omarchy-kmp-complete" || { rm -rf "$partial"; exit 1; }
+    rm -rf "$dist" && mv "$partial" "$dist" || { rm -rf "$partial"; exit 1; }
+  ) 9>"$lock" || return 1
   echo "$dist"
 }
 
@@ -338,7 +392,7 @@ kmp_link() {
     err "no $(kmp_platform "$target") SDK in $bundle: install-toolchain.sh first"
     return 1
   fi
-  dist="$(kmp_distribution "$version")" || return 1
+  dist="$(kmp_distribution "$version" "$target")" || return 1
   data="$(kmp_data "$sdk" "$bundle")" || { err "could not set up the compiler data in $KMP_CACHE"; return 1; }
   props="$dist/konan/konan.properties"
   llvm="$(sed -n "s/^llvm\.$host\.user *= *//p" "$props")"
@@ -406,7 +460,7 @@ kmp_main() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
     --module) module="${2:?--module needs a project path, like :shared}"; shift 2 ;;
-    --target) target="${2:?--target needs ios_arm64 or ios_simulator_arm64}"; shift 2 ;;
+    --target) target="${2:?--target needs ios_arm64, ios_simulator_arm64 or ios_x64}"; shift 2 ;;
     --out) out="${2:?--out needs a directory}"; shift 2 ;;
     --dynamic) dynamic=true; shift ;;
     --xcframework) XCFRAMEWORK=true; shift ;;
@@ -416,7 +470,7 @@ kmp_main() {
     esac
   done
   gradle_target="$(kmp_gradle_target "$target")" || {
-    err "unknown target $target: ios_arm64 or ios_simulator_arm64"
+    err "unknown target $target: ios_arm64, ios_simulator_arm64 or ios_x64"
     return 2
   }
   [ -x "$dir/gradlew" ] || { err "$dir has no gradlew: give the root of a Gradle build"; return 1; }
@@ -458,13 +512,14 @@ kmp_main() {
 
 # <Name>.framework wrapped as <Name>.xcframework next to it, the layout a
 # SwiftPM .binaryTarget(path:) takes, with the slice of its target: ios-arm64
-# for a device, ios-arm64-simulator (platform variant simulator) for the
-# simulator.
+# for a device, ios-arm64-simulator or ios-x86_64-simulator (platform variant
+# simulator) for the simulator.
 kmp_xcframework() {
-  local framework="$1" target="${2:-ios_arm64}" name xc id variant
+  local framework="$1" target="${2:-ios_arm64}" name xc id arch variant
   case "$target" in
-  ios_arm64) id=ios-arm64 variant="" ;;
-  ios_simulator_arm64) id=ios-arm64-simulator variant=simulator ;;
+  ios_arm64) id=ios-arm64 arch=arm64 variant="" ;;
+  ios_simulator_arm64) id=ios-arm64-simulator arch=arm64 variant=simulator ;;
+  ios_x64) id=ios-x86_64-simulator arch=x86_64 variant=simulator ;;
   *) err "no xcframework slice for $target"; return 1 ;;
   esac
   name=$(basename "$framework" .framework)
@@ -472,15 +527,15 @@ kmp_xcframework() {
   [ -d "$framework" ] || { err "no $framework to wrap"; return 1; }
   rm -rf "$xc" || return 1
   if ! { mkdir -p "$xc/$id" && cp -a "$framework" "$xc/$id/" &&
-    python3 - "$xc/Info.plist" "$name" "$id" "$variant" <<'PY'
+    python3 - "$xc/Info.plist" "$name" "$id" "$arch" "$variant" <<'PY'
 import plistlib, sys
 
-path, name, ident, variant = sys.argv[1:]
+path, name, ident, arch, variant = sys.argv[1:]
 library = {
     "LibraryIdentifier": ident,
     "LibraryPath": f"{name}.framework",
     "BinaryPath": f"{name}.framework/{name}",
-    "SupportedArchitectures": ["arm64"],
+    "SupportedArchitectures": [arch],
     "SupportedPlatform": "ios",
 }
 if variant:
