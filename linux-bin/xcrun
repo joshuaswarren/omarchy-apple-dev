@@ -10,7 +10,8 @@ ui, status_bar, keychain, pbcopy/pbpaste/pbsync and openurl route the device on 
 and `delete` translate to `x86sim device create --model --ios` / `device delete` (Apple's devicetype and runtime
 identifiers mapped; `create` prints the new folder, the udid `list devices` reports). `rename` has no x86sim
 verb and stays refused. `xcrun devicectl` drives a physical device through pymobiledevice3 (what device-run.sh
-uses): list devices, device install/uninstall app, device process launch, device process terminate, device info
+uses): list devices, device install/uninstall app, device process launch, device process terminate, device
+process signal/suspend/resume, device process awaitTermination, device info
 apps, device info processes, device info details, device capture screenshot, and device copy to/from
 (appDataContainer, plus systemCrashLogs for copy from via `crash pull`; `mobileData` is a Linux-only
 name for the AFC media root — Apple's domain list is
@@ -25,6 +26,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 FORK = os.path.dirname(HERE)
@@ -321,9 +323,10 @@ def bundle_id(app):
 # devicectl options that take a value -> where it is kept (None: accepted and ignored)
 DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variables": "env",
                     "-j": "json", "--json-output": "json", "-p": "pid", "--pid": "pid",
+                    "-s": "signal", "--signal": "signal",
                     "--source": "source", "--destination": "destination",
                     "--domain-type": "domain_type", "--domain-identifier": "domain_id",
-                    "--username": None, "--timeout": None, "--log-output": None}
+                    "--username": None, "-t": "timeout", "--timeout": "timeout", "--log-output": None}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
 
@@ -449,18 +452,90 @@ def dc_info_processes(run, dev, opts, pos):
     return {"runningProcesses": procs}
 
 
-def dc_process_terminate(run, dev, opts, pos):
+def dc_pid(opts, pos, verb):
+    """The pid a `device process` verb acts on: --pid or the positional, as devicectl spells it."""
     pid = opts.get("pid") or (pos[0] if pos else None)
     if not pid:
-        raise RuntimeError("devicectl device process terminate needs a pid")
+        raise RuntimeError(f"devicectl device process {verb} needs a pid")
     try:
-        pid = int(pid)
+        return int(pid)
     except ValueError:
-        raise RuntimeError(f"devicectl device process terminate needs a numeric pid, not {pid}")
+        raise RuntimeError(f"devicectl device process {verb} needs a numeric pid, not {pid}")
+
+
+def dc_signal(run, dev, pid, sig):
+    """One signal to a pid through dvt signal: a name via --signal-name, a number positionally."""
+    run("developer", "dvt", "signal", str(pid),
+        *([sig] if sig.isdigit() else ["--signal-name", sig]), "--udid", dev)
+
+
+def dc_process_terminate(run, dev, opts, pos):
+    pid = dc_pid(opts, pos, "terminate")
     if opts.get("--kill"):  # devicectl's default is SIGTERM; --kill is SIGKILL
         run("developer", "dvt", "kill", str(pid), "--udid", dev)
     else:
-        run("developer", "dvt", "signal", str(pid), "--signal-name", "TERM", "--udid", dev)
+        dc_signal(run, dev, pid, "TERM")
+    print(f"Process {pid} terminated.")
+    return {"terminated": {"processIdentifier": pid}}
+
+
+# Darwin signal names 1-31, the same table pymobiledevice3's `dvt signal --signal-name`
+# accepts (cli/developer/dvt/__init__.py's Signals IntEnum): host-Python `signal` carries
+# Linux names instead, so it would reject EMT/INFO and accept PWR/STKFLT/RTMIN+.
+_DARWIN_SIGNALS = frozenset("""
+    HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM URG STOP TSTP
+    CONT CHLD TTIN TTOU IO XCPU XFSZ VTALRM PROF WINCH INFO USR1 USR2
+""".split())
+
+
+def dc_process_signal(run, dev, opts, pos):
+    """`device process signal`: any signal by name or number. suspend/resume are this
+    call with STOP/CONT — devicectl spells them as their own verbs."""
+    pid = dc_pid(opts, pos, "signal")
+    sig = str(opts.get("signal") or "").upper().removeprefix("SIG")
+    if not sig:
+        raise RuntimeError("devicectl device process signal needs --signal <name or number>")
+    if not sig.isdigit() and sig not in _DARWIN_SIGNALS:
+        raise RuntimeError(f"devicectl device process signal: unknown signal {opts['signal']}")
+    dc_signal(run, dev, pid, sig)
+    shown = sig if sig.isdigit() else "SIG" + sig
+    print(f"Sent signal {shown} to process {pid}.")
+    return {"signalled": {"processIdentifier": pid, "signal": shown}}
+
+
+def dc_process_suspend(run, dev, opts, pos):
+    pid = dc_pid(opts, pos, "suspend")
+    dc_signal(run, dev, pid, "STOP")
+    print(f"Process {pid} suspended.")
+    return {"signalled": {"processIdentifier": pid, "signal": "SIGSTOP"}}
+
+
+def dc_process_resume(run, dev, opts, pos):
+    pid = dc_pid(opts, pos, "resume")
+    dc_signal(run, dev, pid, "CONT")
+    print(f"Process {pid} resumed.")
+    return {"signalled": {"processIdentifier": pid, "signal": "SIGCONT"}}
+
+
+def dc_await_termination(run, dev, opts, pos):
+    """`device process awaitTermination`: poll dvt is-running-pid until the process is gone.
+    dvt reports no exit status — the JSON records what the phone does know: that it terminated."""
+    pid = dc_pid(opts, pos, "awaitTermination")
+    t = opts.get("timeout")
+    try:
+        deadline = time.monotonic() + float(t) if t is not None else None
+    except ValueError:
+        raise RuntimeError(f"devicectl device process awaitTermination needs a numeric --timeout, not {t}")
+    while True:
+        alive = run("developer", "dvt", "is-running-pid", str(pid), "--udid", dev).strip().lower()
+        if alive == "false":
+            break
+        if alive != "true":
+            raise RuntimeError(f"devicectl device process awaitTermination: unexpected "
+                               f"is-running-pid answer {alive!r}")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RuntimeError(f"devicectl device process awaitTermination timed out: process {pid} still runs")
+        time.sleep(0.5)
     print(f"Process {pid} terminated.")
     return {"terminated": {"processIdentifier": pid}}
 
@@ -536,6 +611,10 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "uninstall", "app"): (dc_uninstall_app, "a bundle id", False),
                    ("device", "process", "launch"): (dc_launch, "a bundle id", True),
                    ("device", "process", "terminate"): (dc_process_terminate, None, False),
+                   ("device", "process", "signal"): (dc_process_signal, None, False),
+                   ("device", "process", "suspend"): (dc_process_suspend, None, False),
+                   ("device", "process", "resume"): (dc_process_resume, None, False),
+                   ("device", "process", "awaitTermination"): (dc_await_termination, None, False),
                    ("device", "info", "apps"): (dc_info_apps, None, False),
                    ("device", "info", "processes"): (dc_info_processes, None, False),
                    ("device", "info", "details"): (dc_info_details, None, False),
