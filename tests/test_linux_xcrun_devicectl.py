@@ -105,6 +105,15 @@ elif a[:3] == ["developer", "core-device", "copy"]:
     print(f"copied {len(text)} chars")
 elif a[:3] == ["developer", "core-device", "paste"]:
     sys.stdout.write("device clipboard text")
+elif a[:3] == ["developer", "core-device", "user-interface-style"]:
+    if len(a) > 3 and a[3] in ("dark", "light"):
+        print(f"style set to {a[3]}")
+    else:
+        print('"dark"')
+elif a[:3] == ["developer", "core-device", "rotate"]:
+    print(json.dumps({"currentDeviceOrientation": "landscapeLeft",
+                      "currentDeviceNonFlatOrientation": "landscapeLeft",
+                      "currentDeviceOrientationLocked": False}))
 elif a[:2] == ["diagnostics", "restart"]:
     if "--reconnect" in a:
         print(f"Device Reconnected ({a[a.index('--udid') + 1]}).")
@@ -1089,6 +1098,99 @@ class DevicectlPasteboard(Devicectl):
                 "device", "pasteboard", "paste", "-j", "{out}", "--device", UDID, *extra)
             self.assertNotEqual(r.returncode, 0, extra)
             self.assertEqual(calls, [], extra)
+
+
+class DevicectlAppearance(Devicectl):
+    def test_info_appearance_reports_the_current_style(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "appearance", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "user-interface-style",
+                                  "--udid", UDID]])
+        self.assertEqual(doc["result"], {"userInterfaceStyle": "dark"})
+        self.assertIn("dark", r.stdout)
+
+    def test_settings_appearance_mode_sets_the_style(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "settings", "appearance", "-j", "{out}", "--device", UDID,
+            "--mode", "dark")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "user-interface-style", "dark",
+                                  "--udid", UDID]])
+        self.assertEqual(doc["result"], {"appearance": {"userInterfaceStyle": "dark"}})
+
+    def test_settings_appearance_accepts_the_short_mode(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "appearance", "-j", "{out}", "--device", UDID,
+            "--mode", "l")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "user-interface-style", "light",
+                                  "--udid", UDID]])
+
+    def test_settings_appearance_refuses_an_unknown_mode(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "appearance", "-j", "{out}", "--device", UDID,
+            "--mode", "sepia")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--mode", r.stderr)
+
+    def test_settings_appearance_refuses_the_other_knobs(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "appearance", "-j", "{out}", "--device", UDID,
+            "--mode", "dark", "--text-size", "large", "--reduce-motion", "on")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--text-size", r.stderr)
+        self.assertIn("--reduce-motion", r.stderr)
+
+    def test_settings_appearance_needs_an_option(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "appearance", "-j", "{out}", "--device", UDID)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--mode", r.stderr)
+
+
+class DevicectlOrientation(Devicectl):
+    def test_rotate_left_routes_to_the_orientation_feature(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "orientation", "rotate", "left", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "rotate", "left",
+                                  "--udid", UDID]])
+        self.assertEqual(doc["result"]["orientation"]["currentDeviceOrientation"],
+                         "landscapeLeft")
+
+    def test_rotate_accepts_the_short_directions(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "orientation", "rotate", "r", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "rotate", "right",
+                                  "--udid", UDID]])
+
+    def test_rotate_needs_a_direction(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "orientation", "rotate", "-j", "{out}", "--device", UDID)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("direction", r.stderr)
+
+    def test_rotate_refuses_an_unknown_direction(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "orientation", "rotate", "spin", "-j", "{out}", "--device", UDID)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("direction", r.stderr)
+
+    def test_orientation_get_and_set_stay_unrouted(self):
+        for sub in ("get", "set"):
+            r, calls, _ = self.run_devicectl(
+                "device", "orientation", sub, "-j", "{out}", "--device", UDID,
+                json_output=False)
+            self.assertNotEqual(r.returncode, 0, sub)
+            self.assertEqual(calls, [], sub)
+            self.assertIn("not routed on Linux", r.stderr)
 
 
 if __name__ == "__main__":
