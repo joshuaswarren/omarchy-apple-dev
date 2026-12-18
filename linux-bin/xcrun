@@ -502,13 +502,13 @@ def dc_launch(run, dev, opts, pos):
     if opts.get("--no-activate"):
         raise RuntimeError("devicectl device process launch: --no-activate has no service route "
                            "(a launch always activates)")
-    if opts.get("--console") and opts.get("json") in JSON_STDOUT:
-        raise RuntimeError("devicectl device process launch: '--json-output -' is not supported "
-                           "with --console — the bridged app stdout occupies stdout, like Apple's")
+    if opts.get("--console"):
+        raise RuntimeError("devicectl device process launch: --console has no service route "
+                           "(dvt launch --stream writes the app console on the service's own "
+                           "stderr and runs until interrupted — neither reaches this command)")
     # dvt launch kills a running instance by default; devicectl only does on --terminate-existing.
     cmd = ["developer", "dvt", "launch", shlex.join(pos), "--udid", dev,
            "--kill-existing" if opts.get("--terminate-existing") else "--no-kill-existing"]
-    cmd += ["--stream"] if opts.get("--console") else []
     cmd += ["--suspended"] if opts.get("--start-stopped") else []
     env = json.loads(opts.get("env") or "{}")
     if not isinstance(env, dict):

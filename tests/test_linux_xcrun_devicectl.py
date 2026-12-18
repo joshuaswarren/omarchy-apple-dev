@@ -1489,17 +1489,13 @@ class DevicectlFiltering(Devicectl):
 
 
 class DevicectlLaunchOptions(Devicectl):
-    def test_console_maps_to_stream_and_refuses_json_stdout(self):
-        r, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
-                                       "--console", "-j", "{out}", "com.example.app")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("--stream", calls[0])
-
-        r, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
-                                       "--console", "-j", "-", "com.example.app", json_output=False)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(calls, [])
-        self.assertIn("not supported with --console", r.stderr)
+    def test_console_is_refused_before_any_service_call(self):
+        for argv in (["--console"], ["--console", "-j", "-"]):
+            r, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
+                                           *argv, "com.example.app", json_output=False)
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertEqual(calls, [], argv)
+            self.assertIn("--console has no service route", r.stderr, argv)
 
     def test_unrouted_launch_flags_are_refused(self):
         for argv in (["-u", "mobile"], ["--working-directory", "/tmp"],
