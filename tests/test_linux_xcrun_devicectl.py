@@ -114,6 +114,13 @@ elif a[:3] == ["developer", "core-device", "rotate"]:
     print(json.dumps({"currentDeviceOrientation": "landscapeLeft",
                       "currentDeviceNonFlatOrientation": "landscapeLeft",
                       "currentDeviceOrientationLocked": False}))
+elif a[:3] == ["developer", "core-device", "get-display-info"]:
+    print(json.dumps([{"uniqueId": "disp1", "localizedName": "Built-in"}]))
+elif a[:3] == ["developer", "core-device", "get-auth-listing-identifiers"]:
+    print(json.dumps({"ECID": 123, "SerialNumber": "X1"}))
+elif a[:3] == ["developer", "core-device", "fetch-app-icon"]:
+    with open(a[4], "wb") as f:
+        f.write(b"png")
 elif a[:2] == ["diagnostics", "restart"]:
     if "--reconnect" in a:
         print(f"Device Reconnected ({a[a.index('--udid') + 1]}).")
@@ -1191,6 +1198,104 @@ class DevicectlOrientation(Devicectl):
             self.assertNotEqual(r.returncode, 0, sub)
             self.assertEqual(calls, [], sub)
             self.assertIn("not routed on Linux", r.stderr)
+
+
+class DevicectlInfoServices(Devicectl):
+    def test_info_displays_passes_the_display_inventory_through(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "displays", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "get-display-info", "--udid", UDID]])
+        self.assertEqual(doc["result"], {"displays": [{"uniqueId": "disp1",
+                                                       "localizedName": "Built-in"}]})
+
+    def test_info_auth_listing_passes_the_hardware_identifiers_through(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "authListing", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "get-auth-listing-identifiers",
+                                  "--udid", UDID]])
+        self.assertEqual(doc["result"], {"authListing": {"ECID": 123, "SerialNumber": "X1"}})
+
+    def test_app_icon_fetches_to_the_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "icon.png")
+            r, calls, doc = self.run_devicectl(
+                "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
+                "--app-bundle-id", "com.example.app", "--destination", dest)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(calls, [["developer", "core-device", "fetch-app-icon",
+                                      "com.example.app", dest, "--udid", UDID, "--no-placeholder"]])
+            self.assertTrue(os.path.exists(dest))
+            self.assertEqual(doc["result"], {"iconPath": dest})
+
+    def test_app_icon_passes_dimensions_through(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "icon.png")
+            r, calls, _ = self.run_devicectl(
+                "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
+                "--app-bundle-id", "com.example.app", "--destination", dest,
+                "--width", "100", "--height", "100", "--scale", "3")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(calls, [["developer", "core-device", "fetch-app-icon",
+                                      "com.example.app", dest, "--udid", UDID,
+                                      "--width", "100", "--height", "100", "--scale", "3",
+                                      "--no-placeholder"]])
+
+    def test_app_icon_allow_placeholder_true_drops_no_placeholder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "icon.png")
+            r, calls, _ = self.run_devicectl(
+                "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
+                "--app-bundle-id", "com.example.app", "--destination", dest,
+                "--allow-placeholder", "true")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(calls, [["developer", "core-device", "fetch-app-icon",
+                                      "com.example.app", dest, "--udid", UDID]])
+
+    def test_app_icon_needs_a_bundle_id_and_a_destination(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "appIcon", "-j", "{out}", "--device", UDID)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--app-bundle-id", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
+            "--app-bundle-id", "com.example.app")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--destination", r.stderr)
+
+    def test_app_icon_refuses_a_non_png_destination_and_missing_directory(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
+            "--app-bundle-id", "com.example.app", "--destination", "/tmp/icon.jpg")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn(".png", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
+            "--app-bundle-id", "com.example.app",
+            "--destination", "/no/such/dir/icon.png")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("does not exist", r.stderr)
+
+    def test_app_icon_refuses_app_path_and_bad_option_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "icon.png")
+            for extra, needle in (
+                    (["--app-path", "/x.app"], "--app-path"),
+                    (["--allow-placeholder", "maybe"], "--allow-placeholder"),
+                    (["--width", "huge"], "--width")):
+                r, calls, _ = self.run_devicectl(
+                    "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
+                    "--app-bundle-id", "com.example.app", "--destination", dest, *extra)
+                self.assertNotEqual(r.returncode, 0, extra)
+                self.assertEqual(calls, [], extra)
+                self.assertIn(needle, r.stderr, extra)
 
 
 if __name__ == "__main__":
