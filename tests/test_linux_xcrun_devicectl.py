@@ -1429,6 +1429,49 @@ class DevicectlRename(Devicectl):
             self.assertIn("--name", r.stderr, argv)
 
 
+class DevicectlFiltering(Devicectl):
+    def test_search_filters_list_devices_across_all_fields(self):
+        for flag in ("--search", "-s"):
+            r, calls, doc = self.run_devicectl("list", "devices", "-j", "{out}", flag, "ipad")
+            self.assertEqual(r.returncode, 0, flag + r.stderr)
+            devices = doc["result"]["devices"]
+            self.assertEqual([d["deviceProperties"]["name"] for d in devices], ["Studio iPad"], flag)
+
+    def test_search_filters_info_processes(self):
+        r, calls, doc = self.run_devicectl("device", "info", "processes", "-j", "{out}",
+                                         "--device", UDID, "--search", "example")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([p["name"] for p in doc["result"]["runningProcesses"]], ["Example"])
+
+    def test_sort_by_orders_rows_by_a_key_path(self):
+        r, calls, doc = self.run_devicectl("device", "info", "processes", "-j", "{out}",
+                                         "--device", UDID, "--sort-by", "name")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([p["name"] for p in doc["result"]["runningProcesses"]],
+                         ["Example", "kernel_task", "SpringBoard"])
+
+        r, calls, doc = self.run_devicectl("list", "devices", "-j", "{out}",
+                                         "--sort-by", "deviceProperties.name")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d["deviceProperties"]["name"] for d in doc["result"]["devices"]],
+                         ["Josh's iPhone", "Studio iPad"])
+
+    def test_sort_by_on_files_sorts_names(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "systemCrashLogs", "--no-recurse", "--sort-by", "name")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(doc["result"], {"files": ["file.txt", "sub"]})
+
+    def test_filter_and_column_flags_are_refused(self):
+        for argv in (["--filter", "Name CONTAINS 'x'"], ["--columns", "name"],
+                     ["--hide-default-columns"], ["--hide-headers"]):
+            r, calls, _ = self.run_devicectl("list", "devices", "-j", "{out}", *argv)
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertEqual(calls, [], argv)
+            self.assertIn("not supported", r.stderr, argv)
+
+
 class DevicectlJsonStdout(Devicectl):
     def test_dash_j_writes_the_doc_to_stdout_and_moves_human_output(self):
         r, calls, _ = self.run_devicectl("device", "info", "lockState", "--device", UDID,
