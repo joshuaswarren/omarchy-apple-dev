@@ -348,14 +348,56 @@ class DevicectlCopy(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("crashReports", r.stderr)
-        self.assertIn("systemCrashLogs", r.stderr)  # Apple's real unrouted domain list is named
+        self.assertIn("temporary", r.stderr)  # Apple's real unrouted domain list is named
+        self.assertIn("appGroupDataContainer", r.stderr)
 
-    def test_copy_needs_source_and_destination(self):
+    def test_copy_needs_a_source(self):
         r, calls, _ = self.run_devicectl(
-            "device", "copy", "to", "--device", UDID, "--source", "x")
+            "device", "copy", "to", "--device", UDID, "--destination", "y")
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
-        self.assertIn("--destination", r.stderr)
+        self.assertIn("--source", r.stderr)
+
+    def test_copy_from_crash_logs_routes_to_crash_pull(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "from", "--device", UDID, "--domain-type", "systemCrashLogs",
+            "--source", "Retired/Example-2026-12-18.ips", "--destination", "/tmp/crashes/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["crash", "pull", "/tmp/crashes/", "Retired/Example-2026-12-18.ips",
+                       "--udid", UDID], calls)
+        self.assertIn("Copied Retired/Example-2026-12-18.ips to /tmp/crashes/", r.stdout)
+
+    def test_copy_from_crash_logs_defaults_to_the_working_directory(self):
+        # devicectl brackets --destination on copy from: missing it lands at the domain root.
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "from", "--device", UDID, "--domain-type", "systemCrashLogs",
+            "--source", "/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["crash", "pull", ".", "/", "--udid", UDID], calls)
+
+    def test_copy_to_crash_logs_is_refused_as_read_only(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--domain-type", "systemCrashLogs",
+            "--source", "/tmp/x.ips", "--destination", "/")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("read-only", r.stderr)
+
+    def test_crash_logs_copy_warns_a_domain_identifier_is_ignored(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "from", "--device", UDID, "--domain-type", "systemCrashLogs",
+            "--domain-identifier", "com.example.app",
+            "--source", "x.ips", "--destination", "/tmp/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--domain-identifier com.example.app is ignored for systemCrashLogs", r.stderr)
+
+    def test_copy_without_a_destination_lands_at_the_domain_root(self):
+        # devicectl brackets --destination on copy to as well: the container's own root.
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--domain-type", "appDataContainer",
+            "--domain-identifier", "com.example.app", "--source", "/tmp/in.log")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["apps", "push", "com.example.app", "/tmp/in.log", ".", "--udid", UDID], calls)
 
 
 class DevicectlInfoDetails(unittest.TestCase):

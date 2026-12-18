@@ -12,7 +12,8 @@ identifiers mapped; `create` prints the new folder, the udid `list devices` repo
 verb and stays refused. `xcrun devicectl` drives a physical device through pymobiledevice3 (what device-run.sh
 uses): list devices, device install/uninstall app, device process launch, device process terminate, device info
 apps, device info processes, device info details, device capture screenshot, and device copy to/from
-(appDataContainer; `mobileData` is a Linux-only name for the AFC media root — Apple's domain list is
+(appDataContainer, plus systemCrashLogs for copy from via `crash pull`; `mobileData` is a Linux-only
+name for the AFC media root — Apple's domain list is
 temporary/appDataContainer/appGroupDataContainer/systemCrashLogs), with devicectl's -j/--json-output. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
@@ -488,13 +489,15 @@ def dc_capture_screenshot(run, dev, opts, pos):
 def dc_copy(direction):
     """`device copy to|from`: appDataContainer goes through house_arrest (apps push/pull),
     mobileData — a Linux-only extension, not a devicectl domain — through afc's
-    /var/mobile/Media root. Argument order is (source, destination)
-    in every case — apps/afc push take (local, remote), pull takes (remote, local), and
-    devicectl's --source/--destination mean exactly those."""
+    /var/mobile/Media root, and systemCrashLogs (read-only, from only) through
+    `crash pull` — the crash-report root Apple's domain names. Argument order is (source,
+    destination) in every case — apps/afc push take (local, remote), pull takes (remote, local),
+    crash pull takes (local dir, remote file) — and devicectl's --source/--destination mean exactly
+    those. devicectl brackets --destination for both directions; missing it lands at the domain root."""
     def handler(run, dev, opts, pos):
-        src, dst = opts.get("source"), opts.get("destination")
-        if not src or not dst:
-            raise RuntimeError(f"devicectl device copy {direction} needs --source and --destination")
+        src, dst = opts.get("source"), opts.get("destination") or "."
+        if not src:
+            raise RuntimeError(f"devicectl device copy {direction} needs --source")
         domain = opts.get("domain_type") or ("appDataContainer" if opts.get("domain_id") else "mobileData")
         verb = "push" if direction == "to" else "pull"
         if domain == "appDataContainer":
@@ -503,6 +506,14 @@ def dc_copy(direction):
                 raise RuntimeError(f"devicectl device copy {direction} --domain-type appDataContainer "
                                    "needs --domain-identifier <bundle id>")
             run("apps", verb, bid, src, dst, "--udid", dev)
+        elif domain == "systemCrashLogs":
+            if direction == "to":
+                raise RuntimeError("devicectl device copy to --domain-type systemCrashLogs: "
+                                   "the crash-report domain is read-only (devicectl copies logs out, never in)")
+            if opts.get("domain_id"):
+                sys.stderr.write(f"devicectl: --domain-identifier {opts['domain_id']} "
+                                 "is ignored for systemCrashLogs\n")
+            run("crash", "pull", dst, src, "--udid", dev)
         elif domain == "mobileData":
             if opts.get("domain_id"):
                 sys.stderr.write(f"devicectl: --domain-identifier {opts['domain_id']} "
@@ -511,8 +522,8 @@ def dc_copy(direction):
         else:
             raise RuntimeError(f"devicectl device copy {direction}: --domain-type {domain} is not "
                                "routed on Linux (supported domains: appDataContainer, mobileData "
-                               "for the AFC media root; temporary, appGroupDataContainer and "
-                               "systemCrashLogs have no Linux route)")
+                               "for the AFC media root, systemCrashLogs for copy from; temporary "
+                               "and appGroupDataContainer have no Linux route)")
         where = f"{domain} of {bid}" if domain == "appDataContainer" else domain
         print(f"Copied {src} to {dst} on {dev} ({where}).")
         return {}
