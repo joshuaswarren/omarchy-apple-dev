@@ -622,6 +622,17 @@ def dc_sysdiagnose(run, dev, opts, pos):
             raise RuntimeError(f"devicectl device sysdiagnose: {flag} is not routed on Linux "
                                "(the CoreDevice sysdiagnose service gathers the standard archive)")
     out = opts.get("destination") or tempfile.mkdtemp(prefix="devicectl-sysdiagnose-")
+    if not os.path.exists(out):
+        # pymobiledevice3 declares OUTPUT exists=True: a not-yet-created destination fails
+        # argument parsing, so create it — an extensionless name as the directory Apple
+        # describes, a suffixed name as the archive file itself.
+        if os.path.splitext(out)[1]:
+            parent = os.path.dirname(out)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            open(out, "wb").close()
+        else:
+            os.makedirs(out)
     run("developer", "core-device", "sysdiagnose", out, "--udid", dev)
     print(f"Gathered sysdiagnose to {out}.")
     return {"sysdiagnosePath": out}

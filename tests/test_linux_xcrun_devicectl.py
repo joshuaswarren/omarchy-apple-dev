@@ -65,7 +65,11 @@ elif a[:4] == ["developer", "core-device", "screen-capture", "screenshot"]:
     with open(a[4], "wb") as f:
         f.write(b"\\x89PNG\\r\\n\\x1a\\nFAKE")
 elif a[:3] == ["developer", "core-device", "sysdiagnose"]:
+    # The real CLI declares OUTPUT exists=True: a not-yet-created path fails argument parsing.
     out = a[3]
+    if not os.path.exists(out):
+        sys.stderr.write(f"Invalid value: Path '{out}' does not exist.\\n")
+        sys.exit(2)
     if os.path.isdir(out):
         out = os.path.join(out, "sysdiagnose_2026.12.18_04-00-00_fake.tar.gz")
     with open(out, "wb") as f:
@@ -667,6 +671,31 @@ class DevicectlSysdiagnose(unittest.TestCase):
         self.assertEqual(doc["info"]["outcome"], "success")
         self.assertEqual(doc["result"]["sysdiagnosePath"], dst)
         self.assertIn(f"Gathered sysdiagnose to {dst}.", r.stdout)
+
+    def test_a_new_file_destination_is_created_for_the_service(self):
+        # pmd3's OUTPUT arg is exists=True: without the fix the call fails argument parsing.
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = os.path.join(tmp, "new-parent", "sysdiagnose.tar.gz")
+            r, calls, doc = self.run_devicectl(
+                "device", "sysdiagnose", "-j", "{out}", "--device", UDID, "--destination", dst,
+                json_output=False)
+            landed = os.path.exists(dst) and Path(dst).read_bytes() == b"FAKESYSDIAGNOSE"
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "sysdiagnose", dst, "--udid", UDID]])
+        self.assertTrue(landed)
+        self.assertEqual(doc["result"]["sysdiagnosePath"], dst)
+
+    def test_a_new_directory_destination_is_created_for_the_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = os.path.join(tmp, "fresh-diag-out")
+            r, calls, doc = self.run_devicectl(
+                "device", "sysdiagnose", "-j", "{out}", "--device", UDID, "--destination", dst,
+                json_output=False)
+            landed = os.path.exists(
+                os.path.join(dst, "sysdiagnose_2026.12.18_04-00-00_fake.tar.gz"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "sysdiagnose", dst, "--udid", UDID]])
+        self.assertTrue(landed)
 
     def test_a_missing_destination_uses_a_unique_temporary_directory(self):
         r, calls, doc = self.run_devicectl(
