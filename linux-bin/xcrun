@@ -1358,19 +1358,19 @@ def devicectl(args):
     opts, pos = devicectl_options(args[len(verb):], passthrough)
     json_out = opts.get("json")
     pmd = pymobiledevice3()
-    problem = devicectl_problem(verb, opts, pos, needs, pmd)
-    if problem:
-        return devicectl_finish(json_out, args, error=problem)
     log_path = opts.get("log_output")
     log_file = None
     if log_path is not None:
         try:
-            log_file = open(log_path, "w")
+            log_file = open(log_path, "w", encoding="utf-8", errors="backslashreplace")
         except OSError as e:
             return devicectl_finish(json_out, args,
                                     error=f"cannot write --log-output {log_path}: {e.strerror or e}")
         sys.stdout, sys.stderr = _Tee(sys.stdout, log_file), _Tee(sys.stderr, log_file)
     try:
+        problem = devicectl_problem(verb, opts, pos, needs, pmd)
+        if problem:
+            return devicectl_finish(json_out, args, error=problem)
         if json_out in JSON_STDOUT:
             # Apple's contract: human-readable output moves to stderr when the JSON is on stdout.
             real, sys.stdout = sys.stdout, sys.stderr
