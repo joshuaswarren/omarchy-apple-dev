@@ -1418,6 +1418,13 @@ def validate(ipa):
 
 # -- upload ------------------------------------------------------------------
 
+def _shutdown_pool(pool, wait=True):
+    try:
+        pool.shutdown(wait=wait, cancel_futures=True)
+    except TypeError:
+        pool.shutdown(wait=wait)
+
+
 def upload(ipa):
     ipa = Path(ipa)
     broken = {name: problems for name, problems in car_check.check_ipa(ipa).items() if problems}
@@ -1482,7 +1489,7 @@ def upload(ipa):
                         pending.cancel()
                     break
         finally:
-            pool.shutdown(wait=True, cancel_futures=True)
+            _shutdown_pool(pool, wait=True)
         if first_err:
             die(first_err)
     print(f"uploaded {len(data)} bytes in {len(ops)} part(s)")
@@ -1675,7 +1682,7 @@ def publish(target, notes_path):
         except BaseException:
             for _, future in futures:
                 future.cancel()
-            pool.shutdown(wait=False, cancel_futures=True)
+            _shutdown_pool(pool, wait=False)
             raise
         else:
             pool.shutdown(wait=True)

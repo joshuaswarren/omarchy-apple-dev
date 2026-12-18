@@ -85,7 +85,7 @@ if [ "$upload" = 1 ]; then
 fi
 
 sign_jobs="${SIGN_JOBS:-}"
-if [ -n "$sign_jobs" ] && { ! [[ "$sign_jobs" =~ ^[1-9][0-9]*$ ]] || (( sign_jobs < 1 )); }; then
+if [ -n "$sign_jobs" ] && ! [[ "$sign_jobs" =~ ^[1-9][0-9]*$ ]]; then
   echo "SIGN_JOBS must be a positive integer" >&2
   exit 2
 fi
@@ -270,13 +270,7 @@ for appex in "$app"/PlugIns/*.appex; do
   nested_ents+=("$sign_dir/$stem-entitlements.plist")
 done
 shopt -u nullglob
-if (( ${#nested_targets[@]} == 1 )); then
-  if [ -n "${nested_ents[0]}" ]; then
-    rcodesign sign "${sign_args[@]}" --entitlements-xml-file "${nested_ents[0]}" "${nested_targets[0]}"
-  else
-    rcodesign sign "${sign_args[@]}" "${nested_targets[0]}"
-  fi
-elif (( ${#nested_targets[@]} > 1 )); then
+if (( ${#nested_targets[@]} > 1 && (BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1)) )); then
   if [ -z "$sign_jobs" ]; then
     sign_jobs=$(nproc 2>/dev/null || echo 4)
     (( sign_jobs > 6 )) && sign_jobs=6
@@ -302,7 +296,8 @@ elif (( ${#nested_targets[@]} > 1 )); then
         unset "sign_pids[$done_pid]"
         sign_running=$((sign_running - 1))
       else
-        sign_failed=${wrc:-1}
+        (( wrc != 0 )) || wrc=1
+        sign_failed=$wrc
         break
       fi
       if (( wrc != 0 )); then
@@ -343,7 +338,8 @@ elif (( ${#nested_targets[@]} > 1 )); then
       fi
       unset "sign_pids[$done_pid]"
     else
-      sign_failed=${wrc:-1}
+      (( wrc != 0 )) || wrc=1
+      sign_failed=$wrc
       break
     fi
     if (( wrc != 0 )); then
@@ -355,6 +351,14 @@ elif (( ${#nested_targets[@]} > 1 )); then
     [ ! -s "$sign_logs/$i.log" ] || cat "$sign_logs/$i.log"
   done
   [ "$sign_failed" -eq 0 ] || exit "$sign_failed"
+elif (( ${#nested_targets[@]} > 0 )); then
+  for i in "${!nested_targets[@]}"; do
+    if [ -n "${nested_ents[i]}" ]; then
+      rcodesign sign "${sign_args[@]}" --entitlements-xml-file "${nested_ents[i]}" "${nested_targets[i]}"
+    else
+      rcodesign sign "${sign_args[@]}" "${nested_targets[i]}"
+    fi
+  done
 fi
 rcodesign sign "${sign_args[@]}" --entitlements-xml-file "$sign_dir/entitlements.plist" "$app"
 
