@@ -29,7 +29,6 @@ import shutil
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
-from datetime import datetime
 from pathlib import Path
 
 FULL_NAME = "Joshua Warren"  # Apple's generated header uses the account full name.
@@ -760,6 +759,16 @@ def warn(opts, path, prop, msg):
 
 # ---------------------------------------------------------------------- compile
 
+def _write_if_changed(path, data):
+    try:
+        st = path.stat()
+        if st.st_size == len(data) and path.is_file() and path.read_bytes() == data:
+            return
+    except OSError:
+        pass
+    path.write_bytes(data)
+
+
 def compile_mode(opts):
     src, dest = opts["input"], opts["dest"]
     name, models, cur = load_input(src)
@@ -773,7 +782,7 @@ def compile_mode(opts):
     outdir.mkdir(exist_ok=True)
     hashes, sums = {}, {}
     for m in models:
-        (outdir / f"{m.name}.mom").write_bytes(build_mom_data(m, opts))
+        _write_if_changed(outdir / f"{m.name}.mom", build_mom_data(m, opts))
         hashes[m.name] = plist_hashes(m)
         sums[m.name] = model_checksum(m)
         print(f"{src}: note: Model {m.name} version checksum: {sums[m.name]}", file=sys.stderr)
@@ -783,8 +792,8 @@ def compile_mode(opts):
         "NSManagedObjectModel_VersionHashes": hashes,
         "NSManagedObjectModel_CurrentVersionName": cur,
     }
-    with open(outdir / "VersionInfo.plist", "wb") as f:
-        plistlib.dump(version_info, f, fmt=plistlib.FMT_BINARY)
+    _write_if_changed(outdir / "VersionInfo.plist",
+                      plistlib.dumps(version_info, fmt=plistlib.FMT_BINARY))
 
 
 # ----------------------------------------------------------------------- codegen
@@ -822,8 +831,7 @@ def short_class(ent):
 
 
 def header(fname):
-    today = datetime.now().strftime("%-m/%-d/%y")
-    return (f"//\n//  {fname}\n//  \n//\n//  Created by {FULL_NAME} on {today}.\n//\n"
+    return (f"//\n//  {fname}\n//  \n//\n//  Created by {FULL_NAME}.\n//\n"
             "//  This file was automatically generated and should not be edited.\n//\n\n")
 
 
@@ -933,7 +941,7 @@ def codegen_mode(opts):
             "supported by the Linux momc)")
     os.makedirs(dest, exist_ok=True)
     for fname, content in files:
-        (Path(dest) / fname).write_text(content)
+        _write_if_changed(Path(dest) / fname, content.encode("utf-8"))
 
 
 # -------------------------------------------------------------------- self-test
