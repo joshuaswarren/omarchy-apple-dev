@@ -30,8 +30,9 @@ or one --file, --type is refused off the text UTIs; paste writes the device's te
 like Apple's, refuses -j -), device info appearance and device settings appearance --mode
 (the devicecontrol configuration service's user-interface style; every other appearance knob is
 refused), and device orientation rotate (a 90-degree left/right step through the devicecontrol
-orientation feature, whose reply carries the resulting orientation; orientation get and set have no
-service route and stay unrouted), device info displays and device info authListing (the device-info
+orientation feature, whose reply carries the resulting orientation; get reads SpringBoard's
+interface orientation through the lockdown service since the devicecontrol feature has none, and
+set has no route and stays unrouted), device info displays and device info authListing (the device-info
 service's answers, passed through), and device info appIcon (the icon service: --app-bundle-id plus
 a required .png --destination, --width/--height/--scale pass through, and Apple's false-by-default
 --allow-placeholder is inverted onto the service's allow-by-default via --no-placeholder; --app-path
@@ -1012,6 +1013,18 @@ def dc_manage_unpair(run, dev, opts, pos):
     return {}
 
 
+def dc_orientation_get(run, dev, opts, pos):
+    """`device orientation get`: SpringBoard's current interface orientation, passed through —
+    it is the lockdown springboard service's answer (an orientation code), not the devicecontrol
+    feature's, since that feature has no get."""
+    out = run("springboard", "orientation", "--udid", dev)
+    sys.stdout.write(out)
+    try:
+        return {"deviceOrientation": int(out.strip())}
+    except ValueError:
+        return {}
+
+
 def dc_orientation_rotate(run, dev, opts, pos):
     """`device orientation rotate`: a 90-degree step left (CCW) or right (CW) through the
     devicecontrol orientation feature; the service's reply carries the resulting orientation."""
@@ -1054,6 +1067,7 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "pasteboard", "paste"): (dc_pasteboard_paste, None, False),
                    ("device", "info", "appearance"): (dc_info_appearance, None, False),
                    ("device", "settings", "appearance"): (dc_settings_appearance, None, False),
+                   ("device", "orientation", "get"): (dc_orientation_get, None, False),
                    ("device", "orientation", "rotate"): (dc_orientation_rotate,
                                                          "a rotation direction (left or right)", False),
                    ("device", "info", "displays"): (dc_info_displays, None, False),
