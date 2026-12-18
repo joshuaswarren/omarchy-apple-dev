@@ -50,6 +50,11 @@ elif a[:3] == ["developer", "dvt", "launch"]:
     print("Process launched with pid 4321")
 elif a[:3] == ["developer", "dvt", "proclist"]:
     print(os.environ["FAKE_PROCS"])
+elif a[:3] == ["developer", "dvt", "is-running-pid"]:
+    # The argv log already counts this call: answer "true" for FAKE_RUNNING_POLLS calls, then "false".
+    n = int(os.environ.get("FAKE_RUNNING_POLLS", "0"))
+    calls = open(os.environ["FAKE_PMD3_LOG"]).read().count("is-running-pid")
+    print("true" if calls <= n else "false")
 elif a[:2] == ["amfi", "developer-mode-status"]:
     if os.environ.get("FAKE_DEV_MODE_FAIL"):
         sys.stderr.write("ERROR: Developer Mode is not available on this device\\n")
@@ -71,7 +76,7 @@ PROCS_LIST = [
 
 class Devicectl(unittest.TestCase):
     def run_devicectl(self, *args, fail=False, silent_fail=False, json_output=True, dev_mode="true",
-                      dev_mode_fail=False):
+                      dev_mode_fail=False, running_polls=0):
         with tempfile.TemporaryDirectory() as tmp:
             pmd3 = Path(tmp) / "pymobiledevice3"
             pmd3.write_text(FAKE)
@@ -80,7 +85,8 @@ class Devicectl(unittest.TestCase):
             out = Path(tmp) / "out.json"
             env = {**os.environ, "PYMOBILEDEVICE3": str(pmd3), "FAKE_PMD3_LOG": str(log),
                    "FAKE_USBMUX": json.dumps(USBMUX_LIST), "FAKE_APPS": json.dumps(APPS_LIST),
-                   "FAKE_PROCS": json.dumps(PROCS_LIST), "FAKE_DEV_MODE": dev_mode}
+                   "FAKE_PROCS": json.dumps(PROCS_LIST), "FAKE_DEV_MODE": dev_mode,
+                   "FAKE_RUNNING_POLLS": str(running_polls)}
             if fail:
                 env["FAKE_PMD3_FAIL"] = "1"
             if silent_fail:
@@ -286,6 +292,111 @@ class DevicectlProcesses(unittest.TestCase):
 
     def test_process_terminate_needs_a_pid(self):
         r, calls, _ = self.run_devicectl("device", "process", "terminate", "--device", UDID)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("pid", r.stderr.lower())
+
+
+class DevicectlProcessControl(unittest.TestCase):
+    """`device process signal/suspend/resume` send signals through dvt signal;
+    `device process awaitTermination` polls dvt is-running-pid until the process is gone."""
+
+    def setUp(self):
+        self._d = Devicectl()
+
+    def run_devicectl(self, *args, **kw):
+        return self._d.run_devicectl(*args, **kw)
+
+    def test_process_signal_sends_a_named_signal(self):
+        r, calls, doc = self.run_devicectl("device", "process", "signal", "--device", UDID,
+                                         "-p", "4321", "-s", "SIGUSR1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "signal", "4321", "--signal-name", "USR1", "--udid", UDID],
+                      calls)
+        self.assertIn("SIGUSR1", r.stdout)
+        self.assertEqual(doc["result"]["signalled"],
+                         {"processIdentifier": 4321, "signal": "SIGUSR1"})
+
+    def test_process_signal_accepts_a_bare_name(self):
+        r, calls, _ = self.run_devicectl("device", "process", "signal", "--device", UDID,
+                                       "-p", "42", "--signal", "term")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "signal", "42", "--signal-name", "TERM", "--udid", UDID],
+                      calls)
+
+    def test_process_signal_accepts_a_number(self):
+        r, calls, _ = self.run_devicectl("device", "process", "signal", "--device", UDID,
+                                       "4321", "-s", "9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "signal", "4321", "9", "--udid", UDID], calls)
+
+    def test_process_signal_needs_the_signal_option(self):
+        r, calls, _ = self.run_devicectl("device", "process", "signal", "--device", UDID, "-p", "4321")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--signal", r.stderr)
+
+    def test_process_signal_refuses_an_unknown_name(self):
+        r, calls, _ = self.run_devicectl("device", "process", "signal", "--device", UDID,
+                                       "-p", "4321", "-s", "NOSUCHSIG")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("unknown signal", r.stderr)
+
+    def test_process_signal_needs_a_pid(self):
+        r, calls, _ = self.run_devicectl("device", "process", "signal", "--device", UDID,
+                                       "-s", "TERM")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("pid", r.stderr.lower())
+
+    def test_process_suspend_sends_sigstop(self):
+        r, calls, doc = self.run_devicectl("device", "process", "suspend", "--device", UDID, "4321")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "signal", "4321", "--signal-name", "STOP", "--udid", UDID],
+                      calls)
+        self.assertIn("Process 4321 suspended.", r.stdout)
+        self.assertEqual(doc["result"]["signalled"]["signal"], "SIGSTOP")
+
+    def test_process_resume_sends_sigcont(self):
+        r, calls, _ = self.run_devicectl("device", "process", "resume", "--device", UDID,
+                                       "--pid", "4321")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["developer", "dvt", "signal", "4321", "--signal-name", "CONT", "--udid", UDID],
+                      calls)
+        self.assertIn("Process 4321 resumed.", r.stdout)
+
+    def test_await_termination_returns_once_the_process_is_gone(self):
+        r, calls, doc = self.run_devicectl("device", "process", "awaitTermination", "--device", UDID,
+                                         "-p", "4321")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "dvt", "is-running-pid", "4321", "--udid", UDID]])
+        self.assertIn("Process 4321 terminated.", r.stdout)
+        self.assertEqual(doc["result"]["terminated"], {"processIdentifier": 4321})
+
+    def test_await_termination_polls_until_the_process_exits(self):
+        r, calls, _ = self.run_devicectl("device", "process", "awaitTermination", "--device", UDID,
+                                       "-p", "4321", running_polls=2)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "dvt", "is-running-pid", "4321", "--udid", UDID]] * 3)
+
+    def test_await_termination_honors_the_timeout(self):
+        r, calls, doc = self.run_devicectl("device", "process", "awaitTermination", "--device", UDID,
+                                         "-p", "4321", "--timeout", "0", running_polls=99)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [["developer", "dvt", "is-running-pid", "4321", "--udid", UDID]])
+        self.assertIn("timed out", r.stderr)
+        self.assertEqual(doc["info"]["outcome"], "failed")
+
+    def test_await_termination_needs_a_numeric_timeout(self):
+        r, calls, _ = self.run_devicectl("device", "process", "awaitTermination", "--device", UDID,
+                                       "-p", "4321", "-t", "soon")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("numeric --timeout", r.stderr)
+
+    def test_await_termination_needs_a_pid(self):
+        r, calls, _ = self.run_devicectl("device", "process", "awaitTermination", "--device", UDID)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("pid", r.stderr.lower())
