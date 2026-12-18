@@ -50,7 +50,13 @@ companion-proxy paired-device registry; pair/unpair/set-active are watch↔phone
 no route and stay unrouted) and device settings reset (`profile erase-device` — factory erase,
 DESTRUCTIVE like Apple's; its preserve-data-plan/proximity knobs stay at pmd3's defaults), and
 device info ddiServices (the RSD-advertised developer services; Apple's default --auto-mount-ddis
-mounts/updates the image first via mounter auto-mount, --no-auto-mount-ddis skips it), with
+mounts/updates the image first via mounter auto-mount, --no-auto-mount-ddis skips it), and
+manage ddis clean (purges pmd3's downloaded-DDI cache — Xcode_iOS_DDI_Personalized plus a
+downloaded Xcode.app image store under its home folder; a local operation needing no device,
+like profile validate. `manage ddis` and `manage ddis update` stay unrouted), and
+list preferredDDI (the host's cached DDI preference — the personalized image's
+BuildManifest.plist build plus a downloaded Xcode.app store; `manage ddis`/`update` stay
+unrouted), with
 devicectl's -j/--json-output —
 '-', '/dev/stdout' and '/dev/fd/1' put the document on stdout and move human output to stderr, as
 Apple's does. Apple's list-style FILTERING OPTIONS are honored where they have an equivalent:
@@ -1215,6 +1221,62 @@ def dc_manage_unpair(run, dev, opts, pos):
     return {}
 
 
+def _pmd3_home():
+    """pymobiledevice3's data dir, mirroring its own rules: an existing ~/.pymobiledevice3
+    wins over $XDG_DATA_HOME/pymobiledevice3 (default ~/.local/share/pymobiledevice3)."""
+    legacy = os.path.expanduser("~/.pymobiledevice3")
+    if os.path.isdir(legacy):
+        return legacy
+    xdg = os.environ.get("XDG_DATA_HOME", "")
+    base = xdg if os.path.isabs(xdg) else os.path.expanduser("~/.local/share")
+    return os.path.join(base, "pymobiledevice3")
+
+
+def dc_list_preferred_ddi(run, dev, opts, pos):
+    """`list preferredDDI`: the DDI the host prefers — pmd3's cached personalized image
+    (BuildManifest.plist ProductBuildVersion/ProductVersion) plus a downloaded classic
+    Xcode.app image store under its home folder. Reads the cache only; no device needed."""
+    home = _pmd3_home()
+    ddis = []
+    manifest = os.path.join(home, "Xcode_iOS_DDI_Personalized", "BuildManifest.plist")
+    if os.path.exists(manifest):
+        try:
+            info = plistlib.loads(open(manifest, "rb").read())
+        except (plistlib.InvalidFileException, OSError):
+            info = {}
+        ddis.append({"path": os.path.dirname(manifest), "type": "personalized",
+                     "productBuildVersion": info.get("ProductBuildVersion"),
+                     "productVersion": info.get("ProductVersion")})
+    xcode_store = os.path.join(home, "Xcode.app")
+    if os.path.isdir(xcode_store):
+        ddis.append({"path": xcode_store, "type": "classic",
+                     "productBuildVersion": None, "productVersion": None})
+    if ddis:
+        for d in ddis:
+            print(f"{d['type']}: {d['path']}"
+                  + (f" (build {d['productBuildVersion']}, iOS {d['productVersion']})"
+                     if d["productBuildVersion"] else ""))
+    else:
+        print("No downloaded DDI is cached; mounter auto-mount fetches one on first use.")
+    return {"ddis": ddis}
+
+
+def dc_manage_ddis_clean(run, dev, opts, pos):
+    """`manage ddis clean`: purge the host's downloaded DDIs — pmd3's cache under its home
+    folder (Xcode_iOS_DDI_Personalized plus a downloaded Xcode.app image store), the same
+    bytes `mounter auto-mount` re-fetches on next use. Local like profile validate."""
+    removed = []
+    for name in ("Xcode_iOS_DDI_Personalized", "Xcode.app"):
+        path = os.path.join(_pmd3_home(), name)
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+            removed.append(path)
+            print(f"Removed cached DDI store {path}")
+    if not removed:
+        print("No downloaded DDIs cached.")
+    return {"removed": removed}
+
+
 def dc_info_files(run, dev, opts, pos):
     """`device info files`: the file-service's directory list for a domain. Like Apple's it
     recurses by default — each entry is probed with `stat` to learn whether it is a directory —
@@ -1375,6 +1437,8 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                                                                  None, False),
                    ("manage", "pair"): (dc_manage_pair, None, False),
                    ("manage", "unpair"): (dc_manage_unpair, None, False),
+                   ("manage", "ddis", "clean"): (dc_manage_ddis_clean, None, False),
+                   ("list", "preferredDDI"): (dc_list_preferred_ddi, None, False),
                    ("device", "pairings", "list"): (dc_pairings_list, None, False),
                    ("device", "settings", "reset"): (dc_settings_reset, None, False),
                    ("device", "info", "ddiServices"): (dc_info_ddi_services, None, False)}
@@ -1414,7 +1478,8 @@ def dc_resolve_device(run, want):
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
     """Why this call cannot run, in devicectl's words, or None."""
-    local = verb == ("device", "profile", "validate")
+    local = verb in (("device", "profile", "validate"), ("manage", "ddis", "clean"),
+                     ("list", "preferredDDI"))
     if not local and verb[0] != "list" and not opts.get("device"):
         return f"devicectl {' '.join(verb)} needs --device <uuid|ecid|serial|udid|name>"
     if needs and not pos:
@@ -1496,7 +1561,8 @@ def devicectl(args):
         return devicectl_finish(None, args, error=str(e))
     if opts.get("--help") or opts.get("-h"):
         doc = (handler.__doc__ or "").strip().split("\n")[0]
-        dev_flag = "" if verb in (("list", "devices"), ("device", "profile", "validate")) \
+        dev_flag = "" if verb in (("list", "devices"), ("device", "profile", "validate"),
+                                  ("manage", "ddis", "clean"), ("list", "preferredDDI")) \
             else " --device <uuid|ecid|serial_number|udid|name|dns_name>"
         sys.stdout.write(f"USAGE: devicectl {' '.join(verb)}{dev_flag} [options]\n\n{doc}\n")
         return 0
@@ -1537,7 +1603,8 @@ def devicectl(args):
 
         dev = opts.get("device")
         if dev and verb[0] != "list" and verb not in (("device", "profile", "validate"),
-                                                    ("device", "info", "details")):
+                                                    ("device", "info", "details"),
+                                                    ("manage", "ddis", "clean")):
             # info details fetches the record itself; it resolves names in the handler.
             dev = dc_resolve_device(run, dev)
         if json_out in JSON_STDOUT:
