@@ -15,10 +15,12 @@ process signal/suspend/resume, device process awaitTermination, device info
 apps, device info processes, device info details, device capture screenshot, device copy to/from
 (appDataContainer, plus systemCrashLogs for copy from via `crash pull`; `mobileData` is a Linux-only
 name for the AFC media root — Apple's domain list is
-temporary/appDataContainer/appGroupDataContainer/systemCrashLogs), and device sysdiagnose
+temporary/appDataContainer/appGroupDataContainer/systemCrashLogs), device sysdiagnose
 (the CoreDevice sysdiagnose service gathers the archive and downloads it; a missing --destination lands in a
 unique temporary directory like Apple's, and --gather-full-logs/--dry-run-only/-j - stay refused because the
-service offers no equivalent), with devicectl's -j/--json-output. And
+service offers no equivalent), and device notification post/observe (the device's notification_proxy;
+repeatable --name, and observe is bounded by --session-timeout, default 300s, which must be less than
+--timeout like Apple's), with devicectl's -j/--json-output. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
@@ -330,6 +332,7 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "-s": "signal", "--signal": "signal",
                     "--source": "source", "--destination": "destination",
                     "--domain-type": "domain_type", "--domain-identifier": "domain_id",
+                    "--name": "names", "--session-timeout": "session_timeout",
                     "--username": None, "-t": "timeout", "--timeout": "timeout", "--log-output": None}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
@@ -344,17 +347,25 @@ def devicectl_options(tokens, passthrough):
             pos.append(a)
         elif name in DEVICECTL_VALUED:
             v = val if eq else next(it, None)
-            if DEVICECTL_VALUED[name]:
-                opts[DEVICECTL_VALUED[name]] = v
+            key = DEVICECTL_VALUED[name]
+            if key == "names":
+                opts.setdefault("names", []).append(v)
+            elif key:
+                opts[key] = v
         elif name not in DEVICECTL_IGNORED:
             opts[name] = True
     return opts, pos
 
 
 def pmd3_runner(pmd):
-    """Run a pymobiledevice3 command; its stdout, or RuntimeError with its last error line."""
-    def run(*cmd):
-        r = subprocess.run([pmd, *cmd], capture_output=True, text=True)
+    """Run a pymobiledevice3 command; its stdout, or RuntimeError with its last error line.
+    With timeout= the child is killed after that many seconds and its partial stdout returned —
+    that is an answer, not a failure, for `notification observe` bounded by --session-timeout."""
+    def run(*cmd, timeout=None):
+        try:
+            r = subprocess.run([pmd, *cmd], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            return (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         if r.returncode:
             lines = [ln for ln in (r.stderr + r.stdout).splitlines() if ln.strip()]
             raise RuntimeError(lines[-1] if lines else f"pymobiledevice3 {cmd[0]} exited {r.returncode}")
@@ -638,6 +649,51 @@ def dc_sysdiagnose(run, dev, opts, pos):
     return {"sysdiagnosePath": out}
 
 
+def dc_notification_post(run, dev, opts, pos):
+    """`device notification post`: one or more Darwin notifications via the device's
+    notification_proxy — Apple's repeatable --name becomes the service's positional names."""
+    names = opts.get("names") or []
+    if not names:
+        raise RuntimeError("devicectl device notification post needs --name <name> "
+                           "(repeat it to post several)")
+    run("notification", "post", *names, "--udid", dev)
+    print("Posted " + ", ".join(names) + ".")
+    return {"postedNotifications": names}
+
+
+def dc_notification_observe(run, dev, opts, pos):
+    """`device notification observe`: watch the given Darwin notifications until the session
+    ends. Apple's --session-timeout (default 300, and it must be less than --timeout) bounds
+    the listen; pymobiledevice3's observe runs until killed, so the bound is applied by the
+    runner and whatever arrived before it is the answer."""
+    names = opts.get("names") or []
+    if not names:
+        raise RuntimeError("devicectl device notification observe needs --name <name> "
+                           "(repeat it to observe several)")
+    try:
+        session_timeout = float(opts.get("session_timeout") or 300)
+    except ValueError:
+        raise RuntimeError("devicectl device notification observe: --session-timeout must be seconds")
+    if session_timeout <= 0:
+        raise RuntimeError("devicectl device notification observe: --session-timeout must be positive")
+    timeout = opts.get("timeout")
+    if timeout is not None:
+        try:
+            timeout = float(timeout)
+        except ValueError:
+            raise RuntimeError("devicectl device notification observe: --timeout must be seconds")
+        if session_timeout >= timeout:
+            raise RuntimeError(f"devicectl device notification observe: --session-timeout "
+                               f"({session_timeout:g}) must be less than --timeout ({timeout:g})")
+        session_timeout = min(session_timeout, timeout)
+    out = run("notification", "observe", *names, "--udid", dev, timeout=session_timeout)
+    for line in out.splitlines():
+        if line.strip():
+            print(line)
+    seen = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    return {"observedNotifications": seen}
+
+
 # verb -> (handler, what it needs after the options if anything, passes the app's own arguments through)
 DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "install", "app"): (dc_install_app, "the app", False),
@@ -654,7 +710,9 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "capture", "screenshot"): (dc_capture_screenshot, None, False),
                    ("device", "copy", "to"): (dc_copy("to"), None, False),
                    ("device", "copy", "from"): (dc_copy("from"), None, False),
-                   ("device", "sysdiagnose"): (dc_sysdiagnose, None, False)}
+                   ("device", "sysdiagnose"): (dc_sysdiagnose, None, False),
+                   ("device", "notification", "post"): (dc_notification_post, None, False),
+                   ("device", "notification", "observe"): (dc_notification_observe, None, False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
