@@ -1996,6 +1996,15 @@ class DevicectlGlobalSurface(Devicectl):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("numeric", r.stderr)
 
+    def test_a_valued_option_with_no_value_is_an_error(self):
+        for argv in (("device", "reboot", "--device"),
+                     ("list", "devices", "-j"),
+                     ("device", "info", "apps", "--device", UDID, "--sort-by")):
+            r = subprocess.run([str(XCRUN), "devicectl", *argv],
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertIn("needs a value", r.stderr, argv)
+
 
 if __name__ == "__main__":
     unittest.main()

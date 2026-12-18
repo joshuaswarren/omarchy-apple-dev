@@ -412,6 +412,8 @@ def devicectl_options(tokens, passthrough):
             pos.append(a)
         elif name in DEVICECTL_VALUED:
             v = val if eq else next(it, None)
+            if v is None:
+                raise RuntimeError(f"devicectl: {name} needs a value")
             key = DEVICECTL_VALUED[name]
             if key in ("names", "files", "columns_list"):
                 opts.setdefault(key, []).append(v)
@@ -1484,7 +1486,10 @@ def devicectl(args):
         sys.stderr.write(f"xcrun devicectl {' '.join(args)}: not routed on Linux (device-run.sh drives the phone)\n")
         return 1
     handler, needs, passthrough = DEVICECTL_VERBS[verb]
-    opts, pos = devicectl_options(args[len(verb):], passthrough)
+    try:
+        opts, pos = devicectl_options(args[len(verb):], passthrough)
+    except (RuntimeError, ValueError) as e:
+        return devicectl_finish(None, args, error=str(e))
     if opts.get("--help") or opts.get("-h"):
         doc = (handler.__doc__ or "").strip().split("\n")[0]
         dev_flag = "" if verb in (("list", "devices"), ("device", "profile", "validate")) \
@@ -1516,11 +1521,12 @@ def devicectl(args):
                 raise RuntimeError(f"devicectl needs a numeric --timeout, not {t}")
             base_run = run
 
-            def run(*cmd, timeout=None):
+            def run(*cmd, timeout=None, input=None):
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise RuntimeError(f"devicectl: command timed out after {t}s")
-                return base_run(*cmd, timeout=min(timeout, left) if timeout is not None else left)
+                return base_run(*cmd, timeout=min(timeout, left) if timeout is not None else left,
+                                input=input)
 
         dev = opts.get("device")
         if dev and verb[0] != "list" and verb not in (("device", "profile", "validate"),
