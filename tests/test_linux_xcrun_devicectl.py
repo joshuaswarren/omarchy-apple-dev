@@ -1364,10 +1364,20 @@ class DevicectlSimulateLocation(Devicectl):
             "device", "simulate", "location", "coordinate", "-j", "{out}", "--device", UDID,
             "--latitude", "37.7749", "--longitude", "-122.4194")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(calls, [["developer", "simulate-location", "set", "37.7749",
-                                  "-122.4194", "--udid", UDID]])
+        self.assertEqual(calls, [["developer", "simulate-location", "set", "--udid", UDID,
+                                  "--", "37.7749", "-122.4194"]])
         self.assertEqual(doc["result"], {"location": {"latitude": 37.7749,
                                                       "longitude": -122.4194}})
+
+    def test_coordinate_puts_negative_values_after_the_separator(self):
+        # w71 CHANGES on #252: click reads a leading "-" as an option unless the
+        # coordinates follow a "--" separator; options must come before it.
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "coordinate", "-j", "{out}", "--device", UDID,
+            "--latitude", "-33.8688", "--longitude", "151.2093")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "simulate-location", "set", "--udid", UDID,
+                                  "--", "-33.8688", "151.2093"]])
 
     def test_coordinate_needs_both_angles_and_numeric_ones(self):
         r, calls, _ = self.run_devicectl(
