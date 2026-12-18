@@ -43,7 +43,7 @@ Apple domain enum, recursing by default — each entry's fileType comes from a s
 location service lists the scenarios; coordinate and clear drive the DVT simulate-location service,
 the iOS <17 channel — newer devices fail at the service; route and scenario have no equivalent and
 stay unrouted), and manage pair/unpair (the lockdown pairing service — the device asks Trust This
-Computer), with devicectl's -j/--json-output. And
+Computer) and device rename (the lockdown DeviceName value), with devicectl's -j/--json-output. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
@@ -1010,6 +1010,17 @@ def dc_manage_pair(run, dev, opts, pos):
     return {}
 
 
+def dc_rename(run, dev, opts, pos):
+    """`device rename`: the lockdown DeviceName value — the same user-visible name Apple's
+    rename writes."""
+    names = opts.get("names") or []
+    if len(names) != 1:
+        raise RuntimeError("devicectl device rename needs exactly one --name <name>")
+    run("lockdown", "device-name", names[0], "--udid", dev)
+    print(f"Renamed to {names[0]}.")
+    return {}
+
+
 def dc_manage_unpair(run, dev, opts, pos):
     """`manage unpair`: remove this host's pairing and its local record."""
     run("lockdown", "unpair", "--udid", dev)
@@ -1109,6 +1120,7 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "info", "details"): (dc_info_details, None, False),
                    ("device", "info", "lockState"): (dc_info_lockstate, None, False),
                    ("device", "reboot"): (dc_reboot, None, False),
+                   ("device", "rename"): (dc_rename, None, False),
                    ("device", "capture", "screenshot"): (dc_capture_screenshot, None, False),
                    ("device", "copy", "to"): (dc_copy("to"), None, False),
                    ("device", "copy", "from"): (dc_copy("from"), None, False),
