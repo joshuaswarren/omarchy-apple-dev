@@ -99,7 +99,10 @@ elif a[:2] in (["provision", "install"], ["profile", "install"]):
 elif a[:3] == ["developer", "core-device", "get-lockstate"]:
     print('{"lockState": "unlocked"}')
 elif a[:3] == ["developer", "core-device", "copy"]:
-    print(f"copied {len(a[3])} chars")
+    text = sys.stdin.read()
+    with open(os.environ["FAKE_PMD3_LOG"], "a") as f:
+        f.write(json.dumps(["<stdin>", text]) + "\\n")
+    print(f"copied {len(text)} chars")
 elif a[:3] == ["developer", "core-device", "paste"]:
     sys.stdout.write("device clipboard text")
 elif a[:2] == ["diagnostics", "restart"]:
@@ -999,8 +1002,8 @@ class DevicectlPasteboard(Devicectl):
             "device", "pasteboard", "copy", "-j", "{out}", "--device", UDID,
             stdin_text="hello clipboard")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(calls, [["developer", "core-device", "copy", "hello clipboard",
-                                  "--udid", UDID]])
+        self.assertEqual(calls, [["developer", "core-device", "copy", "--udid", UDID],
+                                 ["<stdin>", "hello clipboard"]])
         self.assertEqual(doc["result"], {"pasteboardItems": [{"uti": "public.utf8-plain-text"}]})
 
     def test_copy_file_contents_become_the_pasteboard_text(self):
@@ -1011,8 +1014,8 @@ class DevicectlPasteboard(Devicectl):
                 "device", "pasteboard", "copy", "-j", "{out}", "--device", UDID,
                 "--file", f.name)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(calls, [["developer", "core-device", "copy", "file text",
-                                      "--udid", UDID]])
+            self.assertEqual(calls, [["developer", "core-device", "copy", "--udid", UDID],
+                                     ["<stdin>", "file text"]])
         finally:
             os.unlink(f.name)
 
@@ -1021,8 +1024,25 @@ class DevicectlPasteboard(Devicectl):
             "device", "pasteboard", "copy", "-j", "{out}", "--device", UDID,
             "--device-pasteboard", "com.apple.find", stdin_text="x")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(calls, [["developer", "core-device", "copy", "x",
-                                  "--udid", UDID, "--pasteboard", "com.apple.find"]])
+        self.assertEqual(calls, [["developer", "core-device", "copy", "--udid", UDID,
+                                  "--pasteboard", "com.apple.find"],
+                                 ["<stdin>", "x"]])
+
+    def test_copy_text_starting_with_a_dash_is_not_misparsed(self):
+        # wG1 CHANGES on #249: a leading "-" used to parse as a pmd3 option.
+        r, calls, _ = self.run_devicectl(
+            "device", "pasteboard", "copy", "-j", "{out}", "--device", UDID,
+            stdin_text="- item --pasteboard")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls[-1], ["<stdin>", "- item --pasteboard"])
+
+    def test_copy_accepts_a_nul_byte_in_the_text(self):
+        # wG1 CHANGES on #249: NUL in argv raised ValueError out of subprocess.
+        r, calls, _ = self.run_devicectl(
+            "device", "pasteboard", "copy", "-j", "{out}", "--device", UDID,
+            stdin_text="a\x00b")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls[-1], ["<stdin>", "a\x00b"])
 
     def test_copy_refuses_a_non_text_type(self):
         r, calls, _ = self.run_devicectl(

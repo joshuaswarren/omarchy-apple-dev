@@ -370,9 +370,10 @@ def pmd3_runner(pmd):
     """Run a pymobiledevice3 command; its stdout, or RuntimeError with its last error line.
     With timeout= the child is killed after that many seconds and its partial stdout returned —
     that is an answer, not a failure, for `notification observe` bounded by --session-timeout."""
-    def run(*cmd, timeout=None):
+    def run(*cmd, timeout=None, input=None):
         try:
-            r = subprocess.run([pmd, *cmd], capture_output=True, text=True, timeout=timeout)
+            r = subprocess.run([pmd, *cmd], capture_output=True, text=True, timeout=timeout,
+                               input=input)
         except subprocess.TimeoutExpired as e:
             return (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         if r.returncode:
@@ -823,7 +824,10 @@ def dc_pasteboard_copy(run, dev, opts, pos):
     else:
         text = sys.stdin.read()
     pb = opts.get("device_pasteboard")
-    run("developer", "core-device", "copy", text, "--udid", dev, *(["--pasteboard", pb] if pb else []))
+    # The text goes over stdin, never argv: a leading "-" would parse as an option and a
+    # NUL would blow up subprocess, while the service reads stdin when no argument is given.
+    run("developer", "core-device", "copy", "--udid", dev,
+        *(["--pasteboard", pb] if pb else []), input=text)
     print("Copied text to the device pasteboard.")
     return {"pasteboardItems": [{"uti": "public.utf8-plain-text"}]}
 
