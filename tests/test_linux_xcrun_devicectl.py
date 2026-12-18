@@ -75,6 +75,14 @@ elif a[:3] == ["developer", "core-device", "sysdiagnose"]:
     with open(out, "wb") as f:
         f.write(b"FAKESYSDIAGNOSE")
     print(f"sysdiagnose written to {out}")
+elif a[:2] == ["notification", "post"]:
+    pass
+elif a[:2] == ["notification", "observe"]:
+    # Two observations land quickly, then the listener runs on until killed.
+    print(a[2], flush=True)
+    print("com.example.other", flush=True)
+    import time
+    time.sleep(60)
 """
 
 # `pymobiledevice3 developer dvt proclist`: the instrumented runningProcesses records.
@@ -741,6 +749,72 @@ class DevicectlSysdiagnose(unittest.TestCase):
         self.assertEqual(doc["info"]["outcome"], "failed")
         self.assertIn("Device is not connected",
                       doc["error"]["userInfo"]["NSLocalizedDescription"]["string"])
+
+
+class DevicectlNotification(unittest.TestCase):
+    """`device notification post/observe`: Darwin notifications through the device's
+    notification_proxy, as `pymobiledevice3 notification post|observe`."""
+
+    def setUp(self):
+        self._d = Devicectl()
+
+    def run_devicectl(self, *args, **kw):
+        return self._d.run_devicectl(*args, **kw)
+
+    def test_post_sends_each_name_positionally(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "notification", "post", "-j", "{out}", "--device", UDID,
+            "--name", "com.example.first", "--name", "com.example.second", json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["notification", "post", "com.example.first", "com.example.second",
+                                  "--udid", UDID]])
+        self.assertEqual(doc["result"]["postedNotifications"],
+                         ["com.example.first", "com.example.second"])
+        self.assertIn("com.example.first", r.stdout)
+
+    def test_post_needs_a_name(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "notification", "post", "-j", "{out}", "--device", UDID, json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--name", r.stderr)
+        self.assertEqual(doc["info"]["outcome"], "failed")
+
+    def test_observe_reports_what_arrived_before_the_session_timeout(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "notification", "observe", "-j", "{out}", "--device", UDID,
+            "--name", "com.example.first", "--session-timeout", "1", json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["notification", "observe", "com.example.first", "--udid", UDID]])
+        self.assertEqual(doc["result"]["observedNotifications"],
+                         ["com.example.first", "com.example.other"])
+        self.assertIn("com.example.other", r.stdout)
+
+    def test_observe_needs_a_name(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "notification", "observe", "-j", "{out}", "--device", UDID,
+            "--session-timeout", "1", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--name", r.stderr)
+
+    def test_observe_refuses_a_session_timeout_not_below_timeout(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "notification", "observe", "-j", "{out}", "--device", UDID,
+            "--name", "com.example.first", "--session-timeout", "30", "--timeout", "30",
+            json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--session-timeout", r.stderr)
+        self.assertIn("--timeout", r.stderr)
+
+    def test_observe_refuses_a_nonpositive_session_timeout(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "notification", "observe", "-j", "{out}", "--device", UDID,
+            "--name", "com.example.first", "--session-timeout", "0", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--session-timeout", r.stderr)
 
 
 if __name__ == "__main__":
