@@ -83,6 +83,19 @@ elif a[:2] == ["notification", "observe"]:
     print("com.example.other", flush=True)
     import time
     time.sleep(60)
+elif a[:2] == ["provision", "list"]:
+    print('[{"Name": "Dev Prov", "UUID": "3f2504e0-4f89-11d3-9a0c-0305e82c3301",'
+          ' "ExpirationDate": "2027-01-01"}]')
+elif a[:2] == ["profile", "list"]:
+    print('{"ProfileMetadata": {"com.example.vpn": {"PayloadIdentifier": "com.example.vpn",'
+          ' "UUID": "cfg-1"}}}')
+elif a[:2] in (["provision", "remove"], ["profile", "remove"]):
+    if "missing" in a[2]:
+        sys.stderr.write("ERROR: profile not found on device\\n")
+        sys.exit(1)
+    print(f"removed {a[2]}")
+elif a[:2] in (["provision", "install"], ["profile", "install"]):
+    print(f"installed {a[2]}")
 """
 
 # `pymobiledevice3 developer dvt proclist`: the instrumented runningProcesses records.
@@ -815,6 +828,120 @@ class DevicectlNotification(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("--session-timeout", r.stderr)
+
+
+class DevicectlProfile(Devicectl):
+    PROV_UUID = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+
+    def _profiles(self, *names):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return {n: (p := os.path.join(tmp.name, n)) and Path(p).touch() or p for n in names}
+
+    def test_install_routes_a_mobileprovision_to_misagent(self):
+        f = self._profiles("dev.mobileprovision")["dev.mobileprovision"]
+        r, calls, doc = self.run_devicectl(
+            "device", "profile", "install", "-j", "{out}", "--device", UDID, f, json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["provision", "install", f, "--udid", UDID]])
+        self.assertEqual(doc["result"]["installedProfiles"], [{"path": f, "type": "provisioning"}])
+
+    def test_install_routes_a_mobileconfig_to_mobileconfig_service(self):
+        f = self._profiles("vpn.mobileconfig")["vpn.mobileconfig"]
+        r, calls, doc = self.run_devicectl(
+            "device", "profile", "install", "-j", "{out}", "--device", UDID, f, json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["profile", "install", f, "--udid", UDID]])
+        self.assertEqual(doc["result"]["installedProfiles"], [{"path": f, "type": "configuration"}])
+
+    def test_install_type_forces_the_route_for_an_unknown_suffix(self):
+        f = self._profiles("corp.profile")["corp.profile"]
+        r, calls, _ = self.run_devicectl(
+            "device", "profile", "install", "-j", "{out}", "--device", UDID, f,
+            "--type", "provisioning", json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["provision", "install", f, "--udid", UDID]])
+
+    def test_install_refuses_an_unknown_suffix_without_type(self):
+        f = self._profiles("corp.profile")["corp.profile"]
+        r, calls, _ = self.run_devicectl(
+            "device", "profile", "install", "-j", "{out}", "--device", UDID, f, json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--type", r.stderr)
+
+    def test_install_refuses_a_missing_file_before_any_service_call(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "profile", "install", "-j", "{out}", "--device", UDID,
+            "/nonexistent/x.mobileconfig", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+
+    def test_install_refuses_no_replace_existing(self):
+        f = self._profiles("vpn.mobileconfig")["vpn.mobileconfig"]
+        r, calls, _ = self.run_devicectl(
+            "device", "profile", "install", "-j", "{out}", "--device", UDID, f,
+            "--no-replace-existing", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--no-replace-existing", r.stderr)
+
+    def test_type_rejects_an_unknown_value(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "profile", "list", "-j", "{out}", "--device", UDID,
+            "--type", "wifi", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+
+    def test_list_unites_both_profile_stores(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "profile", "list", "-j", "{out}", "--device", UDID, json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["provision", "list", "--udid", UDID],
+                                 ["profile", "list", "--udid", UDID]])
+        self.assertEqual(doc["result"]["provisioningProfiles"][0]["UUID"], self.PROV_UUID)
+        self.assertIn("com.example.vpn", r.stdout)
+        self.assertIn("Dev Prov", r.stdout)
+
+    def test_list_type_filters_to_one_store(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "profile", "list", "-j", "{out}", "--device", UDID,
+            "--type", "provisioning", json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["provision", "list", "--udid", UDID]])
+
+    def test_remove_routes_a_uuid_to_misagent(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "profile", "remove", "-j", "{out}", "--device", UDID,
+            self.PROV_UUID, json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["provision", "remove", self.PROV_UUID, "--udid", UDID]])
+        self.assertEqual(doc["result"]["removedProfiles"],
+                         [{"identifier": self.PROV_UUID, "type": "provisioning"}])
+
+    def test_remove_routes_a_payload_identifier_to_mobileconfig(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "profile", "remove", "-j", "{out}", "--device", UDID,
+            "com.example.vpn", json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["profile", "remove", "com.example.vpn", "--udid", UDID]])
+        self.assertEqual(doc["result"]["removedProfiles"],
+                         [{"identifier": "com.example.vpn", "type": "configuration"}])
+
+    def test_remove_fails_without_force_when_the_profile_is_not_found(self):
+        r, _, _ = self.run_devicectl(
+            "device", "profile", "remove", "-j", "{out}", "--device", UDID,
+            "com.example.missing", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_force_removal_warns_and_continues_past_a_not_found(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "profile", "remove", "-j", "{out}", "--device", UDID,
+            "com.example.missing", "com.example.vpn", "--force-removal", json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--force-removal", r.stderr)
+        self.assertEqual(doc["result"]["removedProfiles"],
+                         [{"identifier": "com.example.vpn", "type": "configuration"}])
 
 
 if __name__ == "__main__":

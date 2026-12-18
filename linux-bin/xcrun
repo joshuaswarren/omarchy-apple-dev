@@ -18,9 +18,12 @@ name for the AFC media root — Apple's domain list is
 temporary/appDataContainer/appGroupDataContainer/systemCrashLogs), device sysdiagnose
 (the CoreDevice sysdiagnose service gathers the archive and downloads it; a missing --destination lands in a
 unique temporary directory like Apple's, and --gather-full-logs/--dry-run-only/-j - stay refused because the
-service offers no equivalent), and device notification post/observe (the device's notification_proxy;
+service offers no equivalent), device notification post/observe (the device's notification_proxy;
 repeatable --name, and observe is bounded by --session-timeout, default 300s, which must be less than
---timeout like Apple's), with devicectl's -j/--json-output. And
+--timeout like Apple's), and device profile install/list/remove (the misagent service carries
+.mobileprovision, MobileConfig carries .mobileconfig — type auto-detected like Apple's, --type forces;
+--no-replace-existing is refused since install-over-identifier always replaces), with devicectl's
+-j/--json-output. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
@@ -332,7 +335,7 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "-s": "signal", "--signal": "signal",
                     "--source": "source", "--destination": "destination",
                     "--domain-type": "domain_type", "--domain-identifier": "domain_id",
-                    "--name": "names", "--session-timeout": "session_timeout",
+                    "--name": "names", "--session-timeout": "session_timeout", "--type": "type",
                     "--username": None, "-t": "timeout", "--timeout": "timeout", "--log-output": None}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
@@ -695,6 +698,78 @@ def dc_notification_observe(run, dev, opts, pos):
 
 
 # verb -> (handler, what it needs after the options if anything, passes the app's own arguments through)
+PROFILE_ID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def dc_profile_type(opts, hint):
+    """provisioning|configuration: the explicit --type wins, else the hint (file suffix or id shape)."""
+    t = opts.get("type")
+    if t is not None and t not in ("provisioning", "configuration"):
+        raise RuntimeError(f"devicectl device profile: --type must be provisioning or configuration, not {t}")
+    return t or hint
+
+
+def dc_profile_install(run, dev, opts, pos):
+    """`device profile install`: .mobileprovision files go to the misagent service, .mobileconfig to
+    MobileConfig — Apple's own split. --replace-existing is Apple's default and the services' natural
+    behavior (an install over the same identifier replaces); --no-replace-existing cannot be honored."""
+    if opts.get("--no-replace-existing"):
+        raise RuntimeError("devicectl device profile install: --no-replace-existing is not supported "
+                           "(installing over an existing identifier always replaces)")
+    installed = []
+    for path in pos:
+        if not os.path.exists(path):
+            raise RuntimeError(f"devicectl device profile install: no such profile file: {path}")
+        t = dc_profile_type(opts, {".mobileprovision": "provisioning", ".mobileconfig": "configuration"}.get(
+            os.path.splitext(path)[1].lower()))
+        if t is None:
+            raise RuntimeError(f"devicectl device profile install: cannot tell the type of {path} "
+                               "(pass --type provisioning|configuration)")
+        run("provision" if t == "provisioning" else "profile", "install", path, "--udid", dev)
+        print(f"Installed {t} profile {path}")
+        installed.append({"path": path, "type": t})
+    return {"installedProfiles": installed}
+
+
+def dc_profile_list(run, dev, opts, pos):
+    """`device profile list`: the union of both profile stores; --type keeps one."""
+    t = dc_profile_type(opts, None)
+    prov = conf = None
+    if t != "configuration":
+        prov = json.loads(run("provision", "list", "--udid", dev) or "[]")
+        for p in prov:
+            print(f"{p.get('Name') or ''}  {p.get('UUID') or ''}  provisioning")
+    if t != "provisioning":
+        conf = json.loads(run("profile", "list", "--udid", dev) or "{}")
+        meta = conf.get("ProfileMetadata", conf) if isinstance(conf, dict) else {}
+        for name, p in sorted(meta.items()):
+            ident = p.get("PayloadIdentifier", name) if isinstance(p, dict) else name
+            print(f"{name}  {ident}  configuration")
+    return {"provisioningProfiles": prov, "configurationProfiles": conf}
+
+
+def dc_profile_remove(run, dev, opts, pos):
+    """`device profile remove`: UUID-shaped identifiers are provisioning profiles (misagent), anything
+    else a configuration-profile payload identifier (MobileConfig). --force-removal matches Apple's
+    'remove even if not found' — pmd3 cannot tell a not-found error from a transport one, so under it
+    a failed removal is a warning on stderr, not a command failure."""
+    force = bool(opts.get("--force-removal"))
+    removed = []
+    for ident in pos:
+        t = dc_profile_type(opts, "provisioning" if PROFILE_ID.match(ident) else "configuration")
+        try:
+            run("provision" if t == "provisioning" else "profile", "remove", ident, "--udid", dev)
+        except RuntimeError as e:
+            if not force:
+                raise
+            print(f"warning: removal of {ident} reported an error (kept going, --force-removal): {e}",
+                  file=sys.stderr)
+            continue
+        print(f"Removed {t} profile {ident}")
+        removed.append({"identifier": ident, "type": t})
+    return {"removedProfiles": removed}
+
+
 DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "install", "app"): (dc_install_app, "the app", False),
                    ("device", "uninstall", "app"): (dc_uninstall_app, "a bundle id", False),
@@ -712,7 +787,10 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "copy", "from"): (dc_copy("from"), None, False),
                    ("device", "sysdiagnose"): (dc_sysdiagnose, None, False),
                    ("device", "notification", "post"): (dc_notification_post, None, False),
-                   ("device", "notification", "observe"): (dc_notification_observe, None, False)}
+                   ("device", "notification", "observe"): (dc_notification_observe, None, False),
+                   ("device", "profile", "install"): (dc_profile_install, "a profile path", False),
+                   ("device", "profile", "list"): (dc_profile_list, None, False),
+                   ("device", "profile", "remove"): (dc_profile_remove, "a profile identifier", False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
