@@ -23,7 +23,6 @@ import plistlib
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -479,6 +478,15 @@ def dc_process_terminate(run, dev, opts, pos):
     return {"terminated": {"processIdentifier": pid}}
 
 
+# Darwin signal names 1-31, the same table pymobiledevice3's `dvt signal --signal-name`
+# accepts (cli/developer/dvt/__init__.py's Signals IntEnum): host-Python `signal` carries
+# Linux names instead, so it would reject EMT/INFO and accept PWR/STKFLT/RTMIN+.
+_DARWIN_SIGNALS = frozenset("""
+    HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM URG STOP TSTP
+    CONT CHLD TTIN TTOU IO XCPU XFSZ VTALRM PROF WINCH INFO USR1 USR2
+""".split())
+
+
 def dc_process_signal(run, dev, opts, pos):
     """`device process signal`: any signal by name or number. suspend/resume are this
     call with STOP/CONT — devicectl spells them as their own verbs."""
@@ -486,7 +494,7 @@ def dc_process_signal(run, dev, opts, pos):
     sig = str(opts.get("signal") or "").upper().removeprefix("SIG")
     if not sig:
         raise RuntimeError("devicectl device process signal needs --signal <name or number>")
-    if not sig.isdigit() and f"SIG{sig}" not in signal.Signals.__members__:
+    if not sig.isdigit() and sig not in _DARWIN_SIGNALS:
         raise RuntimeError(f"devicectl device process signal: unknown signal {opts['signal']}")
     dc_signal(run, dev, pid, sig)
     shown = sig if sig.isdigit() else "SIG" + sig

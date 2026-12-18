@@ -343,6 +343,24 @@ class DevicectlProcessControl(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("unknown signal", r.stderr)
 
+    def test_process_signal_accepts_darwin_only_names(self):
+        # Host signal.Signals lacks EMT/INFO; the device table is Darwin's 1-31.
+        for name in ("SIGEMT", "siginfo", "INFO"):
+            r, calls, _ = self.run_devicectl(
+                "device", "process", "signal", "--device", UDID, "-p", "7777", "-s", name)
+            self.assertEqual(r.returncode, 0, f"{name}: {r.stderr}")
+            want = name.upper().removeprefix("SIG")
+            self.assertIn(["developer", "dvt", "signal", "7777", "--signal-name", want,
+                           "--udid", UDID], calls)
+
+    def test_process_signal_refuses_linux_only_names(self):
+        # PWR/STKFLT/RTMIN exist on host Linux but not on the phone — the call would fail there.
+        for name in ("SIGPWR", "SIGSTKFLT", "SIGRTMIN", "SIGRTMAX"):
+            r, calls, _ = self.run_devicectl(
+                "device", "process", "signal", "--device", UDID, "-p", "7777", "-s", name)
+            self.assertNotEqual(r.returncode, 0, name)
+            self.assertIn("unknown signal", r.stderr)
+
     def test_process_signal_needs_a_pid(self):
         r, calls, _ = self.run_devicectl("device", "process", "signal", "--device", UDID,
                                        "-s", "TERM")
