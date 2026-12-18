@@ -146,6 +146,13 @@ elif a[:3] == ["developer", "core-device", "fetch-app-icon"]:
 elif a[:2] == ["diagnostics", "restart"]:
     if "--reconnect" in a:
         print(f"Device Reconnected ({a[a.index('--udid') + 1]}).")
+elif a[:2] == ["companion", "list"]:
+    print(json.dumps([{"DeviceName": "Joshua's Watch", "GizmoUDID": "watch-udid-1",
+                       "ProductType": "Watch6,8"},
+                      {"DeviceName": "Beats Fit", "GizmoUDID": "buds-udid-2",
+                       "ProductType": "BeatsFitPro1,1"}]))
+elif a[:2] == ["profile", "erase-device"]:
+    print("erase requested")
 """
 
 # `pymobiledevice3 developer dvt proclist`: the instrumented runningProcesses records.
@@ -1854,6 +1861,46 @@ class DevicectlInfoFiles(Devicectl):
         self.assertEqual(calls, [["developer", "core-device", "list-directory",
                                   "appDataContainer", ".", "--udid", UDID,
                                   "--identifier", "com.example.app"]])
+
+
+class DevicectlPairingsAndReset(Devicectl):
+    def test_pairings_list_prints_and_returns_rows(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "pairings", "list", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["companion", "list", "--udid", UDID]])
+        self.assertIn("Joshua's Watch", r.stdout)
+        self.assertIn("watch-udid-1", r.stdout)
+        self.assertEqual(len(doc["result"]["pairedDevices"]), 2)
+
+    def test_pairings_list_search_and_sort(self):
+        r, _, doc = self.run_devicectl(
+            "device", "pairings", "list", "-j", "{out}", "--device", UDID,
+            "--search", "watch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d["DeviceName"] for d in doc["result"]["pairedDevices"]],
+                         ["Joshua's Watch"])
+        r, _, doc = self.run_devicectl(
+            "device", "pairings", "list", "-j", "{out}", "--device", UDID,
+            "--sort-by", "DeviceName")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d["DeviceName"] for d in doc["result"]["pairedDevices"]],
+                         ["Beats Fit", "Joshua's Watch"])
+
+    def test_pairings_list_refuses_nspredicate(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "pairings", "list", "--device", UDID,
+            "--filter", "Name CONTAINS 'x'")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("not supported", r.stderr)
+
+    def test_settings_reset_routes_to_erase_device(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["profile", "erase-device", "--udid", UDID]])
+        self.assertIn("reset", r.stdout.lower())
 
 
 if __name__ == "__main__":

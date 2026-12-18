@@ -45,7 +45,11 @@ Apple domain enum, recursing by default — each entry's fileType comes from a s
 location service lists the scenarios; coordinate and clear drive the DVT simulate-location service,
 the iOS <17 channel — newer devices fail at the service; route and scenario have no equivalent and
 stay unrouted), and manage pair/unpair (the lockdown pairing service — the device asks Trust This
-Computer) and device rename (the lockdown DeviceName value), with devicectl's -j/--json-output —
+Computer) and device rename (the lockdown DeviceName value), device pairings list (the
+companion-proxy paired-device registry; pair/unpair/set-active are watch↔phone operations with
+no route and stay unrouted) and device settings reset (`profile erase-device` — factory erase,
+DESTRUCTIVE like Apple's; its preserve-data-plan/proximity knobs stay at pmd3's defaults), with
+devicectl's -j/--json-output —
 '-', '/dev/stdout' and '/dev/fd/1' put the document on stdout and move human output to stderr, as
 Apple's does. Apple's list-style FILTERING OPTIONS are honored where they have an equivalent:
 --search/-s matches case-insensitively across every field of a row and --sort-by orders rows by a
@@ -1276,6 +1280,28 @@ def dc_orientation_rotate(run, dev, opts, pos):
         return {}
 
 
+def dc_pairings_list(run, dev, opts, pos):
+    """`device pairings list`: the paired-companion registry — pmd3 `companion list`
+    returns PairedDevicesArray as JSON. pairings pair/unpair/set-active stay unrouted:
+    watch<->phone operations with no pmd3 equivalent."""
+    dc_filter_check(opts)
+    rows = dc_filter_rows(opts, [r for r in json.loads(run("companion", "list", "--udid", dev)
+                                                     or "[]") if isinstance(r, dict)])
+    for r in rows:
+        print(f"{r.get('DeviceName') or r.get('Name') or '?'}  "
+              f"{r.get('GizmoUDID') or r.get('UDID') or ''}  {r.get('ProductType') or ''}")
+    return {"pairedDevices": rows}
+
+
+def dc_settings_reset(run, dev, opts, pos):
+    """`device settings reset` -> `profile erase-device`: erase all content and settings,
+    back to factory state. DESTRUCTIVE — Apple's verb carries no confirmation flag either;
+    pmd3's --preserve-data-plan/--disallow-proximity-setup defaults stand."""
+    run("profile", "erase-device", "--udid", dev)
+    print("Device reset requested")
+    return {}
+
+
 DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "install", "app"): (dc_install_app, "the app", False),
                    ("device", "uninstall", "app"): (dc_uninstall_app, "a bundle id", False),
@@ -1320,7 +1346,9 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "simulate", "location", "clear"): (dc_simulate_location_clear,
                                                                  None, False),
                    ("manage", "pair"): (dc_manage_pair, None, False),
-                   ("manage", "unpair"): (dc_manage_unpair, None, False)}
+                   ("manage", "unpair"): (dc_manage_unpair, None, False),
+                   ("device", "pairings", "list"): (dc_pairings_list, None, False),
+                   ("device", "settings", "reset"): (dc_settings_reset, None, False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
