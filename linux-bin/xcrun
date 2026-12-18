@@ -703,7 +703,10 @@ def dc_copy(direction):
     def handler(run, dev, opts, pos):
         if opts.get("user"):
             raise RuntimeError(f"devicectl device copy {direction}: -u/--user has no service route")
-        if (opts.get("remove_existing") or "").lower() not in ("", "false", "0", "no"):
+        v = opts.get("remove_existing")
+        if v is None and "remove_existing" in opts:
+            v = "true"  # Apple declares the flag boolean: bare means true, and true is refused.
+        if (v or "").lower() not in ("", "false", "0", "no"):
             raise RuntimeError(f"devicectl device copy {direction}: --remove-existing-content has "
                                "no service route (transfers never delete destination content)")
         src, dst = opts.get("source"), opts.get("destination") or "."

@@ -1525,6 +1525,19 @@ class DevicectlTransferOptions(Devicectl):
             self.assertEqual(calls, [], argv)
             self.assertIn("no service route", r.stderr, argv)
 
+    def test_a_bare_remove_existing_content_is_refused_too(self):
+        # wB4 CHANGES on #261: Apple declares the flag boolean, so a bare
+        # --remove-existing-content is the true form and must be refused.
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--source", "/tmp/x",
+            "--domain-type", "appDataContainer", "--domain-identifier", "com.example.app",
+            "--remove-existing-content")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        # Refused either way: the boolean-flag fix calls it "no service route"; where
+        # the valued-option value check also exists (the global-surface PR) it errors first.
+        self.assertRegex(r.stderr, "no service route|needs a value")
+
     def test_remove_existing_content_false_is_apples_default(self):
         r, calls, _ = self.run_devicectl(
             "device", "copy", "to", "--device", UDID, "--source", "/tmp/x",
