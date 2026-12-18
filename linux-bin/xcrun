@@ -980,7 +980,10 @@ def dc_simulate_location_coordinate(run, dev, opts, pos):
         except ValueError:
             raise RuntimeError(f"devicectl device simulate location coordinate: {name} must be "
                                f"a number, not {v}")
-    run("developer", "simulate-location", "set", lat, lng, "--udid", dev)
+    # Options before "--": click reads a leading "-" as an option, so a negative
+    # longitude (all of the US) or latitude only parses after the separator —
+    # pmd3's own help for this command says "put -- before negative values".
+    run("developer", "simulate-location", "set", "--udid", dev, "--", lat, lng)
     print(f"Simulated location set to {lat}, {lng}.")
     return {"location": {"latitude": float(lat), "longitude": float(lng)}}
 
