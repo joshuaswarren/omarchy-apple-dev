@@ -84,8 +84,23 @@ if [ "$upload" = 1 ]; then
   export ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_PATH
 fi
 
+sign_jobs="${SIGN_JOBS:-}"
+if [ -n "$sign_jobs" ] && { ! [[ "$sign_jobs" =~ ^[1-9][0-9]*$ ]] || (( sign_jobs < 1 )); }; then
+  echo "SIGN_JOBS must be a positive integer" >&2
+  exit 2
+fi
+declare -A sign_pids=()
+cleanup_ship() {
+  trap '' INT TERM
+  local pid
+  for pid in "${!sign_pids[@]}"; do
+    kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+  done
+  for pid in "${!sign_pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+  rm -rf "$stage"
+}
 stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
+trap cleanup_ship EXIT
 echo "== 1. Release build =="
 if [ "$simulator" = 1 ]; then
   # TRIPLE picks another simulator (arm64-apple-tvos-simulator, ...); the iOS Simulator by default
@@ -243,21 +258,114 @@ team=$("$PY" -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")
 # the main entity only (verified empirically).
 sign_args=(--pem-file "$sign_dir/key.pem" --certificate-der-file "$sign_dir/cert.der" --team-name "$team")
 shopt -s nullglob
+nested_targets=()
+nested_ents=()
 for framework in "$app"/Frameworks/*.framework; do
-  rcodesign sign "${sign_args[@]}" "$framework"
+  nested_targets+=("$framework")
+  nested_ents+=("")
 done
 for appex in "$app"/PlugIns/*.appex; do
   stem=$(basename "$appex" .appex)
-  rcodesign sign "${sign_args[@]}" --entitlements-xml-file "$sign_dir/$stem-entitlements.plist" "$appex"
+  nested_targets+=("$appex")
+  nested_ents+=("$sign_dir/$stem-entitlements.plist")
 done
 shopt -u nullglob
+if (( ${#nested_targets[@]} == 1 )); then
+  if [ -n "${nested_ents[0]}" ]; then
+    rcodesign sign "${sign_args[@]}" --entitlements-xml-file "${nested_ents[0]}" "${nested_targets[0]}"
+  else
+    rcodesign sign "${sign_args[@]}" "${nested_targets[0]}"
+  fi
+elif (( ${#nested_targets[@]} > 1 )); then
+  if [ -z "$sign_jobs" ]; then
+    sign_jobs=$(nproc 2>/dev/null || echo 4)
+    (( sign_jobs > 6 )) && sign_jobs=6
+    (( sign_jobs < 1 )) && sign_jobs=1
+  fi
+  sign_logs="$stage/sign-logs"
+  mkdir -p "$sign_logs"
+  sign_abort=0
+  trap 'sign_abort=130' INT
+  trap 'sign_abort=143' TERM
+  sign_running=0
+  sign_failed=0
+  sign_idx=0
+  for i in "${!nested_targets[@]}"; do
+    while (( sign_running >= sign_jobs )); do
+      done_pid="" wrc=0
+      wait -n -p done_pid "${!sign_pids[@]}" || wrc=$?
+      (( sign_abort == 0 )) || exit "$sign_abort"
+      if [ -n "$done_pid" ]; then
+        if (( wrc != 0 )); then
+          kill -- "-$done_pid" 2>/dev/null || true
+        fi
+        unset "sign_pids[$done_pid]"
+        sign_running=$((sign_running - 1))
+      else
+        sign_failed=${wrc:-1}
+        break
+      fi
+      if (( wrc != 0 )); then
+        sign_failed=$wrc
+        break
+      fi
+    done
+    (( sign_abort == 0 )) || exit "$sign_abort"
+    (( sign_failed == 0 )) || break
+    target="${nested_targets[i]}"
+    ent="${nested_ents[i]}"
+    ent_args=()
+    if [ -n "$ent" ]; then ent_args=(--entitlements-xml-file "$ent"); fi
+    setsid rcodesign sign "${sign_args[@]}" "${ent_args[@]}" "$target" >"$sign_logs/$i.log" 2>&1 &
+    sign_pids[$!]=$i
+    sign_running=$((sign_running + 1))
+    sign_idx=$((i + 1))
+    (( sign_abort == 0 )) || exit "$sign_abort"
+  done
+  while (( ${#sign_pids[@]} > 0 )); do
+    (( sign_abort == 0 )) || exit "$sign_abort"
+    if (( sign_failed != 0 )); then
+      for pid in "${!sign_pids[@]}"; do
+        kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+      done
+      for pid in "${!sign_pids[@]}"; do
+        wait "$pid" 2>/dev/null || true
+        unset "sign_pids[$pid]"
+      done
+      break
+    fi
+    done_pid="" wrc=0
+    wait -n -p done_pid "${!sign_pids[@]}" || wrc=$?
+    (( sign_abort == 0 )) || exit "$sign_abort"
+    if [ -n "$done_pid" ]; then
+      if (( wrc != 0 )); then
+        kill -- "-$done_pid" 2>/dev/null || true
+      fi
+      unset "sign_pids[$done_pid]"
+    else
+      sign_failed=${wrc:-1}
+      break
+    fi
+    if (( wrc != 0 )); then
+      sign_failed=$wrc
+    fi
+  done
+  trap - INT TERM
+  for ((i = 0; i < sign_idx; i++)); do
+    [ ! -s "$sign_logs/$i.log" ] || cat "$sign_logs/$i.log"
+  done
+  [ "$sign_failed" -eq 0 ] || exit "$sign_failed"
+fi
 rcodesign sign "${sign_args[@]}" --entitlements-xml-file "$sign_dir/entitlements.plist" "$app"
 
 echo "== 7. Package =="
 name=$(basename "$app" .app)
 ipa="$PWD/xtool/$name.ipa"
 mkdir "$stage/Payload"
-cp -a "$app" "$stage/Payload/"
+case "$(cp --help 2>&1 || true)" in
+  *--reflink*) cp -a --reflink=auto "$app" "$stage/Payload/" ;;
+  *) cp -a "$app" "$stage/Payload/" ;;
+esac
 rm -f "$ipa"
 (cd "$stage" && zip -qry "$ipa" Payload)
 echo "wrote $ipa"

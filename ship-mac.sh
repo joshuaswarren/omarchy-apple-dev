@@ -47,7 +47,8 @@ ulimit -n 65536 2>/dev/null || true
 sdk="${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/swiftpm}"
 sdk="${sdk:-$HOME/.swiftpm}/swift-sdks/darwin.artifactbundle"
 idir="${DEVELOPER_ID_DIR:-$HOME/.config/omarchy-apple-dev/developer-id}"
-product="${PRODUCT:-$(swift package describe --type json | python3 -c '
+pkg_json=$(swift package describe --type json)
+product="${PRODUCT:-$(printf '%s' "$pkg_json" | python3 -c '
 import json, sys
 exe = [p["name"] for p in json.load(sys.stdin)["products"] if "executable" in p["type"]]
 sys.exit("set PRODUCT: no single executable product") if len(exe) != 1 else print(exe[0])')}"
@@ -55,7 +56,7 @@ sys.exit("set PRODUCT: no single executable product") if len(exe) != 1 else prin
 # Bundle id: xtool.yml (the generator writes it) unless overridden.
 bundle_id=${BUNDLE_ID:-$(sed -n 's/^bundleID:[[:space:]]*//p' xtool.yml 2>/dev/null | head -1 || true)}
 bundle_id=${bundle_id:-com.example.$product}
-app_target_path=$(swift package describe --type json | python3 -c '
+app_target_path=$(printf '%s' "$pkg_json" | python3 -c '
 import json, sys
 pkg = json.load(sys.stdin)
 t = next(t for t in pkg["targets"] if t["name"] == sys.argv[1])
@@ -200,7 +201,6 @@ PY
 else
   : > build/extensions.tsv
 fi
-pkg_json=$(swift package describe --type json)
 while IFS=$'\t' read -r ext ext_bundle ext_info; do
   [ -n "$ext" ] || continue
   echo "-- extension $ext ($ext_bundle)"

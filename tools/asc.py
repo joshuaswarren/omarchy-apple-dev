@@ -11,8 +11,10 @@ ASC_EXPORT_OPTIONS: an Xcode ExportOptions.plist for `identity` (see export_opti
 ASC_SIGNING_CERT and ASC_PROFILE (see given_identity()).
 """
 import base64
+import concurrent.futures
 import datetime
 import hashlib
+import http.client
 import json
 import os
 import plistlib
@@ -1065,7 +1067,7 @@ def _check_bundle_layout(check, names, apps):
         sys.exit(1)
 
 
-def _check_bundle_contents(check, app, rcodesign):
+def _check_bundle_contents(check, app, rcodesign, verified=None):
     """Frameworks: extensions carry none, no loose dylibs, FMWK + signed."""
     nested = sorted(p.parent.name for p in app.glob("PlugIns/*.appex/Frameworks"))
     check(not nested, f"app extensions carry no Frameworks/ (ITMS-90206){': ' + ', '.join(nested) if nested else ''}")
@@ -1075,7 +1077,10 @@ def _check_bundle_contents(check, app, rcodesign):
         with (framework / "Info.plist").open("rb") as f:
             finfo = plistlib.load(f)
         fexe = framework / finfo.get("CFBundleExecutable", "")
-        fverify = subprocess.run([rcodesign, "verify", str(fexe)], capture_output=True, text=True, check=False)
+        if verified is not None and fexe in verified:
+            fverify = verified[fexe]
+        else:
+            fverify = subprocess.run([rcodesign, "verify", str(fexe)], capture_output=True, text=True, check=False)
         check(finfo.get("CFBundlePackageType") == "FMWK" and fexe.is_file() and fverify.returncode == 0,
               f"framework {framework.name}: FMWK Info.plist, signed executable")
 
@@ -1161,7 +1166,7 @@ def _check_assets(check, app, info, ipad):
         check(any(app.glob(f"{stem}*.png")), f"declared icon file {stem}*.png is in the bundle")
 
 
-def _check_profile(check, app, info, exe, rcodesign):
+def _check_profile(check, app, info, exe, rcodesign, verified=None):
     """embedded.mobileprovision: app id coverage, App Store kind, validity,
     then the executable's signature against it. Skips to the seals when the
     profile is missing."""
@@ -1181,15 +1186,18 @@ def _check_profile(check, app, info, exe, rcodesign):
     check(expires > datetime.datetime.now(datetime.timezone.utc), f"profile valid until {expires:%Y-%m-%d}")
     if prov.get("TeamName") == "omarchy-apple-dev TEST":
         print("note TEST identity: structure only; Apple rejects this signature")
-    _check_signature_seals(check, app, exe, rcodesign, prov, team, app_id)
+    _check_signature_seals(check, app, exe, rcodesign, prov, team, app_id, verified=verified)
 
 
-def _check_signature_seals(check, root, exe, rcodesign, prov, team, app_id):
+def _check_signature_seals(check, root, exe, rcodesign, prov, team, app_id, verified=None):
     """The app executable's signature against its profile: rcodesign verify,
     CodeDirectory team, sealed Info.plist/CodeResources hashes, sealed file
     set, signed entitlements, signing certificate."""
     granted = prov.get("Entitlements", {})
-    verify = subprocess.run([rcodesign, "verify", str(exe)], capture_output=True, text=True, check=False)
+    if verified is not None and exe in verified:
+        verify = verified[exe]
+    else:
+        verify = subprocess.run([rcodesign, "verify", str(exe)], capture_output=True, text=True, check=False)
     check(verify.returncode == 0,
           f"rcodesign verify {exe.name}{'' if verify.returncode == 0 else ': ' + verify.stderr.strip()[-200:]}")
     cd = subprocess.run([rcodesign, "extract", "code-directory", str(exe)],
@@ -1246,7 +1254,7 @@ def _check_signature_seals(check, root, exe, rcodesign, prov, team, app_id):
           "signing certificate is one of the profile's DeveloperCertificates")
 
 
-def _check_appex(check, app, info, appex, rcodesign):
+def _check_appex(check, app, info, appex, rcodesign, verified=None):
     """One embedded extension: build-environment and version match with the
     app, declared UI compiled, then its own profile and signature."""
     with (appex / "Info.plist").open("rb") as f:
@@ -1278,7 +1286,10 @@ def _check_appex(check, app, info, appex, rcodesign):
           f"appex {appex.name}: App Store profile")
     check(aapp_id in (f"{ateam}.{ainfo.get('CFBundleIdentifier')}", f"{ateam}.*"),
           f"appex {appex.name}: profile app id {aapp_id} covers {ainfo.get('CFBundleIdentifier')}")
-    verify = subprocess.run([rcodesign, "verify", str(aexe)], capture_output=True, text=True, check=False)
+    if verified is not None and aexe in verified:
+        verify = verified[aexe]
+    else:
+        verify = subprocess.run([rcodesign, "verify", str(aexe)], capture_output=True, text=True, check=False)
     check(verify.returncode == 0,
           f"appex {appex.name}: rcodesign verify {aexe.name}"
           f"{'' if verify.returncode == 0 else ': ' + verify.stderr.strip()[-200:]}")
@@ -1325,9 +1336,51 @@ def _check_appex(check, app, info, appex, rcodesign):
           f"appex {appex.name}: signing certificate is one of the profile's DeveloperCertificates")
 
 
-def _check_appexes(check, app, info, rcodesign):
+def _check_appexes(check, app, info, rcodesign, verified=None):
     for appex in sorted(app.glob("PlugIns/*.appex")):
-        _check_appex(check, app, info, appex, rcodesign)
+        _check_appex(check, app, info, appex, rcodesign, verified=verified)
+
+
+def _verify_executables_parallel(app, rcodesign):
+    """Pre-run `rcodesign verify` concurrently across frameworks, app, and extensions that will be checked."""
+    targets = []
+    for framework in sorted(app.glob("Frameworks/*.framework")):
+        plist_path = framework / "Info.plist"
+        if plist_path.is_file():
+            try:
+                with plist_path.open("rb") as f:
+                    finfo = plistlib.load(f)
+                targets.append(framework / finfo.get("CFBundleExecutable", ""))
+            except Exception:
+                pass
+    app_plist = app / "Info.plist"
+    if (app / "embedded.mobileprovision").exists() and app_plist.is_file():
+        try:
+            with app_plist.open("rb") as f:
+                info = plistlib.load(f)
+            targets.append(app / info.get("CFBundleExecutable", ""))
+        except Exception:
+            pass
+    for appex in sorted(app.glob("PlugIns/*.appex")):
+        aplist = appex / "Info.plist"
+        if (appex / "embedded.mobileprovision").exists() and aplist.is_file():
+            try:
+                with aplist.open("rb") as f:
+                    ainfo = plistlib.load(f)
+                targets.append(appex / ainfo.get("CFBundleExecutable", ""))
+            except Exception:
+                pass
+    unique = list(dict.fromkeys(targets))
+    if len(unique) <= 1:
+        return {}
+
+    def run_verify(path):
+        return path, subprocess.run([rcodesign, "verify", str(path)],
+                                    capture_output=True, text=True, check=False)
+
+    workers = min(len(unique), os.cpu_count() or 4, 8)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(pool.map(run_verify, unique))
 
 
 def validate(ipa):
@@ -1347,15 +1400,16 @@ def validate(ipa):
         _check_bundle_layout(check, names, apps)
         z.extractall(tmp)
         app = Path(tmp) / "Payload" / apps[0]
-        _check_bundle_contents(check, app, rcodesign)
+        verified = _verify_executables_parallel(app, rcodesign)
+        _check_bundle_contents(check, app, rcodesign, verified=verified)
         with (app / "Info.plist").open("rb") as f:
             info = plistlib.load(f)
         ipad = _check_info_plist(check, app, info)
         exe = app / info.get("CFBundleExecutable", "")
         _check_executable(check, app, info, exe)
         _check_assets(check, app, info, ipad)
-        _check_profile(check, app, info, exe, rcodesign)
-        _check_appexes(check, app, info, rcodesign)
+        _check_profile(check, app, info, exe, rcodesign, verified=verified)
+        _check_appexes(check, app, info, rcodesign, verified=verified)
 
     failed = results.count(False)
     print(f"{len(results) - failed}/{len(results)} checks passed")
@@ -1394,13 +1448,44 @@ def upload(ipa):
         "attributes": {"assetType": "ASSET", "fileName": ipa.name, "fileSize": len(data), "uti": "com.apple.ipa"},
         "relationships": {"buildUpload": rel("buildUploads", upload_id)},
     }})["data"]
-    for op in file["attributes"]["uploadOperations"]:
+    ops = file["attributes"]["uploadOperations"]
+
+    def upload_part(op):
         part = data[op["offset"]:op["offset"] + op["length"]]
         headers = {h["name"]: h["value"] for h in op.get("requestHeaders") or []}
         req = urllib.request.Request(op["url"], data=part, method=op["method"], headers=headers)
-        with urllib.request.urlopen(req, timeout=600) as resp:
-            resp.read()
-    print(f"uploaded {len(data)} bytes in {len(file['attributes']['uploadOperations'])} part(s)")
+        try:
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                resp.read()
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")[:400]
+            return f"upload part at offset {op['offset']}: HTTP {e.code}\n{body}"
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+            return f"upload part at offset {op['offset']}: {getattr(e, 'reason', None) or e}"
+        return None
+
+    if len(ops) <= 1:
+        for op in ops:
+            err = upload_part(op)
+            if err:
+                die(err)
+    else:
+        first_err = None
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(ops)))
+        try:
+            futures = [pool.submit(upload_part, op) for op in ops]
+            for fut in concurrent.futures.as_completed(futures):
+                err = fut.result()
+                if err and first_err is None:
+                    first_err = err
+                    for pending in futures:
+                        pending.cancel()
+                    break
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+        if first_err:
+            die(first_err)
+    print(f"uploaded {len(data)} bytes in {len(ops)} part(s)")
     call("PATCH", f"/v1/buildUploadFiles/{file['id']}", {"data": {
         "type": "buildUploadFiles", "id": file["id"],
         "attributes": {"uploaded": True, "sourceFileChecksums": {
@@ -1554,7 +1639,7 @@ def publish(target, notes_path):
         print(f"build {bid} #{build_number} attached")
 
     localizations = call("GET", f"/v1/appStoreVersions/{vid}/appStoreVersionLocalizations?limit=200")["data"]
-    used, missing = set(), []
+    used, missing, plan = set(), [], []
     for loc in localizations:
         locale = loc["attributes"]["locale"]
         found = note_for(locale, notes)
@@ -1564,22 +1649,54 @@ def publish(target, notes_path):
         key, text = found
         used.add(key)
         clean, removed = strip_emoji(text, locale)
-        if removed:
-            print(f"  {locale}: stripped {len(removed)} symbol kind(s): {' '.join(removed)}")
-        if loc["attributes"].get("whatsNew") == clean:
-            print(f"  {locale}: whatsNew already up to date")
-            continue
-        call("PATCH", f"/v1/appStoreVersionLocalizations/{loc['id']}", {"data": {
-            "type": "appStoreVersionLocalizations", "id": loc["id"],
+        up_to_date = loc["attributes"].get("whatsNew") == clean
+        plan.append((loc["id"], locale, clean, removed, up_to_date))
+
+    to_patch = [(loc_id, clean) for loc_id, _locale, clean, _removed, up_to_date in plan if not up_to_date]
+
+    def patch_loc(item):
+        loc_id, clean = item
+        call("PATCH", f"/v1/appStoreVersionLocalizations/{loc_id}", {"data": {
+            "type": "appStoreVersionLocalizations", "id": loc_id,
             "attributes": {"whatsNew": clean},
         }})
-        print(f"  {locale}: whatsNew set ({len(clean)} chars)")
+
+    failures = {}
+    if to_patch:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_patch)))
+        futures = []
+        try:
+            futures = [(item[0], pool.submit(patch_loc, item)) for item in to_patch]
+            for loc_id, future in futures:
+                try:
+                    future.result()
+                except (Exception, SystemExit) as error:  # call() uses die() for HTTP failures
+                    failures[loc_id] = error
+        except BaseException:
+            for _, future in futures:
+                future.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
+
+    for loc_id, locale, clean, removed, up_to_date in plan:
+        if removed:
+            print(f"  {locale}: stripped {len(removed)} symbol kind(s): {' '.join(removed)}")
+        if loc_id in failures:
+            print(f"  {locale}: whatsNew failed ({failures[loc_id]})")
+        elif up_to_date:
+            print(f"  {locale}: whatsNew already up to date")
+        else:
+            print(f"  {locale}: whatsNew set ({len(clean)} chars)")
     unused = sorted(set(notes) - used)
     if unused:
         print(f"  notes locales with no store localization: {', '.join(unused)}")
     if missing:
         print(f"  store locales with no notes text, left empty: {', '.join(missing)}")
 
+    if failures:
+        raise next(iter(failures.values()))
     print("publish stops here: review submission is a manual step in App Store Connect")
 
 
