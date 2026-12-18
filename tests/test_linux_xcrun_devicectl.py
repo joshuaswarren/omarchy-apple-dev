@@ -127,10 +127,16 @@ elif a[:2] in (["lockdown", "pair"], ["lockdown", "unpair"]):
 elif a[:2] == ["springboard", "orientation"]:
     print("1")
 elif a[:3] == ["developer", "core-device", "list-directory"]:
-    tree = {".": ["sub", "file.txt"], "sub": ["inner.log"], "empty": []}
-    print(json.dumps(tree.get(a[4], [])))
+    tree = {".": ["sub", "file.txt"], "sub": ["inner.log", "up.lnk"], "empty": [],
+            "up.lnk": ["up.lnk"]}
+    # a path that forever contains a same-named child directory: the depth cap bound
+    print(json.dumps(tree.get(a[4], ["cycle"] if a[4].endswith("cycle") else [])))
 elif a[:3] == ["developer", "core-device", "stat"]:
-    print(json.dumps({"fileType": "directory" if a[4].endswith("sub") else "regular"}))
+    if a[4].endswith(".lnk"):
+        ft = "link" if "--no-follow-symlinks" in a else "directory"
+    else:
+        ft = "directory" if a[4].endswith(("sub", "cycle")) else "regular"
+    print(json.dumps({"fileType": ft}))
 elif a[:3] == ["developer", "core-device", "fetch-app-icon"]:
     with open(a[4], "wb") as f:
         f.write(b"png")
@@ -1411,12 +1417,37 @@ class DevicectlInfoFiles(Devicectl):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls, [
             ["developer", "core-device", "list-directory", "systemCrashLogs", ".", "--udid", UDID],
-            ["developer", "core-device", "stat", "systemCrashLogs", "sub", "--udid", UDID],
+            ["developer", "core-device", "stat", "systemCrashLogs", "sub", "--udid", UDID,
+             "--no-follow-symlinks"],
             ["developer", "core-device", "list-directory", "systemCrashLogs", "sub", "--udid", UDID],
             ["developer", "core-device", "stat", "systemCrashLogs", "sub/inner.log",
-             "--udid", UDID],
-            ["developer", "core-device", "stat", "systemCrashLogs", "file.txt", "--udid", UDID]])
-        self.assertEqual(doc["result"], {"files": ["sub", "sub/inner.log", "file.txt"]})
+             "--udid", UDID, "--no-follow-symlinks"],
+            ["developer", "core-device", "stat", "systemCrashLogs", "sub/up.lnk",
+             "--udid", UDID, "--no-follow-symlinks"],
+            ["developer", "core-device", "stat", "systemCrashLogs", "file.txt", "--udid", UDID,
+             "--no-follow-symlinks"]])
+        self.assertEqual(doc["result"], {"files": ["sub", "sub/inner.log", "sub/up.lnk", "file.txt"]})
+
+    def test_a_symlinked_directory_is_listed_but_never_walked(self):
+        # Without --no-follow-symlinks the fake's stat reports up.lnk as a directory whose
+        # listing is itself — an unbounded recursion. With the flag it is a link: listed once.
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "systemCrashLogs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("sub/up.lnk", doc["result"]["files"])
+        self.assertNotIn("up.lnk", [c[4] for c in calls
+                                    if c[:3] == ["developer", "core-device", "list-directory"]])
+
+    def test_a_self_listing_directory_terminates(self):
+        # every directory under "cycle" lists a same-named child: only the depth cap stops it
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "systemCrashLogs", "--subdirectory", "cycle")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(doc["result"]["files"]), 64)
+        self.assertEqual(len([c for c in calls
+                              if c[:3] == ["developer", "core-device", "list-directory"]]), 64)
 
     def test_no_recurse_lists_the_root_flat(self):
         r, calls, doc = self.run_devicectl(
@@ -1434,7 +1465,7 @@ class DevicectlInfoFiles(Devicectl):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls, [["developer", "core-device", "list-directory", "systemCrashLogs",
                                   "sub", "--udid", UDID]])
-        self.assertEqual(doc["result"], {"files": ["sub/inner.log"]})
+        self.assertEqual(doc["result"], {"files": ["sub/inner.log", "sub/up.lnk"]})
 
     def test_search_filters_names_case_insensitively(self):
         for flag in ("--search", "-s"):

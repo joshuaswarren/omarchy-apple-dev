@@ -1043,16 +1043,22 @@ def dc_info_files(run, dev, opts, pos):
         return json.loads(out or "[]")
 
     def is_dir(path):
-        out = run("developer", "core-device", "stat", domain, path, "--udid", dev, *ident_args)
+        # --no-follow-symlinks: a link's target is irrelevant; a link is never a directory
+        # to descend into (a link back at an ancestor would otherwise walk forever).
+        out = run("developer", "core-device", "stat", domain, path, "--udid", dev,
+                  "--no-follow-symlinks", *ident_args)
         return json.loads(out or "{}").get("fileType") == "directory"
 
-    listed = []
-    def walk(path):
+    listed, seen = [], set()
+    def walk(path, depth=0):
+        if path in seen or depth >= 64:
+            return
+        seen.add(path)
         for name in listing(path):
             child = name if path in ("", ".") else f"{path}/{name}"
             listed.append(child)
             if recurse and is_dir(child):
-                walk(child)
+                walk(child, depth + 1)
     walk(sub)
     if search:
         needle = search.lower()
