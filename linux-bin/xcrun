@@ -61,7 +61,10 @@ to stdout and stderr into its file, like Apple's. The file-transfer verbs refuse
 --username and a true --remove-existing-content — none has a service route. --device accepts a
 UDID or anything `usbmux list` names — identifier, serial, ECID (decimal or hex), connection/dns
 address or device name, all case-insensitive; no match or an ambiguous match errors before the
-service call, like Apple's. And
+service call, like Apple's. -t/--timeout is an overall deadline across the whole command (each
+service call gets the time that remains; awaitTermination enforces its own), `devicectl --version`
+prints the shim and its pymobiledevice3, and bare `devicectl`, --help/-h — global or per-verb —
+list the routed surface. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import datetime
@@ -1458,12 +1461,36 @@ def devicectl_finish(json_out, args, result=None, error=None):
 
 def devicectl(args):
     """Xcode's devicectl for a physical device, routed to pymobiledevice3 (what device-run.sh drives)."""
+    if not args or args[0] in ("-h", "--help"):
+        verbs = "\n".join("  devicectl " + " ".join(v) for v in sorted(DEVICECTL_VERBS))
+        sys.stdout.write("OVERVIEW: Manage devices (Linux shim routed to pymobiledevice3).\n\n"
+                         "USAGE: devicectl <subcommand> [--device <uuid|ecid|serial|udid|name>] "
+                         "[-v|--verbose] [-q|--quiet] [-t|--timeout <seconds>]\n"
+                         "       [-j|--json-output <path>] [-l|--log-output <path>] [--version] [-h|--help]\n\n"
+                         f"ROUTED SUBCOMMANDS:\n{verbs}\n\n"
+                         "Anything not listed has no pymobiledevice3 route and refuses honestly.\n")
+        return 0
+    if args[0] == "--version":
+        try:
+            ver = subprocess.run([pymobiledevice3() or "pymobiledevice3", "version"],
+                                 capture_output=True, text=True, timeout=10)
+            pmd_ver = ver.stdout.strip() or ver.stderr.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pmd_ver = ""
+        sys.stdout.write(f"devicectl Linux shim (pymobiledevice3 {pmd_ver or 'not found'})\n")
+        return 0
     verb = next((v for v in DEVICECTL_VERBS if tuple(args[:len(v)]) == v), None)
     if not verb:
         sys.stderr.write(f"xcrun devicectl {' '.join(args)}: not routed on Linux (device-run.sh drives the phone)\n")
         return 1
     handler, needs, passthrough = DEVICECTL_VERBS[verb]
     opts, pos = devicectl_options(args[len(verb):], passthrough)
+    if opts.get("--help") or opts.get("-h"):
+        doc = (handler.__doc__ or "").strip().split("\n")[0]
+        dev_flag = "" if verb in (("list", "devices"), ("device", "profile", "validate")) \
+            else " --device <uuid|ecid|serial_number|udid|name|dns_name>"
+        sys.stdout.write(f"USAGE: devicectl {' '.join(verb)}{dev_flag} [options]\n\n{doc}\n")
+        return 0
     json_out = opts.get("json")
     pmd = pymobiledevice3()
     log_path = opts.get("log_output")
@@ -1480,6 +1507,21 @@ def devicectl(args):
         if problem:
             return devicectl_finish(json_out, args, error=problem)
         run = pmd3_runner(pmd)
+        t = opts.get("timeout")
+        if t is not None and verb != ("device", "process", "awaitTermination"):
+            # Apple's -t is an overall command deadline; awaitTermination enforces its own.
+            try:
+                deadline = time.monotonic() + float(t)
+            except ValueError:
+                raise RuntimeError(f"devicectl needs a numeric --timeout, not {t}")
+            base_run = run
+
+            def run(*cmd, timeout=None):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise RuntimeError(f"devicectl: command timed out after {t}s")
+                return base_run(*cmd, timeout=min(timeout, left) if timeout is not None else left)
+
         dev = opts.get("device")
         if dev and verb[0] != "list" and verb not in (("device", "profile", "validate"),
                                                     ("device", "info", "details")):

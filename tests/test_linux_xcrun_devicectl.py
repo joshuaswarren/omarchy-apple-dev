@@ -1960,5 +1960,42 @@ class DevicectlPairingsAndReset(Devicectl):
         self.assertIn("no connected device matches", r.stderr)
 
 
+class DevicectlGlobalSurface(Devicectl):
+    """devicectl's own top-level surface: --version, bare/--help, and the global -t deadline."""
+
+    def test_version_prints_the_shim_version(self):
+        r = subprocess.run([str(XCRUN), "devicectl", "--version"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("devicectl", r.stdout)
+        self.assertIn("pymobiledevice3", r.stdout)
+
+    def test_help_lists_the_routed_verbs(self):
+        for argv in (["devicectl"], ["devicectl", "--help"], ["devicectl", "-h"]):
+            r = subprocess.run([str(XCRUN), *argv], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, argv)
+            self.assertIn("devicectl list devices", r.stdout)
+            self.assertIn("devicectl device reboot", r.stdout)
+
+    def test_verb_help_prints_the_handler_doc(self):
+        r = subprocess.run([str(XCRUN), "devicectl", "device", "reboot", "--help"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("USAGE: devicectl device reboot", r.stdout)
+
+    def test_timeout_is_an_overall_deadline(self):
+        # -t 0 is already out of budget before the first service call.
+        r, calls, doc = self.run_devicectl(
+            "list", "devices", "-j", "{out}", "-t", "0", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("timed out", r.stderr)
+
+    def test_timeout_needs_a_number(self):
+        r, calls, _ = self.run_devicectl(
+            "list", "devices", "-t", "later", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("numeric", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
