@@ -1488,6 +1488,35 @@ class DevicectlFiltering(Devicectl):
             self.assertIn("not supported", r.stderr, argv)
 
 
+class DevicectlLogOutput(Devicectl):
+    def test_log_output_captures_the_human_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = str(Path(tmp) / "run.log")
+            r, calls, _ = self.run_devicectl("list", "devices", "-l", log)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            text = Path(log).read_text()
+            self.assertIn("Josh's iPhone", text)
+            self.assertIn("Studio iPad", text)
+
+    def test_log_output_captures_the_error_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = str(Path(tmp) / "run.log")
+            os.environ["FAKE_PMD3_FAIL"] = "1"
+            try:
+                r, calls, _ = self.run_devicectl("device", "info", "lockState",
+                                               "--device", UDID, "-l", log)
+            finally:
+                del os.environ["FAKE_PMD3_FAIL"]
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("ERROR:", Path(log).read_text())
+
+    def test_an_unwritable_log_output_fails_with_a_named_error(self):
+        r, calls, _ = self.run_devicectl("list", "devices", "-l", "/nonexistent-dir-x/run.log")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--log-output", r.stderr)
+
+
 class DevicectlJsonStdout(Devicectl):
     def test_dash_j_writes_the_doc_to_stdout_and_moves_human_output(self):
         r, calls, _ = self.run_devicectl("device", "info", "lockState", "--device", UDID,

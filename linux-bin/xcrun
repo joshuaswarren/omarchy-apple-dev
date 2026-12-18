@@ -50,7 +50,8 @@ Computer) and device rename (the lockdown DeviceName value), with devicectl's -j
 Apple's does. Apple's list-style FILTERING OPTIONS are honored where they have an equivalent:
 --search/-s matches case-insensitively across every field of a row and --sort-by orders rows by a
 dotted key path, while --filter (an NSPredicate) and --columns/--hide-default-columns/
---hide-headers (Apple's table shape) are refused. And
+--hide-headers (Apple's table shape) are refused. -l/--log-output tees everything the run writes
+to stdout and stderr into its file, like Apple's. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import datetime
@@ -378,7 +379,8 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--latitude": "latitude", "--longitude": "longitude",
                     "--search": "search", "--subdirectory": "subdirectory",
                     "--filter": "filter", "--sort-by": "sort_by", "--columns": "columns_list",
-                    "--username": None, "-t": "timeout", "--timeout": "timeout", "--log-output": None}
+                    "--username": None, "-t": "timeout", "--timeout": "timeout",
+                    "-l": "log_output", "--log-output": "log_output"}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
 
@@ -1308,6 +1310,21 @@ def devicectl_problem(verb, opts, pos, needs, pmd):
 JSON_STDOUT = ("-", "/dev/stdout", "/dev/fd/1")
 
 
+class _Tee:
+    """One stream duplicated to a log file — -l/--log-output captures all output, Apple's contract."""
+    def __init__(self, stream, log):
+        self.stream, self.log = stream, log
+
+    def write(self, s):
+        self.stream.write(s)
+        self.log.write(s)
+        return len(s)
+
+    def flush(self):
+        self.stream.flush()
+        self.log.flush()
+
+
 def devicectl_finish(json_out, args, result=None, error=None):
     """Write devicectl's JSON (info.outcome, result or error) when asked; the exit status.
     Like Apple's, '-', '/dev/stdout' and '/dev/fd/1' put the document on stdout itself."""
@@ -1344,6 +1361,15 @@ def devicectl(args):
     problem = devicectl_problem(verb, opts, pos, needs, pmd)
     if problem:
         return devicectl_finish(json_out, args, error=problem)
+    log_path = opts.get("log_output")
+    log_file = None
+    if log_path is not None:
+        try:
+            log_file = open(log_path, "w")
+        except OSError as e:
+            return devicectl_finish(json_out, args,
+                                    error=f"cannot write --log-output {log_path}: {e.strerror or e}")
+        sys.stdout, sys.stderr = _Tee(sys.stdout, log_file), _Tee(sys.stderr, log_file)
     try:
         if json_out in JSON_STDOUT:
             # Apple's contract: human-readable output moves to stderr when the JSON is on stdout.
@@ -1356,6 +1382,10 @@ def devicectl(args):
         return devicectl_finish(json_out, args, handler(pmd3_runner(pmd), opts.get("device"), opts, pos))
     except (RuntimeError, ValueError, KeyError, TypeError, OSError) as e:
         return devicectl_finish(json_out, args, error=str(e))
+    finally:
+        if log_file is not None:
+            sys.stdout, sys.stderr = sys.stdout.stream, sys.stderr.stream
+            log_file.close()
 
 
 def main(argv):
