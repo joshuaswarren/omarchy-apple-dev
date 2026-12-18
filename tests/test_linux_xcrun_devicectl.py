@@ -153,6 +153,12 @@ elif a[:2] == ["companion", "list"]:
                        "ProductType": "BeatsFitPro1,1"}]))
 elif a[:2] == ["profile", "erase-device"]:
     print("erase requested")
+elif a[:2] == ["mounter", "auto-mount"]:
+    print("DeveloperDiskImage already mounted")
+elif a[:2] == ["remote", "rsd-info"]:
+    print(json.dumps({"Properties": {"UniqueDeviceID": "dev-udid", "ProductType": "iPhone15,2"},
+                      "Services": {"com.apple.dt.deviceinfo": {"Port": 62078},
+                                   "com.apple.instruments.remoteserver": {"Port": 62077}}}))
 """
 
 # `pymobiledevice3 developer dvt proclist`: the instrumented runningProcesses records.
@@ -1901,6 +1907,23 @@ class DevicectlPairingsAndReset(Devicectl):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls, [["profile", "erase-device", "--udid", UDID]])
         self.assertIn("reset", r.stdout.lower())
+
+    def test_ddi_services_auto_mounts_then_reads_rsd(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "ddiServices", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["mounter", "auto-mount", "--udid", UDID],
+                                 ["remote", "rsd-info", "--udid", UDID]])
+        self.assertIn("com.apple.dt.deviceinfo", r.stdout)
+        self.assertIn("com.apple.instruments.remoteserver",
+                      doc["result"]["ddiServices"])
+
+    def test_ddi_services_no_auto_mount_skips_the_mount(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "ddiServices", "-j", "{out}", "--device", UDID,
+            "--no-auto-mount-ddis")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["remote", "rsd-info", "--udid", UDID]])
 
 
 if __name__ == "__main__":

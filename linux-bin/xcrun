@@ -48,7 +48,9 @@ stay unrouted), and manage pair/unpair (the lockdown pairing service — the dev
 Computer) and device rename (the lockdown DeviceName value), device pairings list (the
 companion-proxy paired-device registry; pair/unpair/set-active are watch↔phone operations with
 no route and stay unrouted) and device settings reset (`profile erase-device` — factory erase,
-DESTRUCTIVE like Apple's; its preserve-data-plan/proximity knobs stay at pmd3's defaults), with
+DESTRUCTIVE like Apple's; its preserve-data-plan/proximity knobs stay at pmd3's defaults), and
+device info ddiServices (the RSD-advertised developer services; Apple's default --auto-mount-ddis
+mounts/updates the image first via mounter auto-mount, --no-auto-mount-ddis skips it), with
 devicectl's -j/--json-output —
 '-', '/dev/stdout' and '/dev/fd/1' put the document on stdout and move human output to stderr, as
 Apple's does. Apple's list-style FILTERING OPTIONS are honored where they have an equivalent:
@@ -1280,6 +1282,21 @@ def dc_orientation_rotate(run, dev, opts, pos):
         return {}
 
 
+def dc_info_ddi_services(run, dev, opts, pos):
+    """`device info ddiServices`: the developer services the mounted DDI advertises —
+    pmd3 `remote rsd-info` carries the RSD service list. Apple's default --auto-mount-ddis
+    mounts/updates the image first (mounter auto-mount is idempotent); --no-auto-mount-ddis
+    skips it. iOS <17 has no RSD and fails at the service, as Apple's does."""
+    if not opts.get("--no-auto-mount-ddis"):
+        run("mounter", "auto-mount", "--udid", dev)
+    out = run("remote", "rsd-info", "--udid", dev)
+    info = json.loads(out) if out.strip() else {}
+    services = info.get("Services") or {}
+    for name in sorted(services):
+        print(name)
+    return {"ddiServices": services}
+
+
 def dc_pairings_list(run, dev, opts, pos):
     """`device pairings list`: the paired-companion registry — pmd3 `companion list`
     returns PairedDevicesArray as JSON. pairings pair/unpair/set-active stay unrouted:
@@ -1348,7 +1365,8 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("manage", "pair"): (dc_manage_pair, None, False),
                    ("manage", "unpair"): (dc_manage_unpair, None, False),
                    ("device", "pairings", "list"): (dc_pairings_list, None, False),
-                   ("device", "settings", "reset"): (dc_settings_reset, None, False)}
+                   ("device", "settings", "reset"): (dc_settings_reset, None, False),
+                   ("device", "info", "ddiServices"): (dc_info_ddi_services, None, False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
