@@ -27,7 +27,11 @@ repeatable --name, and observe is bounded by --session-timeout, default 300s, wh
 --wait-for-device is pmd3's --reconnect, --style userspace is refused — the service restarts fully),
 and device pasteboard copy/paste (the CoreDevice pasteboard service is text-only: copy takes stdin
 or one --file, --type is refused off the text UTIs; paste writes the device's text to stdout and,
-like Apple's, refuses -j -), with devicectl's -j/--json-output. And
+like Apple's, refuses -j -), device info appearance and device settings appearance --mode
+(the devicecontrol configuration service's user-interface style; every other appearance knob is
+refused), and device orientation rotate (a 90-degree left/right step through the devicecontrol
+orientation feature, whose reply carries the resulting orientation; orientation get and set have no
+service route and stay unrouted), with devicectl's -j/--json-output. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
@@ -341,7 +345,12 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--domain-type": "domain_type", "--domain-identifier": "domain_id",
                     "--name": "names", "--session-timeout": "session_timeout", "--type": "type",
                     "--style": "style", "--file": "files", "--device-pasteboard": "device_pasteboard",
-                    "--item": "item",
+                    "--item": "item", "--mode": "mode", "--look-and-feel": "look_and_feel",
+                    "--text-size": "text_size", "--increase-contrast": "increase_contrast",
+                    "--reduce-motion": "reduce_motion", "--reduce-transparency": "reduce_transparency",
+                    "--show-borders": "show_borders", "--liquid-glass-opacity": "liquid_glass_opacity",
+                    "--color-filter": "color_filter", "--color-filter-type": "color_filter_type",
+                    "--color-filter-intensity": "color_filter_intensity",
                     "--username": None, "-t": "timeout", "--timeout": "timeout", "--log-output": None}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
@@ -852,6 +861,54 @@ def dc_pasteboard_paste(run, dev, opts, pos):
     return {}
 
 
+def dc_info_appearance(run, dev, opts, pos):
+    """`device info appearance`: the device's user-interface style, from the devicecontrol
+    configuration service."""
+    style = json.loads(run("developer", "core-device", "user-interface-style", "--udid", dev))
+    print(f"User interface style: {style}")
+    return {"userInterfaceStyle": style}
+
+
+APPEARANCE_KNOBS = ("look_and_feel", "text_size", "increase_contrast", "reduce_motion",
+                    "reduce_transparency", "show_borders", "liquid_glass_opacity", "color_filter",
+                    "color_filter_type", "color_filter_intensity")
+
+
+def dc_settings_appearance(run, dev, opts, pos):
+    """`device settings appearance`: only --mode maps onto the devicecontrol configuration
+    service (setuserinterfacestyle). Every other appearance knob is refused — the service
+    carries no route for them."""
+    bad = [f"--{k.replace('_', '-')}" for k in APPEARANCE_KNOBS if opts.get(k) is not None]
+    if bad:
+        raise RuntimeError(f"devicectl device settings appearance: {' '.join(bad)} is not supported "
+                           "(the devicecontrol service carries only the user-interface style)")
+    mode = opts.get("mode")
+    if mode is None:
+        raise RuntimeError("devicectl device settings appearance needs an option to apply: "
+                           "--mode light|dark")
+    style = {"l": "light", "d": "dark"}.get(mode, mode)
+    if style not in ("light", "dark"):
+        raise RuntimeError(f"devicectl device settings appearance: --mode must be light or dark, not {mode}")
+    run("developer", "core-device", "user-interface-style", style, "--udid", dev)
+    print(f"User interface style set to {style}.")
+    return {"appearance": {"userInterfaceStyle": style}}
+
+
+def dc_orientation_rotate(run, dev, opts, pos):
+    """`device orientation rotate`: a 90-degree step left (CCW) or right (CW) through the
+    devicecontrol orientation feature; the service's reply carries the resulting orientation."""
+    direction = {"l": "left", "r": "right"}.get(pos[0], pos[0])
+    if direction not in ("left", "right"):
+        raise RuntimeError(f"devicectl device orientation rotate: direction must be left or right, "
+                           f"not {pos[0]}")
+    out = run("developer", "core-device", "rotate", direction, "--udid", dev)
+    sys.stdout.write(out)
+    try:
+        return {"orientation": json.loads(out)}
+    except json.JSONDecodeError:
+        return {}
+
+
 DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "install", "app"): (dc_install_app, "the app", False),
                    ("device", "uninstall", "app"): (dc_uninstall_app, "a bundle id", False),
@@ -876,7 +933,11 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "profile", "list"): (dc_profile_list, None, False),
                    ("device", "profile", "remove"): (dc_profile_remove, "a profile identifier", False),
                    ("device", "pasteboard", "copy"): (dc_pasteboard_copy, None, False),
-                   ("device", "pasteboard", "paste"): (dc_pasteboard_paste, None, False)}
+                   ("device", "pasteboard", "paste"): (dc_pasteboard_paste, None, False),
+                   ("device", "info", "appearance"): (dc_info_appearance, None, False),
+                   ("device", "settings", "appearance"): (dc_settings_appearance, None, False),
+                   ("device", "orientation", "rotate"): (dc_orientation_rotate,
+                                                         "a rotation direction (left or right)", False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
