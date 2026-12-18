@@ -59,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.parsers.expat
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 FORK = os.path.dirname(HERE)
@@ -816,7 +817,7 @@ def _profile_payload(path):
     blob = open(path, "rb").read()
     try:
         return plistlib.loads(blob), False
-    except plistlib.InvalidFileException:
+    except (ValueError, xml.parsers.expat.ExpatError):
         pass
     start = blob.find(b"<?xml")
     end = blob.rfind(b"</plist>")
@@ -824,7 +825,7 @@ def _profile_payload(path):
         return None, True
     try:
         return plistlib.loads(blob[start:end + len(b"</plist>")]), True
-    except plistlib.InvalidFileException:
+    except (ValueError, xml.parsers.expat.ExpatError):
         return None, True
 
 

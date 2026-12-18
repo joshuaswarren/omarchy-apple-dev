@@ -1457,6 +1457,15 @@ class DevicectlProfileValidate(Devicectl):
             plistlib.dump(conf, f)
         with open(d / "thin.mobileconfig", "wb") as f:
             plistlib.dump({"PayloadType": "Configuration"}, f)
+        # XML that is not well-formed (a mismatched tag): plistlib.loads raises
+        # xml.parsers.expat.ExpatError, not InvalidFileException, on both parse paths.
+        broken = b'<?xml version="1.0"?><plist><dict><key>A</key></dict></plist>'
+        (d / "broken.mobileconfig").write_bytes(broken)
+        (d / "base.plist").write_bytes(broken)
+        subprocess.run(["openssl", "smime", "-sign", "-binary", "-nodetach", "-in", str(base),
+                        "-signer", str(cert), "-inkey", str(key), "-outform", "DER",
+                        "-out", str(d / "broken.mobileprovision")],
+                       check=True, capture_output=True)
         return d
 
     def test_valid_profiles_validate_without_a_device(self):
@@ -1483,6 +1492,30 @@ class DevicectlProfileValidate(Devicectl):
             self.assertIn("expired", r.stdout)
             self.assertIn("missing required keys", r.stdout)
             self.assertIn("expired.mobileprovision", r.stderr)
+
+    def test_malformed_xml_is_invalid_not_a_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._profiles(tmp)
+            for path in (d / "broken.mobileconfig", d / "broken.mobileprovision"):
+                r, calls, _ = self.run_devicectl(
+                    "device", "profile", "validate", "-j", "{out}", str(path))
+                self.assertNotEqual(r.returncode, 0, path.name)
+                self.assertNotIn("Traceback", r.stderr, path.name)
+                self.assertNotIn("ExpatError", r.stderr, path.name)
+                self.assertIn("INVALID", r.stdout, path.name)
+                self.assertIn("no readable plist payload", r.stdout, path.name)
+
+    def test_one_corrupt_file_does_not_abort_the_next(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._profiles(tmp)
+            r, calls, doc = self.run_devicectl(
+                "device", "profile", "validate", "-j", "{out}",
+                str(d / "broken.mobileconfig"), str(d / "valid.mobileconfig"))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(f"INVALID configuration {d / 'broken.mobileconfig'}", r.stdout)
+            self.assertIn(f"VALID   configuration {d / 'valid.mobileconfig'}", r.stdout)
+            self.assertIn("broken.mobileconfig", r.stderr)
+            self.assertNotIn("valid.mobileconfig", r.stderr)
 
     def test_needs_a_path_a_real_file_and_a_known_type(self):
         r, calls, _ = self.run_devicectl("device", "profile", "validate", "-j", "{out}")
