@@ -602,11 +602,17 @@ def print_device_details(rec):
 
 def dc_info_details(run, dev, opts, pos):
     """`device info details`: the phone's own report. The device is found by its identifier, its udid
-    or its name (Apple matches a name exactly)."""
+    or its name (Apple matches a name exactly); an ambiguous match is an error, as on the other
+    verbs through dc_resolve_device — this one resolves in-handler because it prints the record."""
     devices = [d for d in json.loads(run("usbmux", "list")) if isinstance(d, dict)]
-    d = next((x for x in devices if dc_device_matches(x, dev)), None)
-    if not d:
+    hits = [x for x in devices if dc_device_matches(x, dev)]
+    if not hits:
         raise RuntimeError(f"The specified device was not found. (Name: {dev})")
+    if len(hits) > 1:
+        who = ", ".join(x.get("DeviceName") or x.get("Identifier") or "?" for x in hits)
+        raise RuntimeError(f"devicectl: --device {dev} matches {len(hits)} devices "
+                           f"({who}); give a UDID")
+    d = hits[0]
     rec = devicectl_device(d)
     rec["deviceProperties"]["developerModeStatus"] = developer_mode(run, rec["hardwareProperties"]["udid"])
     print_device_details(rec)
