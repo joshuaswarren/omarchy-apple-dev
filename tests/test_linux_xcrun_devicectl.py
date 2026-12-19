@@ -1456,6 +1456,37 @@ class DevicectlSimulateLocation(Devicectl):
         self.assertEqual(doc["result"]["route"]["mode"], "interval")
         self.assertEqual(doc["result"]["route"]["waypoints"], 3)
 
+    def test_route_preserves_argv_interleaving_of_waypoints(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "simulate", "location", "route", "-j", "{out}", "--device", UDID,
+            "--mode", "distance", "--distance", "1000", "--speed", "10",
+            "--waypoints", "0.0,0.0", "--waypoints", "0.0,0.02", "0.0,0.01")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        gpx = next(c[1] for c in calls if c[0] == "<gpx>")
+        self.assertLess(gpx.index('lon="0.010000"'), gpx.index('lon="0.020000"'))
+
+    def test_route_waypoints_accepts_southern_latitude_comma_pairs(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "route", "-j", "{out}", "--device", UDID,
+            "--mode", "distance", "--distance", "100", "--speed", "10",
+            "--waypoints", "-1,2", "--waypoints", "3,4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        gpx = next(c[1] for c in calls if c[0] == "<gpx>")
+        self.assertIn('lat="-1.000000"', gpx)
+        self.assertIn('lat="3.000000"', gpx)
+
+    def test_route_short_arcs_across_the_date_line(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "route", "-j", "{out}", "--device", UDID,
+            "--mode", "distance", "--distance", "500", "--speed", "100",
+            "--waypoints", "0.0,179.99", "0.0,-179.99")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        import re as _re
+        gpx = next(c[1] for c in calls if c[0] == "<gpx>")
+        lons = [float(m.group(1)) for m in _re.finditer(r'lon="([^"]+)"', gpx)]
+        self.assertGreater(len(lons), 2)
+        self.assertTrue(any(abs(lon) >= 179.9 for lon in lons[1:-1]))
+
     def test_route_distance_mode_paces_by_distance_over_speed(self):
         r, calls, doc = self.run_devicectl(
             "device", "simulate", "location", "route", "-j", "{out}", "--device", UDID,

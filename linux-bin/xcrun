@@ -414,9 +414,19 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
 
+def _devicectl_latlng_pair(value: str) -> bool:
+    try:
+        lat, lng = (float(x) for x in str(value).split(",", 1))
+    except (ValueError, AttributeError):
+        return False
+    return math.isfinite(lat) and math.isfinite(lng)
+
+
 def _devicectl_valued_token_is_option(value: str) -> bool:
     """True when `value` is another devicectl flag, not a filename or number (Apple rejects both)."""
     if value == "-":
+        return False
+    if _devicectl_latlng_pair(value):
         return False
     token = value.split("=", 1)[0]
     if token.startswith("--") or token in DEVICECTL_VALUED or token in DEVICECTL_IGNORED:
@@ -437,6 +447,13 @@ def devicectl_options(tokens, passthrough):
         name, eq, val = a.partition("=")
         if (pos and passthrough) or not a.startswith("-"):
             pos.append(a)
+            if _devicectl_latlng_pair(a):
+                seq = opts.setdefault("waypoint_order", [])
+                # A positional after `--waypoints V` precedes V on Apple's route CLI.
+                if seq:
+                    seq.insert(len(seq) - 1, a)
+                else:
+                    seq.append(a)
         elif name in DEVICECTL_VALUED:
             v = val if eq else next(it, None)
             if v is None:
@@ -446,6 +463,8 @@ def devicectl_options(tokens, passthrough):
             key = DEVICECTL_VALUED[name]
             if key in ("names", "files", "columns_list", "waypoints"):
                 opts.setdefault(key, []).append(v)
+                if key == "waypoints":
+                    opts.setdefault("waypoint_order", []).append(v)
             elif key:
                 opts[key] = v
         elif name not in DEVICECTL_IGNORED:
@@ -1228,6 +1247,7 @@ def _haversine_m(a, b):
     """Meters between two (lat, lng) points on a spherical Earth."""
     lat1, lon1, lat2, lon2 = map(math.radians, (a[0], a[1], b[0], b[1]))
     dlat, dlon = lat2 - lat1, lon2 - lon1
+    dlon = (dlon + math.pi) % (2 * math.pi) - math.pi
     h = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
     return 6371000 * 2 * math.asin(math.sqrt(h))
 
@@ -1257,7 +1277,7 @@ def _route_config(opts, pos):
         mode, speed = cfg.get("mode"), cfg.get("speed")
         distance, interval = cfg.get("distance"), cfg.get("interval")
     else:
-        raw = (opts.get("waypoints") or []) + pos
+        raw = opts.get("waypoint_order") or (opts.get("waypoints") or []) + pos
         waypoints = []
         for w in raw:
             try:
@@ -1309,6 +1329,37 @@ def _route_config(opts, pos):
     return [(float(la), float(lo)) for la, lo in waypoints], step_m, step_s, mode, float(speed)
 
 
+def _slerp_latlng(a, b, frac):
+    """Fraction `frac` along the short great-circle arc from a to b."""
+    frac = max(0.0, min(1.0, float(frac)))
+    if frac <= 0.0:
+        return a
+    if frac >= 1.0:
+        return b
+
+    def _xyz(lat, lng):
+        lat, lng = math.radians(lat), math.radians(lng)
+        c = math.cos(lat)
+        return (c * math.cos(lng), c * math.sin(lng), math.sin(lat))
+
+    def _latlng(x, y, z):
+        r = math.hypot(math.hypot(x, y), z) or 1.0
+        x, y, z = x / r, y / r, z / r
+        return (math.degrees(math.asin(max(-1.0, min(1.0, z)))),
+                math.degrees(math.atan2(y, x)))
+
+    ax, ay, az = _xyz(a[0], a[1])
+    bx, by, bz = _xyz(b[0], b[1])
+    dot = max(-1.0, min(1.0, ax * bx + ay * by + az * bz))
+    omega = math.acos(dot)
+    if omega < 1e-12:
+        return (a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac)
+    s = math.sin(omega)
+    w1 = math.sin((1.0 - frac) * omega) / s
+    w2 = math.sin(frac * omega) / s
+    return _latlng(w1 * ax + w2 * bx, w1 * ay + w2 * by, w1 * az + w2 * bz)
+
+
 def _route_points(waypoints, step_m, step_s):
     """Dense (lat, lng, seconds-since-start) track: an update every step_m along each leg — the
     waypoint itself lands whenever the leg's remainder is shorter — timestamped at the travel
@@ -1324,11 +1375,10 @@ def _route_points(waypoints, step_m, step_s):
         seg = _haversine_m(a, b)
         if seg == 0:
             continue
-        gone, at = 0.0, a
+        gone = 0.0
         while seg - gone > step_m:
-            frac = step_m / (seg - gone)
-            at = (at[0] + (b[0] - at[0]) * frac, at[1] + (b[1] - at[1]) * frac)
             gone += step_m
+            at = _slerp_latlng(a, b, gone / seg)
             emit(at[0], at[1], step_s)
         # the waypoint itself, paid at its own travel time
         emit(b[0], b[1], (seg - gone) / step_m * step_s)
