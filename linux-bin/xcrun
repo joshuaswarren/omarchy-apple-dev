@@ -1470,12 +1470,16 @@ def dc_manage_ddis_clean(run, dev, opts, pos):
 
 
 def _pmd3_python(pmd):
-    """Interpreter that can import pymobiledevice3 (the pmd3 CLI's shebang, else python3)."""
+    """Interpreter that can import pymobiledevice3 (the pmd3 CLI shebang, else python3)."""
     try:
         with open(pmd, encoding="utf-8", errors="ignore") as f:
-            head = f.readline()
+            head = f.readline().strip()
         if head.startswith("#!"):
-            return head[2:].strip().split()[0]
+            parts = shlex.split(head[2:])
+            if parts:
+                if parts[0] in ("env", "/usr/bin/env") and len(parts) > 1:
+                    return parts[1]
+                return parts[0]
     except OSError:
         pass
     return sys.executable

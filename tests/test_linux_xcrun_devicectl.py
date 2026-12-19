@@ -2053,13 +2053,14 @@ class DevicectlPairingsAndReset(Devicectl):
         self.assertEqual(calls, [["profile", "erase-device", "--udid", UDID]])
         self.assertIn("reset", r.stdout.lower())
 
-    def test_settings_reset_refuses_dry_run_as_json_output_value(self):
+    def test_settings_reset_refuses_dry_run_and_extra_operands(self):
         r, calls, _ = self.run_devicectl(
             "device", "settings", "reset", "--device", UDID, "--dry-run")
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("--dry-run", r.stderr)
 
+        # --dry-run must not be swallowed as --json-output's filename (P0 safety).
         r, calls, _ = self.run_devicectl(
             "device", "settings", "reset", "--device", UDID,
             "--json-output", "--dry-run", json_output=False)
@@ -2073,6 +2074,12 @@ class DevicectlPairingsAndReset(Devicectl):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("needs a value", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID, "oops")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("no positional", r.stderr)
 
     def test_ddi_services_auto_mounts_then_reads_rsd(self):
         r, calls, doc = self.run_devicectl(
@@ -2284,6 +2291,16 @@ class DevicectlManageDdis(Devicectl):
                                capture_output=True, text=True, env=env)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("takes no operands", r.stderr)
+
+    def test_pmd3_python_reads_env_shebang(self):
+        """Real pmd3 launchers use #!/usr/bin/env python3; DDI update must not run /usr/bin/env -c."""
+        from importlib.machinery import SourceFileLoader
+
+        mod = SourceFileLoader("xcrun_linux", str(XCRUN)).load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            pmd3 = Path(tmp) / "pymobiledevice3"
+            pmd3.write_text("#!/usr/bin/env python3\n")
+            self.assertEqual(mod._pmd3_python(str(pmd3)), "python3")
 
     def test_manage_ddis_bare_stays_unrouted(self):
         r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis"],
