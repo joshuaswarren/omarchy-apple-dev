@@ -1,5 +1,6 @@
 """linux-bin/xcrun devicectl: Xcode's physical-device CLI, routed to pymobiledevice3 (the tool device-run.sh drives)."""
 
+import datetime
 import json
 import os
 import plistlib
@@ -1426,6 +1427,123 @@ class DevicectlRename(Devicectl):
             self.assertNotEqual(r.returncode, 0, argv)
             self.assertEqual(calls, [], argv)
             self.assertIn("--name", r.stderr, argv)
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+class DevicectlProfileValidate(Devicectl):
+    def _profiles(self, tmp):
+        """Fixtures: a real CMS-signed .mobileprovision pair (openssl), plus unsigned .mobileconfig
+        files — one complete, one missing required keys."""
+        d = Path(tmp)
+        cert, key = d / "cert.pem", d / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", str(key),
+                        "-out", str(cert), "-days", "2", "-nodes", "-subj", "/CN=w98-test"],
+                       check=True, capture_output=True)
+        base = d / "base.plist"
+        prov = {"AppIDName": "Test App", "Entitlements": {}, "Name": "Test Prov",
+                "TeamIdentifier": "TEAM123456", "UUID": "E30CB2E6-7F58-4A84-9F2F-000000000000"}
+        for name, expires in (("valid", datetime.datetime.now() + datetime.timedelta(days=30)),
+                              ("expired", datetime.datetime(2020, 1, 1))):
+            with open(base, "wb") as f:
+                plistlib.dump({**prov, "ExpirationDate": expires}, f)
+            subprocess.run(["openssl", "smime", "-sign", "-binary", "-nodetach", "-in", str(base),
+                            "-signer", str(cert), "-inkey", str(key), "-outform", "DER",
+                            "-out", str(d / f"{name}.mobileprovision")],
+                           check=True, capture_output=True)
+        conf = {"PayloadType": "Configuration", "PayloadVersion": 1,
+                "PayloadIdentifier": "com.example.profile", "PayloadUUID": "uuid",
+                "PayloadContent": [{"PayloadType": "com.apple.wifi.managed"}]}
+        with open(d / "valid.mobileconfig", "wb") as f:
+            plistlib.dump(conf, f)
+        with open(d / "thin.mobileconfig", "wb") as f:
+            plistlib.dump({"PayloadType": "Configuration"}, f)
+        # XML that is not well-formed (a mismatched tag): plistlib.loads raises
+        # xml.parsers.expat.ExpatError, not InvalidFileException, on both parse paths.
+        broken = b'<?xml version="1.0"?><plist><dict><key>A</key></dict></plist>'
+        (d / "broken.mobileconfig").write_bytes(broken)
+        (d / "base.plist").write_bytes(broken)
+        subprocess.run(["openssl", "smime", "-sign", "-binary", "-nodetach", "-in", str(base),
+                        "-signer", str(cert), "-inkey", str(key), "-outform", "DER",
+                        "-out", str(d / "broken.mobileprovision")],
+                       check=True, capture_output=True)
+        return d
+
+    def test_valid_profiles_validate_without_a_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._profiles(tmp)
+            r, calls, doc = self.run_devicectl(
+                "device", "profile", "validate", "-j", "{out}",
+                str(d / "valid.mobileprovision"), str(d / "valid.mobileconfig"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(calls, [])
+            self.assertEqual(doc["result"], {"validatedProfiles": [
+                {"path": str(d / "valid.mobileprovision"), "type": "provisioning", "valid": True},
+                {"path": str(d / "valid.mobileconfig"), "type": "configuration", "valid": True}]})
+            self.assertIn("VALID", r.stdout)
+
+    def test_expired_or_malformed_profiles_fail_and_name_the_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._profiles(tmp)
+            r, calls, _ = self.run_devicectl(
+                "device", "profile", "validate", "-j", "{out}",
+                str(d / "expired.mobileprovision"), str(d / "thin.mobileconfig"))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(calls, [])
+            self.assertIn("expired", r.stdout)
+            self.assertIn("missing required keys", r.stdout)
+            self.assertIn("expired.mobileprovision", r.stderr)
+
+    def test_malformed_xml_is_invalid_not_a_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._profiles(tmp)
+            for path in (d / "broken.mobileconfig", d / "broken.mobileprovision"):
+                r, calls, _ = self.run_devicectl(
+                    "device", "profile", "validate", "-j", "{out}", str(path))
+                self.assertNotEqual(r.returncode, 0, path.name)
+                self.assertNotIn("Traceback", r.stderr, path.name)
+                self.assertNotIn("ExpatError", r.stderr, path.name)
+                self.assertIn("INVALID", r.stdout, path.name)
+                self.assertIn("no readable plist payload", r.stdout, path.name)
+
+    def test_one_corrupt_file_does_not_abort_the_next(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._profiles(tmp)
+            r, calls, doc = self.run_devicectl(
+                "device", "profile", "validate", "-j", "{out}",
+                str(d / "broken.mobileconfig"), str(d / "valid.mobileconfig"))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(f"INVALID configuration {d / 'broken.mobileconfig'}", r.stdout)
+            self.assertIn(f"VALID   configuration {d / 'valid.mobileconfig'}", r.stdout)
+            self.assertIn("broken.mobileconfig", r.stderr)
+            self.assertNotIn("valid.mobileconfig", r.stderr)
+
+    def test_needs_a_path_a_real_file_and_a_known_type(self):
+        r, calls, _ = self.run_devicectl("device", "profile", "validate", "-j", "{out}")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("at least one profile path", r.stderr)
+
+        r, calls, _ = self.run_devicectl("device", "profile", "validate", "-j", "{out}",
+                                       "/nonexistent.mobileprovision")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no such profile file", r.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            odd = Path(tmp) / "profile.bin"
+            odd.write_bytes(b"x")
+            r, _, _ = self.run_devicectl("device", "profile", "validate", "-j", "{out}", str(odd))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("cannot tell the type", r.stderr)
+
+    def test_type_flag_forces_the_interpretation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._profiles(tmp)
+            odd = d / "forced.bin"
+            odd.write_bytes((d / "valid.mobileconfig").read_bytes())
+            r, calls, doc = self.run_devicectl(
+                "device", "profile", "validate", "-j", "{out}", "--type", "configuration", str(odd))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(doc["result"]["validatedProfiles"][0]["type"], "configuration")
 
 
 class DevicectlInfoFiles(Devicectl):

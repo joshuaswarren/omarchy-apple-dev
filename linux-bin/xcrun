@@ -22,7 +22,9 @@ service offers no equivalent), device notification post/observe (the device's no
 repeatable --name, and observe is bounded by --session-timeout, default 300s, which must be less than
 --timeout like Apple's), and device profile install/list/remove (the misagent service carries
 .mobileprovision, MobileConfig carries .mobileconfig — type auto-detected like Apple's, --type forces;
---no-replace-existing is refused since install-over-identifier always replaces), device info lockState
+--no-replace-existing is refused since install-over-identifier always replaces; validate is Apple's
+local check — no device, no services: format and expiry from the payload plist, the CMS signature
+verified cryptographically by openssl), device info lockState
 (the CoreDevice getlockstate feature, passed through), device reboot (the diagnostics service;
 --wait-for-device is pmd3's --reconnect, --style userspace is refused — the service restarts fully),
 and device pasteboard copy/paste (the CoreDevice pasteboard service is text-only: copy takes stdin
@@ -46,6 +48,7 @@ stay unrouted), and manage pair/unpair (the lockdown pairing service — the dev
 Computer) and device rename (the lockdown DeviceName value), with devicectl's -j/--json-output. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
+import datetime
 import json
 import os
 import plistlib
@@ -56,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.parsers.expat
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 FORK = os.path.dirname(HERE)
@@ -803,6 +807,81 @@ def dc_profile_remove(run, dev, opts, pos):
     return {"removedProfiles": removed}
 
 
+PROVISIONING_KEYS = ("AppIDName", "Entitlements", "ExpirationDate", "TeamIdentifier", "UUID")
+CONFIG_KEYS = ("PayloadType", "PayloadVersion", "PayloadIdentifier", "PayloadUUID")
+
+
+def _profile_payload(path):
+    """The plist inside a profile file: parsed directly for an unsigned .mobileconfig, or pulled
+    out of the CMS signature wrapper that signs .mobileprovision and signed .mobileconfig."""
+    blob = open(path, "rb").read()
+    try:
+        return plistlib.loads(blob), False
+    except (ValueError, xml.parsers.expat.ExpatError):
+        pass
+    start = blob.find(b"<?xml")
+    end = blob.rfind(b"</plist>")
+    if start == -1 or end == -1:
+        return None, True
+    try:
+        return plistlib.loads(blob[start:end + len(b"</plist>")]), True
+    except (ValueError, xml.parsers.expat.ExpatError):
+        return None, True
+
+
+def _profile_signature_ok(path):
+    """openssl verifies the CMS wrapper cryptographically (-noverify: signature integrity, not a
+    trust chain — Apple's own validation also checks the chain against its service)."""
+    p = subprocess.run(["openssl", "smime", "-verify", "-inform", "DER", "-in", path, "-noverify"],
+                       capture_output=True)
+    return p.returncode == 0
+
+
+def dc_profile_validate(run, dev, opts, pos):
+    """`device profile validate`: Apple's local check — no device, no services. Format and expiry
+    come from the payload plist; the CMS signature is verified cryptographically by openssl
+    (integrity, not a trust chain)."""
+    results = []
+    for path in pos:
+        errors = []
+        if not os.path.exists(path):
+            raise RuntimeError(f"devicectl device profile validate: no such profile file: {path}")
+        t = dc_profile_type(opts, {".mobileprovision": "provisioning", ".mobileconfig": "configuration"}.get(
+            os.path.splitext(path)[1].lower()))
+        if t is None:
+            raise RuntimeError(f"devicectl device profile validate: cannot tell the type of {path} "
+                               "(pass --type provisioning|configuration)")
+        payload, wrapped = _profile_payload(path)
+        if payload is None:
+            errors.append("no readable plist payload")
+        else:
+            missing = [k for k in (PROVISIONING_KEYS if t == "provisioning" else CONFIG_KEYS)
+                       if k not in payload]
+            if missing:
+                errors.append("missing required keys: " + ", ".join(missing))
+            expires = payload.get("ExpirationDate") or payload.get("PayloadExpirationDate")
+            now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+            if isinstance(expires, datetime.datetime) and expires < now:
+                errors.append(f"expired {expires.date()}")
+            if t == "configuration":
+                content = payload.get("PayloadContent", [])
+                if not isinstance(content, list) or any(
+                        not isinstance(i, dict) or "PayloadType" not in i for i in content):
+                    errors.append("PayloadContent entries each need a PayloadType")
+        if t == "provisioning" and not _profile_signature_ok(path):
+            errors.append("CMS signature invalid")
+        elif t == "configuration" and wrapped and not _profile_signature_ok(path):
+            errors.append("CMS signature invalid")
+        valid = not errors
+        print(("VALID  " if valid else "INVALID") + f" {t} {path}" + ("" if valid else
+              ": " + "; ".join(errors)))
+        results.append({"path": path, "type": t, "valid": valid} | ({"errors": errors} if errors else {}))
+    if any(not r["valid"] for r in results):
+        raise RuntimeError("devicectl device profile validate: "
+                           + ", ".join(r["path"] for r in results if not r["valid"]))
+    return {"validatedProfiles": results}
+
+
 def dc_info_lockstate(run, dev, opts, pos):
     """`device info lockState`: the CoreDevice device-info feature's answer, passed through as-is
     (the service's own JSON keys carry the locked state)."""
@@ -1130,6 +1209,8 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "profile", "install"): (dc_profile_install, "a profile path", False),
                    ("device", "profile", "list"): (dc_profile_list, None, False),
                    ("device", "profile", "remove"): (dc_profile_remove, "a profile identifier", False),
+                   ("device", "profile", "validate"): (dc_profile_validate,
+                                                       "at least one profile path", False),
                    ("device", "pasteboard", "copy"): (dc_pasteboard_copy, None, False),
                    ("device", "pasteboard", "paste"): (dc_pasteboard_paste, None, False),
                    ("device", "info", "appearance"): (dc_info_appearance, None, False),
@@ -1153,11 +1234,12 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
     """Why this call cannot run, in devicectl's words, or None."""
-    if verb[0] != "list" and not opts.get("device"):
+    local = verb == ("device", "profile", "validate")
+    if not local and verb[0] != "list" and not opts.get("device"):
         return f"devicectl {' '.join(verb)} needs --device <udid> (devicectl list devices prints it)"
     if needs and not pos:
         return f"devicectl {' '.join(verb)} needs {needs}"
-    if not pmd:
+    if not local and not pmd:
         return "xcrun devicectl needs pymobiledevice3 (device-run.sh installs it in ~/pymobile3-venv)"
     return None
 
