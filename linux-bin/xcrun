@@ -22,7 +22,9 @@ service offers no equivalent), device notification post/observe (the device's no
 repeatable --name, and observe is bounded by --session-timeout, default 300s, which must be less than
 --timeout like Apple's), and device profile install/list/remove (the misagent service carries
 .mobileprovision, MobileConfig carries .mobileconfig — type auto-detected like Apple's, --type forces;
---no-replace-existing is refused since install-over-identifier always replaces), device info lockState
+--no-replace-existing is refused since install-over-identifier always replaces; validate is Apple's
+local check — no device, no services: format and expiry from the payload plist, the CMS signature
+verified cryptographically by openssl), device info lockState
 (the CoreDevice getlockstate feature, passed through), device reboot (the diagnostics service;
 --wait-for-device is pmd3's --reconnect, --style userspace is refused — the service restarts fully),
 and device pasteboard copy/paste (the CoreDevice pasteboard service is text-only: copy takes stdin
@@ -30,17 +32,42 @@ or one --file, --type is refused off the text UTIs; paste writes the device's te
 like Apple's, refuses -j -), device info appearance and device settings appearance --mode
 (the devicecontrol configuration service's user-interface style; every other appearance knob is
 refused), and device orientation rotate (a 90-degree left/right step through the devicecontrol
-orientation feature, whose reply carries the resulting orientation; orientation get and set have no
-service route and stay unrouted), device info displays and device info authListing (the device-info
+orientation feature, whose reply carries the resulting orientation; get reads SpringBoard's
+interface orientation through the lockdown service since the devicecontrol feature has none, and
+set has no route and stays unrouted), device info displays and device info authListing (the device-info
 service's answers, passed through), and device info appIcon (the icon service: --app-bundle-id plus
 a required .png --destination, --width/--height/--scale pass through, and Apple's false-by-default
 --allow-placeholder is inverted onto the service's allow-by-default via --no-placeholder; --app-path
-has no route and is refused), and device simulate location list/coordinate/clear (the devicecontrol
+has no route and is refused), device info files (the file-service's list-directory over the
+Apple domain enum, recursing by default — each entry's fileType comes from a stat probe — with
+--no-recurse, --subdirectory and --search/-s, and the container domains demanding
+--domain-identifier), and device simulate location list/coordinate/clear (the devicecontrol
 location service lists the scenarios; coordinate and clear drive the DVT simulate-location service,
 the iOS <17 channel — newer devices fail at the service; route and scenario have no equivalent and
-stay unrouted), with devicectl's -j/--json-output. And
+stay unrouted), and manage pair/unpair (the lockdown pairing service — the device asks Trust This
+Computer) and device rename (the lockdown DeviceName value), device pairings list (the
+companion-proxy paired-device registry; pair/unpair/set-active are watch↔phone operations with
+no route and stay unrouted) and device settings reset (`profile erase-device` — factory erase,
+DESTRUCTIVE like Apple's; its preserve-data-plan/proximity knobs stay at pmd3's defaults), and
+device info ddiServices (the RSD-advertised developer services; Apple's default --auto-mount-ddis
+mounts/updates the image first via mounter auto-mount, --no-auto-mount-ddis skips it), with
+devicectl's -j/--json-output —
+'-', '/dev/stdout' and '/dev/fd/1' put the document on stdout and move human output to stderr, as
+Apple's does. Apple's list-style FILTERING OPTIONS are honored where they have an equivalent:
+--search/-s matches case-insensitively across every field of a row and --sort-by orders rows by a
+dotted key path, while --filter (an NSPredicate) and --columns/--hide-default-columns/
+--hide-headers (Apple's table shape) are refused. -l/--log-output tees everything the run writes
+to stdout and stderr into its file, like Apple's. The file-transfer verbs refuse -u/--user,
+--username and a true --remove-existing-content — none has a service route. --device accepts a
+UDID or anything `usbmux list` names — identifier, serial, ECID (decimal or hex), connection/dns
+address or device name, all case-insensitive; no match or an ambiguous match errors before the
+service call, like Apple's. -t/--timeout is an overall deadline across the whole command (each
+service call gets the time that remains; awaitTermination enforces its own), `devicectl --version`
+prints the shim and its pymobiledevice3, and bare `devicectl`, --help/-h — global or per-verb —
+list the routed surface. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
+import datetime
 import json
 import os
 import plistlib
@@ -51,6 +78,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.parsers.expat
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 FORK = os.path.dirname(HERE)
@@ -362,34 +390,49 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--allow-placeholder": "allow_placeholder",
                     "--width": "width", "--height": "height", "--scale": "scale",
                     "--latitude": "latitude", "--longitude": "longitude",
-                    "--username": None, "-t": "timeout", "--timeout": "timeout", "--log-output": None}
+                    "--search": "search", "--subdirectory": "subdirectory",
+                    "--filter": "filter", "--sort-by": "sort_by", "--columns": "columns_list",
+                    "--username": "user", "-u": "user", "--user": "user",
+                    "--remove-existing-content": "remove_existing",
+                    "--working-directory": "working_directory", "--arch": "arch",
+                    "--payload-url": "payload_url", "--display": "display",
+                    "--launch-persistent-identifier": "launch_persistent_identifier",
+                    "-t": "timeout", "--timeout": "timeout",
+                    "-l": "log_output", "--log-output": "log_output"}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
+
+
+def _devicectl_valued_token_is_option(value: str) -> bool:
+    """True when `value` is another devicectl flag, not a filename or number (Apple rejects both)."""
+    if value == "-":
+        return False
+    token = value.split("=", 1)[0]
+    if token.startswith("--") or token in DEVICECTL_VALUED or token in DEVICECTL_IGNORED:
+        return True
+    if token.startswith("-"):
+        try:
+            float(token)
+        except ValueError:
+            return True
+    return False
 
 
 def devicectl_options(tokens, passthrough):
     """(options, positionals) of a verb, devicectl's own -j/-v/-q/--timeout included; --opt=value works.
-    With passthrough (process launch) every token after the app is the app's own argument, as on macOS.
-    --allow-placeholder is Apple's optional-value flag: bare means true; only a true/false token is
-    consumed as its value."""
-    opts, pos, i = {}, [], 0
-    while i < len(tokens):
-        a = tokens[i]; i += 1
+    With passthrough (process launch) every token after the app is the app's own argument, as on macOS."""
+    opts, pos, it = {}, [], iter(tokens)
+    for a in it:
         name, eq, val = a.partition("=")
         if (pos and passthrough) or not a.startswith("-"):
             pos.append(a)
         elif name in DEVICECTL_VALUED:
-            if eq:
-                v = val
-            elif name == "--allow-placeholder":
-                v = "true"
-                if i < len(tokens) and tokens[i] in ("true", "false"):
-                    v = tokens[i]; i += 1
-            elif i < len(tokens):
-                v = tokens[i]; i += 1
-            else:
-                v = None
+            v = val if eq else next(it, None)
+            if v is None:
+                raise RuntimeError(f"devicectl: {name} needs a value")
+            if _devicectl_valued_token_is_option(v):
+                raise RuntimeError(f"devicectl: {name} needs a value")
             key = DEVICECTL_VALUED[name]
-            if key in ("names", "files"):
+            if key in ("names", "files", "columns_list"):
                 opts.setdefault(key, []).append(v)
             elif key:
                 opts[key] = v
@@ -398,28 +441,19 @@ def devicectl_options(tokens, passthrough):
     return opts, pos
 
 
-def dc_finite(name, value):
-    """float(value) as a finite number, or a devicectl-style error naming --name: nan, inf and
-    overflow (1e999) are not numbers an Apple option accepts."""
-    try:
-        n = float(value)
-    except (TypeError, ValueError):
-        n = float("nan")
-    if n != n or n in (float("inf"), float("-inf")):
-        raise RuntimeError(f"devicectl: --{name} must be a number, not {value}")
-    return n
-
-
 def pmd3_runner(pmd):
     """Run a pymobiledevice3 command; its stdout, or RuntimeError with its last error line.
-    With timeout= the child is killed after that many seconds and its partial stdout returned —
-    that is an answer, not a failure, for `notification observe` bounded by --session-timeout."""
-    def run(*cmd, timeout=None, input=None):
+    With timeout= the child is killed after that many seconds. With partial=True its partial
+    stdout is returned — an answer, not a failure, only for `notification observe` bounded by
+    --session-timeout; every other call propagates TimeoutExpired (a cut call is a failure)."""
+    def run(*cmd, timeout=None, input=None, partial=False):
         try:
             r = subprocess.run([pmd, *cmd], capture_output=True, text=True, timeout=timeout,
                                input=input)
         except subprocess.TimeoutExpired as e:
-            return (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            if partial:
+                return (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            raise
         if r.returncode:
             lines = [ln for ln in (r.stderr + r.stdout).splitlines() if ln.strip()]
             raise RuntimeError(lines[-1] if lines else f"pymobiledevice3 {cmd[0]} exited {r.returncode}")
@@ -427,8 +461,53 @@ def pmd3_runner(pmd):
     return run
 
 
+def dc_filter_check(opts):
+    """Refuses the FILTERING OPTIONS with no honest equivalent: --filter is an NSPredicate, and
+    --columns/--hide-default-columns/--hide-headers shape Apple's column table."""
+    if opts.get("filter") is not None:
+        raise RuntimeError("devicectl: --filter takes an NSPredicate — not supported (use --search)")
+    if opts.get("columns_list") or opts.get("--hide-default-columns") or opts.get("--hide-headers"):
+        raise RuntimeError("devicectl: --columns/--hide-default-columns/--hide-headers shape Apple's "
+                           "column table — not supported (use -j for the full fields)")
+
+
+def dc_filter_rows(opts, rows):
+    """Apple's FILTERING OPTIONS on the list-style verbs: -s/--search is a case-insensitive
+    substring across every field of the row (Apple's 'all possible columns'), --sort-by a dotted
+    key path into it."""
+    dc_filter_check(opts)
+    needle = opts.get("search") or opts.get("signal")  # -s IS search on the list verbs
+    if needle is not None:
+        n = needle.lower()
+        rows = [r for r in rows if n in (json.dumps(r, default=str).lower()
+                                         if isinstance(r, dict) else str(r).lower())]
+    key = opts.get("sort_by")
+    if key is not None:
+        def at(row, key=key):
+            cur = row
+            for part in key.split("."):
+                if not isinstance(cur, dict):
+                    return None
+                cur = cur.get(part)
+            return cur
+        def k(v):
+            # Numbers compare as numbers — a text sort puts pid 10 before 9;
+            # strings case-fold; None sorts last.
+            if v is None:
+                return (2, 0)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return (0, v)
+            return (1, str(v).lower())
+        rows = (sorted(rows, key=lambda r: k(at(r)))
+                if all(isinstance(r, dict) for r in rows)
+                else sorted(rows, key=k))
+    return rows
+
+
 def dc_list_devices(run, dev, opts, pos):
-    devices = [devicectl_device(d) for d in json.loads(run("usbmux", "list")) if isinstance(d, dict)]
+    dc_filter_check(opts)
+    devices = dc_filter_rows(opts, [devicectl_device(d) for d in json.loads(run("usbmux", "list"))
+                                    if isinstance(d, dict)])
     for d in devices:
         print(f"{d['deviceProperties']['name']}  {d['identifier']}  available (paired)  "
               f"{d['hardwareProperties']['productType']}")
@@ -436,9 +515,10 @@ def dc_list_devices(run, dev, opts, pos):
 
 
 def dc_install_app(run, dev, opts, pos):
+    dc_filter_check(opts)
     run("apps", "install", pos[0], "--udid", dev)
     print(f"App installed: {pos[0]}")
-    return {"installedApplications": [{"bundleID": bundle_id(pos[0])}]}
+    return {"installedApplications": dc_filter_rows(opts, [{"bundleID": bundle_id(pos[0])}])}
 
 
 def dc_uninstall_app(run, dev, opts, pos):
@@ -448,6 +528,18 @@ def dc_uninstall_app(run, dev, opts, pos):
 
 
 def dc_launch(run, dev, opts, pos):
+    for flag in ("user", "working_directory", "arch", "payload_url", "display",
+                 "launch_persistent_identifier"):
+        if opts.get(flag):
+            raise RuntimeError(f"devicectl device process launch: --{flag.replace('_', '-')} "
+                               "has no service route")
+    if opts.get("--no-activate"):
+        raise RuntimeError("devicectl device process launch: --no-activate has no service route "
+                           "(a launch always activates)")
+    if opts.get("--console"):
+        raise RuntimeError("devicectl device process launch: --console has no service route "
+                           "(dvt launch --stream writes the app console on the service's own "
+                           "stderr and runs until interrupted — neither reaches this command)")
     # dvt launch kills a running instance by default; devicectl only does on --terminate-existing.
     cmd = ["developer", "dvt", "launch", shlex.join(pos), "--udid", dev,
            "--kill-existing" if opts.get("--terminate-existing") else "--no-kill-existing"]
@@ -463,7 +555,9 @@ def dc_launch(run, dev, opts, pos):
 
 
 def dc_info_apps(run, dev, opts, pos):
-    apps = [devicectl_app(b, a) for b, a in sorted(json.loads(run("apps", "list", "--udid", dev)).items())]
+    dc_filter_check(opts)
+    apps = dc_filter_rows(opts, [devicectl_app(b, a) for b, a in
+                                 sorted(json.loads(run("apps", "list", "--udid", dev)).items())])
     for a in apps:
         print(f"{a['name'] or a['bundleIdentifier']}  {a['bundleIdentifier']}  {a['version'] or ''}")
     return {"apps": apps}
@@ -501,12 +595,17 @@ def print_device_details(rec):
 
 def dc_info_details(run, dev, opts, pos):
     """`device info details`: the phone's own report. The device is found by its identifier, its udid
-    or its name (Apple matches a name exactly)."""
+    or its name (Apple matches a name exactly); an ambiguous match is an error, as on the other
+    verbs through dc_resolve_device — this one resolves in-handler because it prints the record."""
     devices = [d for d in json.loads(run("usbmux", "list")) if isinstance(d, dict)]
-    d = next((x for x in devices
-              if dev in (x.get("Identifier"), x.get("UniqueDeviceID"), x.get("DeviceName"))), None)
-    if not d:
+    hits = [x for x in devices if dc_device_matches(x, dev)]
+    if not hits:
         raise RuntimeError(f"The specified device was not found. (Name: {dev})")
+    if len(hits) > 1:
+        who = ", ".join(x.get("DeviceName") or x.get("Identifier") or "?" for x in hits)
+        raise RuntimeError(f"devicectl: --device {dev} matches {len(hits)} devices "
+                           f"({who}); give a UDID")
+    d = hits[0]
     rec = devicectl_device(d)
     rec["deviceProperties"]["developerModeStatus"] = developer_mode(run, rec["hardwareProperties"]["udid"])
     print_device_details(rec)
@@ -514,8 +613,10 @@ def dc_info_details(run, dev, opts, pos):
 
 
 def dc_info_processes(run, dev, opts, pos):
-    procs = [devicectl_process(p) for p in json.loads(run("developer", "dvt", "proclist", "--udid", dev))
-             if isinstance(p, dict)]
+    dc_filter_check(opts)
+    procs = dc_filter_rows(opts, [devicectl_process(p) for p in
+                                  json.loads(run("developer", "dvt", "proclist", "--udid", dev))
+                                  if isinstance(p, dict)])
     for p in procs:
         print(f"{p['processIdentifier']}  {p['name'] or ''}")
     return {"runningProcesses": procs}
@@ -639,6 +740,14 @@ def dc_copy(direction):
     crash pull takes (local dir, remote file) — and devicectl's --source/--destination mean exactly
     those. devicectl brackets --destination for both directions; missing it lands at the domain root."""
     def handler(run, dev, opts, pos):
+        if opts.get("user"):
+            raise RuntimeError(f"devicectl device copy {direction}: -u/--user has no service route")
+        v = opts.get("remove_existing")
+        if v is None and "remove_existing" in opts:
+            v = "true"  # Apple declares the flag boolean: bare means true, and true is refused.
+        if (v or "").lower() not in ("", "false", "0", "no"):
+            raise RuntimeError(f"devicectl device copy {direction}: --remove-existing-content has "
+                               "no service route (transfers never delete destination content)")
         src, dst = opts.get("source"), opts.get("destination") or "."
         if not src:
             raise RuntimeError(f"devicectl device copy {direction} needs --source")
@@ -740,7 +849,8 @@ def dc_notification_observe(run, dev, opts, pos):
             raise RuntimeError(f"devicectl device notification observe: --session-timeout "
                                f"({session_timeout:g}) must be less than --timeout ({timeout:g})")
         session_timeout = min(session_timeout, timeout)
-    out = run("notification", "observe", *names, "--udid", dev, timeout=session_timeout)
+    out = run("notification", "observe", *names, "--udid", dev, timeout=session_timeout,
+              partial=True)
     for line in out.splitlines():
         if line.strip():
             print(line)
@@ -784,15 +894,22 @@ def dc_profile_install(run, dev, opts, pos):
 
 def dc_profile_list(run, dev, opts, pos):
     """`device profile list`: the union of both profile stores; --type keeps one."""
+    dc_filter_check(opts)
     t = dc_profile_type(opts, None)
     prov = conf = None
     if t != "configuration":
-        prov = json.loads(run("provision", "list", "--udid", dev) or "[]")
+        prov = dc_filter_rows(opts, json.loads(run("provision", "list", "--udid", dev) or "[]"))
         for p in prov:
             print(f"{p.get('Name') or ''}  {p.get('UUID') or ''}  provisioning")
     if t != "provisioning":
         conf = json.loads(run("profile", "list", "--udid", dev) or "{}")
-        meta = conf.get("ProfileMetadata", conf) if isinstance(conf, dict) else {}
+        wrap = "ProfileMetadata" if isinstance(conf, dict) and "ProfileMetadata" in conf else None
+        meta = conf.get(wrap) if wrap else (conf if isinstance(conf, dict) else {})
+        # Filter on a row copy carrying the profile's name, which is one of Apple's searched columns.
+        rows = dc_filter_rows(opts, [dict(p, _profileName=n) if isinstance(p, dict)
+                                     else {"_profileName": n} for n, p in meta.items()])
+        meta = {r["_profileName"]: meta[r["_profileName"]] for r in rows}
+        conf = {wrap: meta} if wrap else meta
         for name, p in sorted(meta.items()):
             ident = p.get("PayloadIdentifier", name) if isinstance(p, dict) else name
             print(f"{name}  {ident}  configuration")
@@ -819,6 +936,81 @@ def dc_profile_remove(run, dev, opts, pos):
         print(f"Removed {t} profile {ident}")
         removed.append({"identifier": ident, "type": t})
     return {"removedProfiles": removed}
+
+
+PROVISIONING_KEYS = ("AppIDName", "Entitlements", "ExpirationDate", "TeamIdentifier", "UUID")
+CONFIG_KEYS = ("PayloadType", "PayloadVersion", "PayloadIdentifier", "PayloadUUID")
+
+
+def _profile_payload(path):
+    """The plist inside a profile file: parsed directly for an unsigned .mobileconfig, or pulled
+    out of the CMS signature wrapper that signs .mobileprovision and signed .mobileconfig."""
+    blob = open(path, "rb").read()
+    try:
+        return plistlib.loads(blob), False
+    except (ValueError, xml.parsers.expat.ExpatError):
+        pass
+    start = blob.find(b"<?xml")
+    end = blob.rfind(b"</plist>")
+    if start == -1 or end == -1:
+        return None, True
+    try:
+        return plistlib.loads(blob[start:end + len(b"</plist>")]), True
+    except (ValueError, xml.parsers.expat.ExpatError):
+        return None, True
+
+
+def _profile_signature_ok(path):
+    """openssl verifies the CMS wrapper cryptographically (-noverify: signature integrity, not a
+    trust chain — Apple's own validation also checks the chain against its service)."""
+    p = subprocess.run(["openssl", "smime", "-verify", "-inform", "DER", "-in", path, "-noverify"],
+                       capture_output=True)
+    return p.returncode == 0
+
+
+def dc_profile_validate(run, dev, opts, pos):
+    """`device profile validate`: Apple's local check — no device, no services. Format and expiry
+    come from the payload plist; the CMS signature is verified cryptographically by openssl
+    (integrity, not a trust chain)."""
+    results = []
+    for path in pos:
+        errors = []
+        if not os.path.exists(path):
+            raise RuntimeError(f"devicectl device profile validate: no such profile file: {path}")
+        t = dc_profile_type(opts, {".mobileprovision": "provisioning", ".mobileconfig": "configuration"}.get(
+            os.path.splitext(path)[1].lower()))
+        if t is None:
+            raise RuntimeError(f"devicectl device profile validate: cannot tell the type of {path} "
+                               "(pass --type provisioning|configuration)")
+        payload, wrapped = _profile_payload(path)
+        if payload is None:
+            errors.append("no readable plist payload")
+        else:
+            missing = [k for k in (PROVISIONING_KEYS if t == "provisioning" else CONFIG_KEYS)
+                       if k not in payload]
+            if missing:
+                errors.append("missing required keys: " + ", ".join(missing))
+            expires = payload.get("ExpirationDate") or payload.get("PayloadExpirationDate")
+            now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+            if isinstance(expires, datetime.datetime) and expires < now:
+                errors.append(f"expired {expires.date()}")
+            if t == "configuration":
+                content = payload.get("PayloadContent", [])
+                if not isinstance(content, list) or any(
+                        not isinstance(i, dict) or "PayloadType" not in i for i in content):
+                    errors.append("PayloadContent entries each need a PayloadType")
+        if t == "provisioning" and not _profile_signature_ok(path):
+            errors.append("CMS signature invalid")
+        elif t == "configuration" and wrapped and not _profile_signature_ok(path):
+            errors.append("CMS signature invalid")
+        valid = not errors
+        print(("VALID  " if valid else "INVALID") + f" {t} {path}" + ("" if valid else
+              ": " + "; ".join(errors)))
+        results.append({"path": path, "type": t, "valid": valid} | ({"errors": errors} if errors else {}))
+    if any(not r["valid"] for r in results):
+        raise RuntimeError("devicectl device profile validate: "
+                           + ", ".join(r["path"] for r in results if not r["valid"]))
+    return {"validatedProfiles": results}
 
 
 def dc_info_lockstate(run, dev, opts, pos):
@@ -880,8 +1072,8 @@ def dc_pasteboard_paste(run, dev, opts, pos):
     """`device pasteboard paste`: the device pasteboard's text to stdout. Apple refuses -j - here
     (the pasteboard payload IS stdout) and so do we. --item and non-text --type cannot be honored:
     the service answers text (or a whole snapshot, whose item shape is not specified)."""
-    if opts.get("json") == "-":
-        raise RuntimeError("devicectl device pasteboard paste: --json-output - is not supported "
+    if opts.get("json") in JSON_STDOUT:
+        raise RuntimeError("devicectl device pasteboard paste: --json-output to stdout is not supported "
                            "for this verb (the pasteboard payload is stdout itself)")
     t = opts.get("type")
     if t is not None and t not in TEXT_UTIS:
@@ -951,14 +1143,9 @@ def dc_info_app_icon(run, dev, opts, pos):
     if opts.get("app_path") is not None:
         raise RuntimeError("devicectl device info appIcon: --app-path is not supported "
                            "(the icon service looks icons up by bundle identifier)")
-    if pos:
-        raise RuntimeError(f"devicectl device info appIcon takes no positional arguments: {pos[0]}")
     bundle = opts.get("app_bundle_id")
     if not bundle:
         raise RuntimeError("devicectl device info appIcon needs --app-bundle-id <bundle id>")
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9.-]*$", bundle):
-        raise RuntimeError(f"devicectl device info appIcon: --app-bundle-id {bundle} is not a "
-                           "bundle identifier")
     out = opts.get("destination")
     if not out:
         raise RuntimeError("devicectl device info appIcon needs --destination <file.png>")
@@ -973,16 +1160,14 @@ def dc_info_app_icon(run, dev, opts, pos):
         raise RuntimeError(f"devicectl device info appIcon: --allow-placeholder must be true or false, "
                            f"not {allow}")
     dims = []
-    for key, default in (("width", "0"), ("height", "0"), ("scale", "1")):
-        v = opts.get(key, default)
-        n = dc_finite(key, v)
-        if key == "scale":
-            if n <= 0:
-                raise RuntimeError(f"devicectl device info appIcon: --scale must be a positive "
-                                   f"number, not {v}")
-        elif n < 0:
-            raise RuntimeError(f"devicectl device info appIcon: --{key} must be a non-negative "
-                               f"number, not {v}")
+    for key in ("width", "height", "scale"):
+        v = opts.get(key)
+        if v is None:
+            continue
+        try:
+            float(v)
+        except ValueError:
+            raise RuntimeError(f"devicectl device info appIcon: --{key} must be a number, not {v}")
         dims += [f"--{key}", v]
     run("developer", "core-device", "fetch-app-icon", bundle, out, "--udid", dev, *dims,
         *([] if allow == "true" else ["--no-placeholder"]))
@@ -1005,13 +1190,12 @@ def dc_simulate_location_coordinate(run, dev, opts, pos):
     if lat is None or lng is None:
         raise RuntimeError("devicectl device simulate location coordinate needs "
                            "--latitude <deg> and --longitude <deg>")
-    flat, flng = dc_finite("latitude", lat), dc_finite("longitude", lng)
-    if not -90 <= flat <= 90:
-        raise RuntimeError(f"devicectl device simulate location coordinate: --latitude must be "
-                           f"between -90 and 90, not {lat}")
-    if not -180 <= flng <= 180:
-        raise RuntimeError(f"devicectl device simulate location coordinate: --longitude must be "
-                           f"between -180 and 180, not {lng}")
+    for name, v in (("--latitude", lat), ("--longitude", lng)):
+        try:
+            float(v)
+        except ValueError:
+            raise RuntimeError(f"devicectl device simulate location coordinate: {name} must be "
+                               f"a number, not {v}")
     # Options before "--": click reads a leading "-" as an option, so a negative
     # longitude (all of the US) or latitude only parses after the separator —
     # pmd3's own help for this command says "put -- before negative values".
@@ -1023,12 +1207,98 @@ def dc_simulate_location_coordinate(run, dev, opts, pos):
 def dc_simulate_location_clear(run, dev, opts, pos):
     """`device simulate location clear`: stop simulation and resume real GPS through the same
     DVT service as coordinate."""
-    if pos:
-        raise RuntimeError("devicectl device simulate location clear takes no positional "
-                           f"arguments: {pos[0]}")
     run("developer", "simulate-location", "clear", "--udid", dev)
     print("Cleared the simulated location.")
     return {}
+
+
+def dc_manage_pair(run, dev, opts, pos):
+    """`manage pair`: pair this computer with the device over lockdown — the device asks
+    Trust This Computer, as Apple's pair does."""
+    run("lockdown", "pair", "--udid", dev)
+    print("Paired.")
+    return {}
+
+
+def dc_rename(run, dev, opts, pos):
+    """`device rename`: the lockdown DeviceName value — the same user-visible name Apple's
+    rename writes."""
+    names = opts.get("names") or []
+    if len(names) != 1:
+        raise RuntimeError("devicectl device rename needs exactly one --name <name>")
+    run("lockdown", "device-name", names[0], "--udid", dev)
+    print(f"Renamed to {names[0]}.")
+    return {}
+
+
+def dc_manage_unpair(run, dev, opts, pos):
+    """`manage unpair`: remove this host's pairing and its local record."""
+    run("lockdown", "unpair", "--udid", dev)
+    print("Unpaired.")
+    return {}
+
+
+def dc_info_files(run, dev, opts, pos):
+    """`device info files`: the file-service's directory list for a domain. Like Apple's it
+    recurses by default — each entry is probed with `stat` to learn whether it is a directory —
+    and `--search` filters names. `-s` lands in the global 'signal' slot but IS search on this
+    verb, so it is read back as such."""
+    domain = opts.get("domain_type")
+    if not domain:
+        raise RuntimeError("devicectl device info files needs --domain-type "
+                           "<temporary|appDataContainer|appGroupDataContainer|systemCrashLogs>")
+    if domain not in ("temporary", "appDataContainer", "appGroupDataContainer", "systemCrashLogs"):
+        raise RuntimeError(f"devicectl device info files: --domain-type {domain} is not a file domain")
+    ident = opts.get("domain_id")
+    if domain in ("appDataContainer", "appGroupDataContainer") and not ident:
+        raise RuntimeError(f"devicectl device info files: --domain-type {domain} needs "
+                           "--domain-identifier <app or app group id>")
+    dc_filter_check(opts)
+    if opts.get("user"):
+        raise RuntimeError("devicectl device info files: --username has no service route")
+    ident_args = ["--identifier", ident] if ident else []
+    sub = opts.get("subdirectory") or "."
+    recurse = not opts.get("--no-recurse")
+
+    def listing(path):
+        out = run("developer", "core-device", "list-directory", domain, path, "--udid", dev,
+                  *ident_args)
+        return json.loads(out or "[]")
+
+    def is_dir(path):
+        # --no-follow-symlinks: a link's target is irrelevant; a link is never a directory
+        # to descend into (a link back at an ancestor would otherwise walk forever).
+        out = run("developer", "core-device", "stat", domain, path, "--udid", dev,
+                  "--no-follow-symlinks", *ident_args)
+        return json.loads(out or "{}").get("fileType") == "directory"
+
+    listed, seen = [], set()
+    def walk(path, depth=0):
+        if path in seen or depth >= 64:
+            return
+        seen.add(path)
+        for name in listing(path):
+            child = name if path in ("", ".") else f"{path}/{name}"
+            listed.append(child)
+            if recurse and is_dir(child):
+                walk(child, depth + 1)
+    walk(sub)
+    listed = dc_filter_rows(opts, listed)
+    for p in listed:
+        print(p)
+    return {"files": listed}
+
+
+def dc_orientation_get(run, dev, opts, pos):
+    """`device orientation get`: SpringBoard's current interface orientation, passed through —
+    it is the lockdown springboard service's answer (an orientation code), not the devicecontrol
+    feature's, since that feature has no get."""
+    out = run("springboard", "orientation", "--udid", dev)
+    sys.stdout.write(out)
+    try:
+        return {"deviceOrientation": int(out.strip())}
+    except ValueError:
+        return {}
 
 
 def dc_orientation_rotate(run, dev, opts, pos):
@@ -1046,6 +1316,50 @@ def dc_orientation_rotate(run, dev, opts, pos):
         return {}
 
 
+def dc_info_ddi_services(run, dev, opts, pos):
+    """`device info ddiServices`: the developer services the mounted DDI advertises —
+    pmd3 `remote rsd-info` carries the RSD service list. Apple's default --auto-mount-ddis
+    mounts/updates the image first (mounter auto-mount is idempotent); --no-auto-mount-ddis
+    skips it. iOS <17 has no RSD and fails at the service, as Apple's does."""
+    if not opts.get("--no-auto-mount-ddis"):
+        run("mounter", "auto-mount", "--udid", dev)
+    out = run("remote", "rsd-info", "--udid", dev)
+    info = json.loads(out) if out.strip() else {}
+    services = info.get("Services") or {}
+    for name in sorted(services):
+        print(name)
+    return {"ddiServices": services}
+
+
+def dc_pairings_list(run, dev, opts, pos):
+    """`device pairings list`: the paired-companion registry — pmd3 `companion list`
+    returns PairedDevicesArray as JSON. pairings pair/unpair/set-active stay unrouted:
+    watch<->phone operations with no pmd3 equivalent."""
+    dc_filter_check(opts)
+    rows = dc_filter_rows(opts, [r for r in json.loads(run("companion", "list", "--udid", dev)
+                                                     or "[]") if isinstance(r, dict)])
+    for r in rows:
+        print(f"{r.get('DeviceName') or r.get('Name') or '?'}  "
+              f"{r.get('GizmoUDID') or r.get('UDID') or ''}  {r.get('ProductType') or ''}")
+    return {"pairedDevices": rows}
+
+
+def dc_settings_reset(run, dev, opts, pos):
+    """`device settings reset` -> `profile erase-device`: erase all content and settings,
+    back to factory state. DESTRUCTIVE — Apple's verb carries no confirmation flag either;
+    pmd3's --preserve-data-plan/--disallow-proximity-setup defaults stand."""
+    if pos:
+        raise RuntimeError("devicectl device settings reset takes no positional "
+                           f"arguments: {pos[0]}")
+    known = {"device", "json", "timeout", "log_output"}
+    stray = [k for k in opts if k not in known]
+    if stray:
+        raise RuntimeError(f"devicectl device settings reset: unknown option {stray[0]}")
+    run("profile", "erase-device", "--udid", dev)
+    print("Device reset requested")
+    return {}
+
+
 DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "install", "app"): (dc_install_app, "the app", False),
                    ("device", "uninstall", "app"): (dc_uninstall_app, "a bundle id", False),
@@ -1060,6 +1374,7 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "info", "details"): (dc_info_details, None, False),
                    ("device", "info", "lockState"): (dc_info_lockstate, None, False),
                    ("device", "reboot"): (dc_reboot, None, False),
+                   ("device", "rename"): (dc_rename, None, False),
                    ("device", "capture", "screenshot"): (dc_capture_screenshot, None, False),
                    ("device", "copy", "to"): (dc_copy("to"), None, False),
                    ("device", "copy", "from"): (dc_copy("from"), None, False),
@@ -1069,47 +1384,112 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "profile", "install"): (dc_profile_install, "a profile path", False),
                    ("device", "profile", "list"): (dc_profile_list, None, False),
                    ("device", "profile", "remove"): (dc_profile_remove, "a profile identifier", False),
+                   ("device", "profile", "validate"): (dc_profile_validate,
+                                                       "at least one profile path", False),
                    ("device", "pasteboard", "copy"): (dc_pasteboard_copy, None, False),
                    ("device", "pasteboard", "paste"): (dc_pasteboard_paste, None, False),
                    ("device", "info", "appearance"): (dc_info_appearance, None, False),
                    ("device", "settings", "appearance"): (dc_settings_appearance, None, False),
+                   ("device", "orientation", "get"): (dc_orientation_get, None, False),
                    ("device", "orientation", "rotate"): (dc_orientation_rotate,
                                                          "a rotation direction (left or right)", False),
                    ("device", "info", "displays"): (dc_info_displays, None, False),
                    ("device", "info", "authListing"): (dc_info_auth_listing, None, False),
                    ("device", "info", "appIcon"): (dc_info_app_icon, None, False),
+                   ("device", "info", "files"): (dc_info_files, None, False),
                    ("device", "simulate", "location", "list"): (dc_simulate_location_list,
                                                                 None, False),
                    ("device", "simulate", "location", "coordinate"): (dc_simulate_location_coordinate,
                                                                       None, False),
                    ("device", "simulate", "location", "clear"): (dc_simulate_location_clear,
-                                                                 None, False)}
+                                                                 None, False),
+                   ("manage", "pair"): (dc_manage_pair, None, False),
+                   ("manage", "unpair"): (dc_manage_unpair, None, False),
+                   ("device", "pairings", "list"): (dc_pairings_list, None, False),
+                   ("device", "settings", "reset"): (dc_settings_reset, None, False),
+                   ("device", "info", "ddiServices"): (dc_info_ddi_services, None, False)}
+
+
+UDID_SHAPE = re.compile(r"([0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9a-fA-F]{24,40})$")
+
+
+def dc_device_matches(d, want):
+    """A usbmux record a `--device` string names: exact on identifier, udid, serial, ECID
+    (decimal or hex), connection or dns address; case-insensitive everywhere."""
+    chip = d.get("UniqueChipID")
+    keys = (d.get("Identifier"), d.get("UniqueDeviceID"), d.get("SerialNumber"),
+            d.get("ConnectionAddress"), d.get("NetworkAddress"), d.get("DNSName"),
+            d.get("DeviceName"), str(chip) if chip else "",
+            format(chip, "x") if isinstance(chip, int) else "")
+    return any(want.lower() == (k or "").lower() for k in keys)
+
+
+def dc_resolve_device(run, want):
+    """--device takes a uuid, ecid, serial number, udid, name or dns name like Apple's.
+    A UDID passes through; anything else resolves against `usbmux list`. Zero matches
+    and ambiguous matches are both devicectl-style errors."""
+    if not want or UDID_SHAPE.search(want):
+        return want
+    rows = [d for d in json.loads(run("usbmux", "list")) if isinstance(d, dict)]
+    hits = [d for d in rows if dc_device_matches(d, want)]
+    if not hits:
+        raise RuntimeError(f"devicectl: no connected device matches --device {want} "
+                           "(devicectl list devices shows them)")
+    if len(hits) > 1:
+        who = ", ".join(d.get("DeviceName") or d.get("Identifier") or "?" for d in hits)
+        raise RuntimeError(f"devicectl: --device {want} matches {len(hits)} devices "
+                           f"({who}); give a UDID")
+    return hits[0].get("Identifier")
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
     """Why this call cannot run, in devicectl's words, or None."""
-    if verb[0] == "device" and not opts.get("device"):
-        return f"devicectl {' '.join(verb)} needs --device <udid> (devicectl list devices prints it)"
+    local = verb == ("device", "profile", "validate")
+    if not local and verb[0] != "list" and not opts.get("device"):
+        return f"devicectl {' '.join(verb)} needs --device <uuid|ecid|serial|udid|name>"
     if needs and not pos:
         return f"devicectl {' '.join(verb)} needs {needs}"
-    if not pmd:
+    if not local and not pmd:
         return "xcrun devicectl needs pymobiledevice3 (device-run.sh installs it in ~/pymobile3-venv)"
     return None
 
 
+JSON_STDOUT = ("-", "/dev/stdout", "/dev/fd/1")
+
+
+class _Tee:
+    """One stream duplicated to a log file — -l/--log-output captures all output, Apple's contract."""
+    def __init__(self, stream, log):
+        self.stream, self.log = stream, log
+
+    def write(self, s):
+        self.stream.write(s)
+        self.log.write(s)
+        return len(s)
+
+    def flush(self):
+        self.stream.flush()
+        self.log.flush()
+
+
 def devicectl_finish(json_out, args, result=None, error=None):
-    """Write devicectl's JSON (info.outcome, result or error) when asked; the exit status."""
+    """Write devicectl's JSON (info.outcome, result or error) when asked; the exit status.
+    Like Apple's, '-', '/dev/stdout' and '/dev/fd/1' put the document on stdout itself."""
     if json_out:
         doc = {"info": {"arguments": ["devicectl", *args], "jsonVersion": 2,
                         "outcome": "failed" if error else "success"}}
         doc.update({"error": {"userInfo": {"NSLocalizedDescription": {"string": error}}}} if error
                    else {"result": result})
-        try:
-            with open(json_out, "w") as f:
-                json.dump(doc, f, indent=2)
-        except OSError as e:
-            sys.stderr.write(f"ERROR: cannot write --json-output {json_out}: {e.strerror or e}\n")
-            return 1
+        if json_out in JSON_STDOUT:
+            json.dump(doc, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+        else:
+            try:
+                with open(json_out, "w") as f:
+                    json.dump(doc, f, indent=2)
+            except OSError as e:
+                sys.stderr.write(f"ERROR: cannot write --json-output {json_out}: {e.strerror or e}\n")
+                return 1
     if error:
         sys.stderr.write(f"ERROR: {error}\n")
     return 1 if error else 0
@@ -1117,21 +1497,94 @@ def devicectl_finish(json_out, args, result=None, error=None):
 
 def devicectl(args):
     """Xcode's devicectl for a physical device, routed to pymobiledevice3 (what device-run.sh drives)."""
+    if not args or args[0] in ("-h", "--help"):
+        verbs = "\n".join("  devicectl " + " ".join(v) for v in sorted(DEVICECTL_VERBS))
+        sys.stdout.write("OVERVIEW: Manage devices (Linux shim routed to pymobiledevice3).\n\n"
+                         "USAGE: devicectl <subcommand> [--device <uuid|ecid|serial|udid|name>] "
+                         "[-v|--verbose] [-q|--quiet] [-t|--timeout <seconds>]\n"
+                         "       [-j|--json-output <path>] [-l|--log-output <path>] [--version] [-h|--help]\n\n"
+                         f"ROUTED SUBCOMMANDS:\n{verbs}\n\n"
+                         "Anything not listed has no pymobiledevice3 route and refuses honestly.\n")
+        return 0
+    if args[0] == "--version":
+        try:
+            ver = subprocess.run([pymobiledevice3() or "pymobiledevice3", "version"],
+                                 capture_output=True, text=True, timeout=10)
+            pmd_ver = ver.stdout.strip() or ver.stderr.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pmd_ver = ""
+        sys.stdout.write(f"devicectl Linux shim (pymobiledevice3 {pmd_ver or 'not found'})\n")
+        return 0
     verb = next((v for v in DEVICECTL_VERBS if tuple(args[:len(v)]) == v), None)
     if not verb:
         sys.stderr.write(f"xcrun devicectl {' '.join(args)}: not routed on Linux (device-run.sh drives the phone)\n")
         return 1
     handler, needs, passthrough = DEVICECTL_VERBS[verb]
-    opts, pos = devicectl_options(args[len(verb):], passthrough)
+    try:
+        opts, pos = devicectl_options(args[len(verb):], passthrough)
+    except (RuntimeError, ValueError) as e:
+        return devicectl_finish(None, args, error=str(e))
+    if opts.get("--help") or opts.get("-h"):
+        doc = (handler.__doc__ or "").strip().split("\n")[0]
+        dev_flag = "" if verb in (("list", "devices"), ("device", "profile", "validate")) \
+            else " --device <uuid|ecid|serial_number|udid|name|dns_name>"
+        sys.stdout.write(f"USAGE: devicectl {' '.join(verb)}{dev_flag} [options]\n\n{doc}\n")
+        return 0
     json_out = opts.get("json")
     pmd = pymobiledevice3()
-    problem = devicectl_problem(verb, opts, pos, needs, pmd)
-    if problem:
-        return devicectl_finish(json_out, args, error=problem)
+    log_path = opts.get("log_output")
+    log_file = None
+    if log_path is not None:
+        try:
+            log_file = open(log_path, "w", encoding="utf-8", errors="backslashreplace")
+        except OSError as e:
+            return devicectl_finish(json_out, args,
+                                    error=f"cannot write --log-output {log_path}: {e.strerror or e}")
+        sys.stdout, sys.stderr = _Tee(sys.stdout, log_file), _Tee(sys.stderr, log_file)
     try:
-        return devicectl_finish(json_out, args, handler(pmd3_runner(pmd), opts.get("device"), opts, pos))
+        problem = devicectl_problem(verb, opts, pos, needs, pmd)
+        if problem:
+            return devicectl_finish(json_out, args, error=problem)
+        run = pmd3_runner(pmd)
+        t = opts.get("timeout")
+        if t is not None and verb != ("device", "process", "awaitTermination"):
+            # Apple's -t is an overall command deadline; awaitTermination enforces its own.
+            try:
+                deadline = time.monotonic() + float(t)
+            except ValueError:
+                raise RuntimeError(f"devicectl needs a numeric --timeout, not {t}")
+            base_run = run
+
+            def run(*cmd, timeout=None, input=None, partial=False):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise RuntimeError(f"devicectl: command timed out after {t}s")
+                try:
+                    return base_run(*cmd, timeout=min(timeout, left) if timeout is not None else left,
+                                    input=input, partial=partial)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f"devicectl: command timed out after {t}s")
+
+        dev = opts.get("device")
+        if dev and verb[0] != "list" and verb not in (("device", "profile", "validate"),
+                                                    ("device", "info", "details")):
+            # info details fetches the record itself; it resolves names in the handler.
+            dev = dc_resolve_device(run, dev)
+        if json_out in JSON_STDOUT:
+            # Apple's contract: human-readable output moves to stderr when the JSON is on stdout.
+            real, sys.stdout = sys.stdout, sys.stderr
+            try:
+                result = handler(run, dev, opts, pos)
+            finally:
+                sys.stdout = real
+            return devicectl_finish(json_out, args, result)
+        return devicectl_finish(json_out, args, handler(run, dev, opts, pos))
     except (RuntimeError, ValueError, KeyError, TypeError, OSError) as e:
         return devicectl_finish(json_out, args, error=str(e))
+    finally:
+        if log_file is not None:
+            sys.stdout, sys.stderr = sys.stdout.stream, sys.stderr.stream
+            log_file.close()
 
 
 def main(argv):
