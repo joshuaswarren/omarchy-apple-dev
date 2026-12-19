@@ -195,7 +195,7 @@ PROCS_LIST = [
 class Devicectl(unittest.TestCase):
     def run_devicectl(self, *args, fail=False, silent_fail=False, json_output=True, dev_mode="true",
                       dev_mode_fail=False, running_polls=0, stdin_text=None, procs=None,
-                      sleep=0, sleep_match=""):
+                      sleep=0, sleep_match="", usbmux=None):
         with tempfile.TemporaryDirectory() as tmp:
             pmd3 = Path(tmp) / "pymobiledevice3"
             pmd3.write_text(FAKE)
@@ -203,7 +203,8 @@ class Devicectl(unittest.TestCase):
             log = Path(tmp) / "log"
             out = Path(tmp) / "out.json"
             env = {**os.environ, "PYMOBILEDEVICE3": str(pmd3), "FAKE_PMD3_LOG": str(log),
-                   "FAKE_USBMUX": json.dumps(USBMUX_LIST), "FAKE_APPS": json.dumps(APPS_LIST),
+                   "FAKE_USBMUX": json.dumps(usbmux if usbmux is not None else USBMUX_LIST),
+                   "FAKE_APPS": json.dumps(APPS_LIST),
                    "FAKE_PROCS": json.dumps(procs if procs is not None else PROCS_LIST),
                    "FAKE_DEV_MODE": dev_mode,
                    "FAKE_RUNNING_POLLS": str(running_polls)}
@@ -705,6 +706,14 @@ class DevicectlInfoDetails(unittest.TestCase):
         self.assertEqual(doc["info"]["outcome"], "failed")
         self.assertIn("The specified device was not found",
                       doc["error"]["userInfo"]["NSLocalizedDescription"]["string"])
+
+    def test_details_refuses_an_ambiguous_name_like_the_other_verbs(self):
+        two = [dict(d, DeviceName="Lab iPad") for d in USBMUX_LIST]
+        r, calls, doc = self.run_devicectl("device", "info", "details", "--device", "Lab iPad",
+                                         usbmux=two)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [["usbmux", "list"]])
+        self.assertIn("matches 2 devices", r.stderr)
 
 
 class DevicectlCaptureScreenshot(unittest.TestCase):
@@ -1934,13 +1943,33 @@ class DevicectlPairingsAndReset(Devicectl):
         self.assertEqual(calls, [["profile", "erase-device", "--udid", UDID]])
         self.assertIn("reset", r.stdout.lower())
 
-    def test_settings_reset_refuses_dry_run_as_json_output_value(self):
+    def test_settings_reset_refuses_dry_run_and_extra_operands(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID, "--dry-run")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--dry-run", r.stderr)
+
+        # --dry-run must not be swallowed as --json-output's filename (P0 safety).
         r, calls, _ = self.run_devicectl(
             "device", "settings", "reset", "--device", UDID,
             "--json-output", "--dry-run", json_output=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("needs a value", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID,
+            "--json-output", "-h", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("needs a value", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID, "oops")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("no positional", r.stderr)
 
     def test_ddi_services_auto_mounts_then_reads_rsd(self):
         r, calls, doc = self.run_devicectl(
@@ -2042,7 +2071,8 @@ class DevicectlGlobalSurface(Devicectl):
         for argv in (("device", "reboot", "--device"),
                      ("list", "devices", "-j"),
                      ("device", "info", "apps", "--device", UDID, "--sort-by"),
-                     ("device", "settings", "reset", "--device", UDID, "--json-output", "--dry-run")):
+                     ("device", "settings", "reset", "--device", UDID, "--json-output", "--dry-run"),
+                     ("device", "settings", "reset", "--device", UDID, "--json-output", "-h")):
             r = subprocess.run([str(XCRUN), "devicectl", *argv],
                                capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0, argv)
@@ -2151,6 +2181,16 @@ class DevicectlManageDdis(Devicectl):
                                capture_output=True, text=True, env=env)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("takes no operands", r.stderr)
+
+    def test_pmd3_python_reads_env_shebang(self):
+        """Real pmd3 launchers use #!/usr/bin/env python3; DDI update must not run /usr/bin/env -c."""
+        from importlib.machinery import SourceFileLoader
+
+        mod = SourceFileLoader("xcrun_linux", str(XCRUN)).load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            pmd3 = Path(tmp) / "pymobiledevice3"
+            pmd3.write_text("#!/usr/bin/env python3\n")
+            self.assertEqual(mod._pmd3_python(str(pmd3)), "python3")
 
     def test_manage_ddis_bare_stays_unrouted(self):
         r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis"],
