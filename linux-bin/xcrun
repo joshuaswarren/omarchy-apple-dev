@@ -404,7 +404,8 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--payload-url": "payload_url", "--display": "display",
                     "--launch-persistent-identifier": "launch_persistent_identifier",
                     "-t": "timeout", "--timeout": "timeout",
-                    "-l": "log_output", "--log-output": "log_output"}
+                    "-l": "log_output", "--log-output": "log_output",
+                    "--platform": "platform"}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
 
@@ -1236,8 +1237,24 @@ def dc_list_preferred_ddi(run, dev, opts, pos):
     """`list preferredDDI`: the DDI the host prefers — pmd3's cached personalized image
     (BuildManifest.plist ProductBuildVersion/ProductVersion) plus a downloaded classic
     Xcode.app image store under its home folder. Reads the cache only; no device needed."""
+    platform = opts.get("platform")
+    if pos:
+        if platform:
+            raise RuntimeError("devicectl list preferredDDI: pass the platform once "
+                               "(--platform <name> or a single positional), not both")
+        if len(pos) > 1:
+            raise RuntimeError("devicectl list preferredDDI takes at most one platform operand")
+        platform = pos[0]
+    platform = platform or "iOS"
     home = _pmd3_home()
     ddis = []
+    if platform != "iOS":
+        # The Linux cache layout only mirrors Apple's iOS DDI store today; never answer a
+        # watchOS/tvOS query with an iOS image — that lied on cross-platform hosts.
+        if platform not in ("watchOS", "tvOS", "visionOS"):
+            raise RuntimeError(f"devicectl list preferredDDI: unknown platform {platform}")
+        print("No downloaded DDI is cached; mounter auto-mount fetches one on first use.")
+        return {"ddis": []}
     manifest = os.path.join(home, "Xcode_iOS_DDI_Personalized", "BuildManifest.plist")
     if os.path.exists(manifest):
         try:
