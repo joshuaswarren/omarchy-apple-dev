@@ -47,7 +47,10 @@ the iOS <17 channel — newer devices fail at the service; route and scenario ha
 stay unrouted), and manage pair/unpair (the lockdown pairing service — the device asks Trust This
 Computer) and device rename (the lockdown DeviceName value), with devicectl's -j/--json-output —
 '-', '/dev/stdout' and '/dev/fd/1' put the document on stdout and move human output to stderr, as
-Apple's does. And
+Apple's does. Apple's list-style FILTERING OPTIONS are honored where they have an equivalent:
+--search/-s matches case-insensitively across every field of a row and --sort-by orders rows by a
+dotted key path, while --filter (an NSPredicate) and --columns/--hide-default-columns/
+--hide-headers (Apple's table shape) are refused. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import datetime
@@ -374,6 +377,7 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--width": "width", "--height": "height", "--scale": "scale",
                     "--latitude": "latitude", "--longitude": "longitude",
                     "--search": "search", "--subdirectory": "subdirectory",
+                    "--filter": "filter", "--sort-by": "sort_by", "--columns": "columns_list",
                     "--username": None, "-t": "timeout", "--timeout": "timeout", "--log-output": None}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
@@ -389,7 +393,7 @@ def devicectl_options(tokens, passthrough):
         elif name in DEVICECTL_VALUED:
             v = val if eq else next(it, None)
             key = DEVICECTL_VALUED[name]
-            if key in ("names", "files"):
+            if key in ("names", "files", "columns_list"):
                 opts.setdefault(key, []).append(v)
             elif key:
                 opts[key] = v
@@ -415,8 +419,53 @@ def pmd3_runner(pmd):
     return run
 
 
+def dc_filter_check(opts):
+    """Refuses the FILTERING OPTIONS with no honest equivalent: --filter is an NSPredicate, and
+    --columns/--hide-default-columns/--hide-headers shape Apple's column table."""
+    if opts.get("filter") is not None:
+        raise RuntimeError("devicectl: --filter takes an NSPredicate — not supported (use --search)")
+    if opts.get("columns_list") or opts.get("--hide-default-columns") or opts.get("--hide-headers"):
+        raise RuntimeError("devicectl: --columns/--hide-default-columns/--hide-headers shape Apple's "
+                           "column table — not supported (use -j for the full fields)")
+
+
+def dc_filter_rows(opts, rows):
+    """Apple's FILTERING OPTIONS on the list-style verbs: -s/--search is a case-insensitive
+    substring across every field of the row (Apple's 'all possible columns'), --sort-by a dotted
+    key path into it."""
+    dc_filter_check(opts)
+    needle = opts.get("search") or opts.get("signal")  # -s IS search on the list verbs
+    if needle is not None:
+        n = needle.lower()
+        rows = [r for r in rows if n in (json.dumps(r, default=str).lower()
+                                         if isinstance(r, dict) else str(r).lower())]
+    key = opts.get("sort_by")
+    if key is not None:
+        def at(row, key=key):
+            cur = row
+            for part in key.split("."):
+                if not isinstance(cur, dict):
+                    return None
+                cur = cur.get(part)
+            return cur
+        def k(v):
+            # Numbers compare as numbers — a text sort puts pid 10 before 9;
+            # strings case-fold; None sorts last.
+            if v is None:
+                return (2, 0)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return (0, v)
+            return (1, str(v).lower())
+        rows = (sorted(rows, key=lambda r: k(at(r)))
+                if all(isinstance(r, dict) for r in rows)
+                else sorted(rows, key=k))
+    return rows
+
+
 def dc_list_devices(run, dev, opts, pos):
-    devices = [devicectl_device(d) for d in json.loads(run("usbmux", "list")) if isinstance(d, dict)]
+    dc_filter_check(opts)
+    devices = dc_filter_rows(opts, [devicectl_device(d) for d in json.loads(run("usbmux", "list"))
+                                    if isinstance(d, dict)])
     for d in devices:
         print(f"{d['deviceProperties']['name']}  {d['identifier']}  available (paired)  "
               f"{d['hardwareProperties']['productType']}")
@@ -424,9 +473,10 @@ def dc_list_devices(run, dev, opts, pos):
 
 
 def dc_install_app(run, dev, opts, pos):
+    dc_filter_check(opts)
     run("apps", "install", pos[0], "--udid", dev)
     print(f"App installed: {pos[0]}")
-    return {"installedApplications": [{"bundleID": bundle_id(pos[0])}]}
+    return {"installedApplications": dc_filter_rows(opts, [{"bundleID": bundle_id(pos[0])}])}
 
 
 def dc_uninstall_app(run, dev, opts, pos):
@@ -451,7 +501,9 @@ def dc_launch(run, dev, opts, pos):
 
 
 def dc_info_apps(run, dev, opts, pos):
-    apps = [devicectl_app(b, a) for b, a in sorted(json.loads(run("apps", "list", "--udid", dev)).items())]
+    dc_filter_check(opts)
+    apps = dc_filter_rows(opts, [devicectl_app(b, a) for b, a in
+                                 sorted(json.loads(run("apps", "list", "--udid", dev)).items())])
     for a in apps:
         print(f"{a['name'] or a['bundleIdentifier']}  {a['bundleIdentifier']}  {a['version'] or ''}")
     return {"apps": apps}
@@ -502,8 +554,10 @@ def dc_info_details(run, dev, opts, pos):
 
 
 def dc_info_processes(run, dev, opts, pos):
-    procs = [devicectl_process(p) for p in json.loads(run("developer", "dvt", "proclist", "--udid", dev))
-             if isinstance(p, dict)]
+    dc_filter_check(opts)
+    procs = dc_filter_rows(opts, [devicectl_process(p) for p in
+                                  json.loads(run("developer", "dvt", "proclist", "--udid", dev))
+                                  if isinstance(p, dict)])
     for p in procs:
         print(f"{p['processIdentifier']}  {p['name'] or ''}")
     return {"runningProcesses": procs}
@@ -772,15 +826,22 @@ def dc_profile_install(run, dev, opts, pos):
 
 def dc_profile_list(run, dev, opts, pos):
     """`device profile list`: the union of both profile stores; --type keeps one."""
+    dc_filter_check(opts)
     t = dc_profile_type(opts, None)
     prov = conf = None
     if t != "configuration":
-        prov = json.loads(run("provision", "list", "--udid", dev) or "[]")
+        prov = dc_filter_rows(opts, json.loads(run("provision", "list", "--udid", dev) or "[]"))
         for p in prov:
             print(f"{p.get('Name') or ''}  {p.get('UUID') or ''}  provisioning")
     if t != "provisioning":
         conf = json.loads(run("profile", "list", "--udid", dev) or "{}")
-        meta = conf.get("ProfileMetadata", conf) if isinstance(conf, dict) else {}
+        wrap = "ProfileMetadata" if isinstance(conf, dict) and "ProfileMetadata" in conf else None
+        meta = conf.get(wrap) if wrap else (conf if isinstance(conf, dict) else {})
+        # Filter on a row copy carrying the profile's name, which is one of Apple's searched columns.
+        rows = dc_filter_rows(opts, [dict(p, _profileName=n) if isinstance(p, dict)
+                                     else {"_profileName": n} for n, p in meta.items()])
+        meta = {r["_profileName"]: meta[r["_profileName"]] for r in rows}
+        conf = {wrap: meta} if wrap else meta
         for name, p in sorted(meta.items()):
             ident = p.get("PayloadIdentifier", name) if isinstance(p, dict) else name
             print(f"{name}  {ident}  configuration")
@@ -1124,10 +1185,10 @@ def dc_info_files(run, dev, opts, pos):
     if domain in ("appDataContainer", "appGroupDataContainer") and not ident:
         raise RuntimeError(f"devicectl device info files: --domain-type {domain} needs "
                            "--domain-identifier <app or app group id>")
+    dc_filter_check(opts)
     ident_args = ["--identifier", ident] if ident else []
     sub = opts.get("subdirectory") or "."
     recurse = not opts.get("--no-recurse")
-    search = opts.get("search", opts.get("signal"))
 
     def listing(path):
         out = run("developer", "core-device", "list-directory", domain, path, "--udid", dev,
@@ -1152,9 +1213,7 @@ def dc_info_files(run, dev, opts, pos):
             if recurse and is_dir(child):
                 walk(child, depth + 1)
     walk(sub)
-    if search:
-        needle = search.lower()
-        listed = [p for p in listed if needle in p.lower()]
+    listed = dc_filter_rows(opts, listed)
     for p in listed:
         print(p)
     return {"files": listed}
