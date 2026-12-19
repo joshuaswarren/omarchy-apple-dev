@@ -1394,6 +1394,17 @@ class DevicectlSimulateLocation(Devicectl):
         self.assertEqual(calls, [])
         self.assertIn("--latitude", r.stderr)
 
+        for lat, lng, needle in (("999", "0", "--latitude"), ("0", "999", "--longitude"),
+                                 ("-91", "0", "--latitude"), ("0", "-181", "--longitude"),
+                                 ("nan", "0", "--latitude"), ("inf", "0", "--latitude"),
+                                 ("1e999", "0", "--latitude")):
+            r, calls, _ = self.run_devicectl(
+                "device", "simulate", "location", "coordinate", "-j", "{out}", "--device", UDID,
+                "--latitude", lat, "--longitude", lng)
+            self.assertNotEqual(r.returncode, 0, (lat, lng))
+            self.assertEqual(calls, [], (lat, lng))
+            self.assertIn(needle, r.stderr, (lat, lng))
+
     def test_clear_routes_to_the_simulate_location_service(self):
         r, calls, _ = self.run_devicectl(
             "device", "simulate", "location", "clear", "-j", "{out}", "--device", UDID)

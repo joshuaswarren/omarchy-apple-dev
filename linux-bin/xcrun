@@ -1003,12 +1003,13 @@ def dc_simulate_location_coordinate(run, dev, opts, pos):
     if lat is None or lng is None:
         raise RuntimeError("devicectl device simulate location coordinate needs "
                            "--latitude <deg> and --longitude <deg>")
-    for name, v in (("--latitude", lat), ("--longitude", lng)):
-        try:
-            float(v)
-        except ValueError:
-            raise RuntimeError(f"devicectl device simulate location coordinate: {name} must be "
-                               f"a number, not {v}")
+    flat, flng = dc_finite("latitude", lat), dc_finite("longitude", lng)
+    if not -90 <= flat <= 90:
+        raise RuntimeError(f"devicectl device simulate location coordinate: --latitude must be "
+                           f"between -90 and 90, not {lat}")
+    if not -180 <= flng <= 180:
+        raise RuntimeError(f"devicectl device simulate location coordinate: --longitude must be "
+                           f"between -180 and 180, not {lng}")
     # Options before "--": click reads a leading "-" as an option, so a negative
     # longitude (all of the US) or latitude only parses after the separator —
     # pmd3's own help for this command says "put -- before negative values".
