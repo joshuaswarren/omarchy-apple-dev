@@ -1288,14 +1288,60 @@ class DevicectlInfoServices(Devicectl):
             dest = os.path.join(tmp, "icon.png")
             for extra, needle in (
                     (["--app-path", "/x.app"], "--app-path"),
-                    (["--allow-placeholder", "maybe"], "--allow-placeholder"),
-                    (["--width", "huge"], "--width")):
+                    # bare --allow-placeholder means true; "maybe" is a positional, refused
+                    (["--allow-placeholder", "maybe"], "no positional"),
+                    (["--width", "huge"], "--width"),
+                    (["--width", "nan"], "--width"),
+                    (["--width", "inf"], "--width"),
+                    (["--width", "1e999"], "--width"),
+                    (["--width", "-5"], "--width"),
+                    (["--width", "2.5"], "--width"),
+                    (["--height", "0"], "--height"),
+                    (["--scale", "0"], "--scale"),
+                    (["--scale", "nan"], "--scale")):
                 r, calls, _ = self.run_devicectl(
                     "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
                     "--app-bundle-id", "com.example.app", "--destination", dest, *extra)
                 self.assertNotEqual(r.returncode, 0, extra)
                 self.assertEqual(calls, [], extra)
                 self.assertIn(needle, r.stderr, extra)
+
+    def test_app_icon_refuses_a_malformed_bundle_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "icon.png")
+            for bad in ("--help", "-x", "com/example/app", ".com.example"):
+                r, calls, _ = self.run_devicectl(
+                    "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
+                    "--app-bundle-id", bad, "--destination", dest)
+                self.assertNotEqual(r.returncode, 0, bad)
+                self.assertEqual(calls, [], bad)
+                self.assertIn("--app-bundle-id", r.stderr, bad)
+
+    def test_app_icon_allow_placeholder_bare_means_true(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "icon.png")
+            # bare at the end: means true, does not error and sends no --no-placeholder
+            r, calls, _ = self.run_devicectl(
+                "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
+                "--app-bundle-id", "com.example.app", "--destination", dest,
+                "--allow-placeholder")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("--no-placeholder", calls[0])
+            # bare before another option: means true and does not swallow the next option
+            r, calls, _ = self.run_devicectl(
+                "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
+                "--app-bundle-id", "com.example.app", "--destination", dest,
+                "--allow-placeholder", "--width", "100")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("--width", calls[0])
+            self.assertNotIn("--no-placeholder", calls[0])
+            # an explicit false still inverts to --no-placeholder
+            r, calls, _ = self.run_devicectl(
+                "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
+                "--app-bundle-id", "com.example.app", "--destination", dest,
+                "--allow-placeholder", "false")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("--no-placeholder", calls[0])
 
 
 if __name__ == "__main__":

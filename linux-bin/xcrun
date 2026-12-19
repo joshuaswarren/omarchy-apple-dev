@@ -364,14 +364,26 @@ DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
 def devicectl_options(tokens, passthrough):
     """(options, positionals) of a verb, devicectl's own -j/-v/-q/--timeout included; --opt=value works.
-    With passthrough (process launch) every token after the app is the app's own argument, as on macOS."""
-    opts, pos, it = {}, [], iter(tokens)
-    for a in it:
+    With passthrough (process launch) every token after the app is the app's own argument, as on macOS.
+    --allow-placeholder is Apple's optional-value flag: bare means true; only a true/false token is
+    consumed as its value."""
+    opts, pos, i = {}, [], 0
+    while i < len(tokens):
+        a = tokens[i]; i += 1
         name, eq, val = a.partition("=")
         if (pos and passthrough) or not a.startswith("-"):
             pos.append(a)
         elif name in DEVICECTL_VALUED:
-            v = val if eq else next(it, None)
+            if eq:
+                v = val
+            elif name == "--allow-placeholder":
+                v = "true"
+                if i < len(tokens) and tokens[i] in ("true", "false"):
+                    v = tokens[i]; i += 1
+            elif i < len(tokens):
+                v = tokens[i]; i += 1
+            else:
+                v = None
             key = DEVICECTL_VALUED[name]
             if key in ("names", "files"):
                 opts.setdefault(key, []).append(v)
@@ -380,6 +392,18 @@ def devicectl_options(tokens, passthrough):
         elif name not in DEVICECTL_IGNORED:
             opts[name] = True
     return opts, pos
+
+
+def dc_finite(name, value):
+    """float(value) as a finite number, or a devicectl-style error naming --name: nan, inf and
+    overflow (1e999) are not numbers an Apple option accepts."""
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        n = float("nan")
+    if n != n or n in (float("inf"), float("-inf")):
+        raise RuntimeError(f"devicectl: --{name} must be a number, not {value}")
+    return n
 
 
 def pmd3_runner(pmd):
@@ -923,9 +947,14 @@ def dc_info_app_icon(run, dev, opts, pos):
     if opts.get("app_path") is not None:
         raise RuntimeError("devicectl device info appIcon: --app-path is not supported "
                            "(the icon service looks icons up by bundle identifier)")
+    if pos:
+        raise RuntimeError(f"devicectl device info appIcon takes no positional arguments: {pos[0]}")
     bundle = opts.get("app_bundle_id")
     if not bundle:
         raise RuntimeError("devicectl device info appIcon needs --app-bundle-id <bundle id>")
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9.-]*$", bundle):
+        raise RuntimeError(f"devicectl device info appIcon: --app-bundle-id {bundle} is not a "
+                           "bundle identifier")
     out = opts.get("destination")
     if not out:
         raise RuntimeError("devicectl device info appIcon needs --destination <file.png>")
@@ -944,10 +973,10 @@ def dc_info_app_icon(run, dev, opts, pos):
         v = opts.get(key)
         if v is None:
             continue
-        try:
-            float(v)
-        except ValueError:
-            raise RuntimeError(f"devicectl device info appIcon: --{key} must be a number, not {v}")
+        n = dc_finite(key, v)
+        if n <= 0 or (key != "scale" and n != int(n)):
+            raise RuntimeError(f"devicectl device info appIcon: --{key} must be a positive "
+                               f"{'integer' if key != 'scale' else 'number'}, not {v}")
         dims += [f"--{key}", v]
     run("developer", "core-device", "fetch-app-icon", bundle, out, "--udid", dev, *dims,
         *([] if allow == "true" else ["--no-placeholder"]))
