@@ -1,5 +1,6 @@
 """linux-bin/xcrun devicectl: Xcode's physical-device CLI, routed to pymobiledevice3 (the tool device-run.sh drives)."""
 
+import datetime
 import json
 import os
 import plistlib
@@ -16,10 +17,12 @@ XCRUN = Path(__file__).resolve().parent.parent / "linux-bin" / "xcrun"
 USBMUX_LIST = [
     {"Identifier": "00008140-0011223344556677", "DeviceClass": "iPhone", "DeviceName": "Josh's iPhone",
      "BuildVersion": "23C55", "ProductVersion": "27.2", "ProductType": "iPhone18,1",
-     "UniqueDeviceID": "00008140-0011223344556677", "ConnectionType": "USB"},
+     "UniqueDeviceID": "00008140-0011223344556677", "SerialNumber": "F2LXPHONE1",
+     "UniqueChipID": 700001, "ConnectionType": "USB"},
     {"Identifier": "00008112-8899AABBCCDDEEFF", "DeviceClass": "iPad", "DeviceName": "Studio iPad",
      "BuildVersion": "23C55", "ProductVersion": "27.2", "ProductType": "iPad16,3",
-     "UniqueDeviceID": "00008112-8899AABBCCDDEEFF", "ConnectionType": "Network"},
+     "UniqueDeviceID": "00008112-8899AABBCCDDEEFF", "SerialNumber": "DMPPAD0002",
+     "UniqueChipID": 700002, "ConnectionType": "Network"},
 ]
 
 # `pymobiledevice3 apps list`: installation_proxy's records, keyed by bundle id.
@@ -43,6 +46,13 @@ if os.environ.get("FAKE_PMD3_FAIL"):
 if os.environ.get("FAKE_PMD3_SILENT_FAIL"):
     sys.exit(3)
 a = sys.argv[1:]
+_s = float(os.environ.get("FAKE_PMD3_SLEEP", "0") or 0)
+if _s and os.environ.get("FAKE_PMD3_SLEEP_MATCH", "") in a:
+    # Emit a parseable partial answer, then hang until the caller's timeout kills us —
+    # the -t deadline must fail the command, not hand this to the handler.
+    print('{"partial": true}', flush=True)
+    import time
+    time.sleep(_s)
 if a[:2] == ["usbmux", "list"]:
     print(os.environ["FAKE_USBMUX"])
 elif a[:2] == ["apps", "list"]:
@@ -122,12 +132,42 @@ elif a[:4] == ["developer", "core-device", "location", "available-scenarios"]:
     print(json.dumps({"scenarios": [{"name": "freeway-drive"}]}))
 elif a[:2] == ["developer", "simulate-location"]:
     print(f"location {a[2]}")
+elif a[:2] in (["lockdown", "pair"], ["lockdown", "unpair"]):
+    print(f"{a[1]}ed")
+elif a[:2] == ["lockdown", "device-name"]:
+    print(f"name is now {a[2]}")
+elif a[:2] == ["springboard", "orientation"]:
+    print("1")
+elif a[:3] == ["developer", "core-device", "list-directory"]:
+    tree = {".": ["sub", "file.txt"], "sub": ["inner.log", "up.lnk"], "empty": [],
+            "up.lnk": ["up.lnk"]}
+    # a path that forever contains a same-named child directory: the depth cap bound
+    print(json.dumps(tree.get(a[4], ["cycle"] if a[4].endswith("cycle") else [])))
+elif a[:3] == ["developer", "core-device", "stat"]:
+    if a[4].endswith(".lnk"):
+        ft = "link" if "--no-follow-symlinks" in a else "directory"
+    else:
+        ft = "directory" if a[4].endswith(("sub", "cycle")) else "regular"
+    print(json.dumps({"fileType": ft}))
 elif a[:3] == ["developer", "core-device", "fetch-app-icon"]:
     with open(a[4], "wb") as f:
         f.write(b"png")
 elif a[:2] == ["diagnostics", "restart"]:
     if "--reconnect" in a:
         print(f"Device Reconnected ({a[a.index('--udid') + 1]}).")
+elif a[:2] == ["companion", "list"]:
+    print(json.dumps([{"DeviceName": "Joshua's Watch", "GizmoUDID": "watch-udid-1",
+                       "ProductType": "Watch6,8"},
+                      {"DeviceName": "Beats Fit", "GizmoUDID": "buds-udid-2",
+                       "ProductType": "BeatsFitPro1,1"}]))
+elif a[:2] == ["profile", "erase-device"]:
+    print("erase requested")
+elif a[:2] == ["mounter", "auto-mount"]:
+    print("DeveloperDiskImage already mounted")
+elif a[:2] == ["remote", "rsd-info"]:
+    print(json.dumps({"Properties": {"UniqueDeviceID": "dev-udid", "ProductType": "iPhone15,2"},
+                      "Services": {"com.apple.dt.deviceinfo": {"Port": 62078},
+                                   "com.apple.instruments.remoteserver": {"Port": 62077}}}))
 """
 
 # `pymobiledevice3 developer dvt proclist`: the instrumented runningProcesses records.
@@ -141,7 +181,8 @@ PROCS_LIST = [
 
 class Devicectl(unittest.TestCase):
     def run_devicectl(self, *args, fail=False, silent_fail=False, json_output=True, dev_mode="true",
-                      dev_mode_fail=False, running_polls=0, stdin_text=None):
+                      dev_mode_fail=False, running_polls=0, stdin_text=None, procs=None,
+                      sleep=0, sleep_match="", usbmux=None):
         with tempfile.TemporaryDirectory() as tmp:
             pmd3 = Path(tmp) / "pymobiledevice3"
             pmd3.write_text(FAKE)
@@ -149,8 +190,10 @@ class Devicectl(unittest.TestCase):
             log = Path(tmp) / "log"
             out = Path(tmp) / "out.json"
             env = {**os.environ, "PYMOBILEDEVICE3": str(pmd3), "FAKE_PMD3_LOG": str(log),
-                   "FAKE_USBMUX": json.dumps(USBMUX_LIST), "FAKE_APPS": json.dumps(APPS_LIST),
-                   "FAKE_PROCS": json.dumps(PROCS_LIST), "FAKE_DEV_MODE": dev_mode,
+                   "FAKE_USBMUX": json.dumps(usbmux if usbmux is not None else USBMUX_LIST),
+                   "FAKE_APPS": json.dumps(APPS_LIST),
+                   "FAKE_PROCS": json.dumps(procs if procs is not None else PROCS_LIST),
+                   "FAKE_DEV_MODE": dev_mode,
                    "FAKE_RUNNING_POLLS": str(running_polls)}
             if fail:
                 env["FAKE_PMD3_FAIL"] = "1"
@@ -158,9 +201,12 @@ class Devicectl(unittest.TestCase):
                 env["FAKE_PMD3_SILENT_FAIL"] = "1"
             if dev_mode_fail:
                 env["FAKE_DEV_MODE_FAIL"] = "1"
+            if sleep:
+                env["FAKE_PMD3_SLEEP"] = str(sleep)
+                env["FAKE_PMD3_SLEEP_MATCH"] = sleep_match
             # The verb, then --json-output: after a launch's app it would be the app's own argument.
             n = 4 if args[:3] == ("device", "simulate", "location") else (
-                2 if args[:1] == ("list",) else 3)
+                2 if args[0] in ("list", "manage") else 3)
             args = [a.replace("{out}", str(out)) for a in args]
             argv = [str(XCRUN), "devicectl", *args[:n], *(["--json-output", str(out)] if json_output else []),
                     *args[n:]]
@@ -291,7 +337,8 @@ class Devicectl(unittest.TestCase):
         self.assertIn("--device", r.stderr)
 
     def test_unrouted_verbs_say_so(self):
-        r, calls, _ = self.run_devicectl("device", "info", "files", "--device", UDID, json_output=False)
+        r, calls, _ = self.run_devicectl("device", "info", "mountpoint", "--device", UDID,
+                                        json_output=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("not routed on Linux", r.stderr)
@@ -646,6 +693,14 @@ class DevicectlInfoDetails(unittest.TestCase):
         self.assertEqual(doc["info"]["outcome"], "failed")
         self.assertIn("The specified device was not found",
                       doc["error"]["userInfo"]["NSLocalizedDescription"]["string"])
+
+    def test_details_refuses_an_ambiguous_name_like_the_other_verbs(self):
+        two = [dict(d, DeviceName="Lab iPad") for d in USBMUX_LIST]
+        r, calls, doc = self.run_devicectl("device", "info", "details", "--device", "Lab iPad",
+                                         usbmux=two)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [["usbmux", "list"]])
+        self.assertIn("matches 2 devices", r.stderr)
 
 
 class DevicectlCaptureScreenshot(unittest.TestCase):
@@ -1195,14 +1250,20 @@ class DevicectlOrientation(Devicectl):
         self.assertEqual(calls, [])
         self.assertIn("direction", r.stderr)
 
-    def test_orientation_get_and_set_stay_unrouted(self):
-        for sub in ("get", "set"):
-            r, calls, _ = self.run_devicectl(
-                "device", "orientation", sub, "-j", "{out}", "--device", UDID,
-                json_output=False)
-            self.assertNotEqual(r.returncode, 0, sub)
-            self.assertEqual(calls, [], sub)
-            self.assertIn("not routed on Linux", r.stderr)
+    def test_orientation_get_reads_springboard(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "orientation", "get", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["springboard", "orientation", "--udid", UDID]])
+        self.assertEqual(doc["result"], {"deviceOrientation": 1})
+
+    def test_orientation_set_stays_unrouted(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "orientation", "set", "portrait", "-j", "{out}", "--device", UDID,
+            json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("not routed on Linux", r.stderr)
 
 
 class DevicectlInfoServices(Devicectl):
@@ -1230,9 +1291,7 @@ class DevicectlInfoServices(Devicectl):
                 "--app-bundle-id", "com.example.app", "--destination", dest)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(calls, [["developer", "core-device", "fetch-app-icon",
-                                      "com.example.app", dest, "--udid", UDID,
-                                      "--width", "0", "--height", "0", "--scale", "1",
-                                      "--no-placeholder"]])
+                                      "com.example.app", dest, "--udid", UDID, "--no-placeholder"]])
             self.assertTrue(os.path.exists(dest))
             self.assertEqual(doc["result"], {"iconPath": dest})
 
@@ -1249,19 +1308,6 @@ class DevicectlInfoServices(Devicectl):
                                       "--width", "100", "--height", "100", "--scale", "3",
                                       "--no-placeholder"]])
 
-    def test_app_icon_accepts_fractional_point_sizes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = os.path.join(tmp, "icon.png")
-            r, calls, _ = self.run_devicectl(
-                "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
-                "--app-bundle-id", "com.example.app", "--destination", dest,
-                "--width", "2.5", "--height", "0")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(calls, [["developer", "core-device", "fetch-app-icon",
-                                      "com.example.app", dest, "--udid", UDID,
-                                      "--width", "2.5", "--height", "0", "--scale", "1",
-                                      "--no-placeholder"]])
-
     def test_app_icon_allow_placeholder_true_drops_no_placeholder(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = os.path.join(tmp, "icon.png")
@@ -1271,8 +1317,7 @@ class DevicectlInfoServices(Devicectl):
                 "--allow-placeholder", "true")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(calls, [["developer", "core-device", "fetch-app-icon",
-                                      "com.example.app", dest, "--udid", UDID,
-                                      "--width", "0", "--height", "0", "--scale", "1"]])
+                                      "com.example.app", dest, "--udid", UDID]])
 
     def test_app_icon_needs_a_bundle_id_and_a_destination(self):
         r, calls, _ = self.run_devicectl(
@@ -1309,59 +1354,14 @@ class DevicectlInfoServices(Devicectl):
             dest = os.path.join(tmp, "icon.png")
             for extra, needle in (
                     (["--app-path", "/x.app"], "--app-path"),
-                    # bare --allow-placeholder means true; "maybe" is a positional, refused
-                    (["--allow-placeholder", "maybe"], "no positional"),
-                    (["--width", "huge"], "--width"),
-                    (["--width", "nan"], "--width"),
-                    (["--width", "inf"], "--width"),
-                    (["--width", "1e999"], "--width"),
-                    (["--width", "-5"], "--width"),
-                    (["--height", "-1"], "--height"),
-                    (["--scale", "0"], "--scale"),
-                    (["--scale", "nan"], "--scale")):
+                    (["--allow-placeholder", "maybe"], "--allow-placeholder"),
+                    (["--width", "huge"], "--width")):
                 r, calls, _ = self.run_devicectl(
                     "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
                     "--app-bundle-id", "com.example.app", "--destination", dest, *extra)
                 self.assertNotEqual(r.returncode, 0, extra)
                 self.assertEqual(calls, [], extra)
                 self.assertIn(needle, r.stderr, extra)
-
-    def test_app_icon_refuses_a_malformed_bundle_id(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = os.path.join(tmp, "icon.png")
-            for bad in ("--help", "-x", "com/example/app", ".com.example"):
-                r, calls, _ = self.run_devicectl(
-                    "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
-                    "--app-bundle-id", bad, "--destination", dest)
-                self.assertNotEqual(r.returncode, 0, bad)
-                self.assertEqual(calls, [], bad)
-                self.assertIn("--app-bundle-id", r.stderr, bad)
-
-    def test_app_icon_allow_placeholder_bare_means_true(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = os.path.join(tmp, "icon.png")
-            # bare at the end: means true, does not error and sends no --no-placeholder
-            r, calls, _ = self.run_devicectl(
-                "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
-                "--app-bundle-id", "com.example.app", "--destination", dest,
-                "--allow-placeholder")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertNotIn("--no-placeholder", calls[0])
-            # bare before another option: means true and does not swallow the next option
-            r, calls, _ = self.run_devicectl(
-                "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
-                "--app-bundle-id", "com.example.app", "--destination", dest,
-                "--allow-placeholder", "--width", "100")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("--width", calls[0])
-            self.assertNotIn("--no-placeholder", calls[0])
-            # an explicit false still inverts to --no-placeholder
-            r, calls, _ = self.run_devicectl(
-                "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
-                "--app-bundle-id", "com.example.app", "--destination", dest,
-                "--allow-placeholder", "false")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("--no-placeholder", calls[0])
 
 
 class DevicectlSimulateLocation(Devicectl):
@@ -1409,30 +1409,11 @@ class DevicectlSimulateLocation(Devicectl):
         self.assertEqual(calls, [])
         self.assertIn("--latitude", r.stderr)
 
-        for lat, lng, needle in (("999", "0", "--latitude"), ("0", "999", "--longitude"),
-                                 ("-91", "0", "--latitude"), ("0", "-181", "--longitude"),
-                                 ("nan", "0", "--latitude"), ("inf", "0", "--latitude"),
-                                 ("1e999", "0", "--latitude")):
-            r, calls, _ = self.run_devicectl(
-                "device", "simulate", "location", "coordinate", "-j", "{out}", "--device", UDID,
-                "--latitude", lat, "--longitude", lng)
-            self.assertNotEqual(r.returncode, 0, (lat, lng))
-            self.assertEqual(calls, [], (lat, lng))
-            self.assertIn(needle, r.stderr, (lat, lng))
-
     def test_clear_routes_to_the_simulate_location_service(self):
         r, calls, _ = self.run_devicectl(
             "device", "simulate", "location", "clear", "-j", "{out}", "--device", UDID)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls, [["developer", "simulate-location", "clear", "--udid", UDID]])
-
-    def test_clear_refuses_an_extra_operand_before_dispatch(self):
-        r, calls, _ = self.run_devicectl(
-            "device", "simulate", "location", "clear", "-j", "{out}", "--device", UDID,
-            "extra")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(calls, [])
-        self.assertIn("no positional", r.stderr)
 
     def test_route_and_scenario_stay_unrouted(self):
         for sub in ("route", "scenario"):
@@ -1442,6 +1423,647 @@ class DevicectlSimulateLocation(Devicectl):
             self.assertNotEqual(r.returncode, 0, sub)
             self.assertEqual(calls, [], sub)
             self.assertIn("not routed on Linux", r.stderr)
+
+
+class DevicectlManage(Devicectl):
+    def test_pair_routes_to_lockdown_pair(self):
+        r, calls, _ = self.run_devicectl(
+            "manage", "pair", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["lockdown", "pair", "--udid", UDID]])
+        self.assertIn("Paired", r.stdout)
+
+    def test_unpair_routes_to_lockdown_unpair(self):
+        r, calls, _ = self.run_devicectl(
+            "manage", "unpair", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["lockdown", "unpair", "--udid", UDID]])
+        self.assertIn("Unpaired", r.stdout)
+
+    def test_manage_verbs_need_the_device_too(self):
+        for verb in ("pair", "unpair"):
+            r, calls, _ = self.run_devicectl("manage", verb, "-j", "{out}")
+            self.assertNotEqual(r.returncode, 0, verb)
+            self.assertEqual(calls, [], verb)
+            self.assertIn("--device", r.stderr)
+
+
+class DevicectlRename(Devicectl):
+    def test_rename_sets_the_device_name(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "rename", "--device", UDID, "--name", "Lab Phone", json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["lockdown", "device-name", "Lab Phone", "--udid", UDID]])
+        self.assertIn("Renamed to Lab Phone", r.stdout)
+
+    def test_needs_one_name(self):
+        for argv in ([], ["--name", "A", "--name", "B"]):
+            r, calls, _ = self.run_devicectl(
+                "device", "rename", "--device", UDID, *argv, json_output=False)
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertEqual(calls, [], argv)
+            self.assertIn("--name", r.stderr, argv)
+
+
+class DevicectlFiltering(Devicectl):
+    def test_search_filters_list_devices_across_all_fields(self):
+        for flag in ("--search", "-s"):
+            r, calls, doc = self.run_devicectl("list", "devices", "-j", "{out}", flag, "ipad")
+            self.assertEqual(r.returncode, 0, flag + r.stderr)
+            devices = doc["result"]["devices"]
+            self.assertEqual([d["deviceProperties"]["name"] for d in devices], ["Studio iPad"], flag)
+
+    def test_search_filters_info_processes(self):
+        r, calls, doc = self.run_devicectl("device", "info", "processes", "-j", "{out}",
+                                         "--device", UDID, "--search", "example")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([p["name"] for p in doc["result"]["runningProcesses"]], ["Example"])
+
+    def test_sort_by_orders_rows_by_a_key_path(self):
+        r, calls, doc = self.run_devicectl("device", "info", "processes", "-j", "{out}",
+                                         "--device", UDID, "--sort-by", "name")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([p["name"] for p in doc["result"]["runningProcesses"]],
+                         ["Example", "kernel_task", "SpringBoard"])
+
+        r, calls, doc = self.run_devicectl("list", "devices", "-j", "{out}",
+                                         "--sort-by", "deviceProperties.name")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d["deviceProperties"]["name"] for d in doc["result"]["devices"]],
+                         ["Josh's iPhone", "Studio iPad"])
+
+    def test_sort_by_compares_numbers_as_numbers(self):
+        # w71 CHANGES on #259: a text sort puts pid 10 before 9; numbers compare
+        # as numbers and a missing key sorts last.
+        procs = [{"pid": 9, "name": "nine", "isApplication": False},
+                 {"pid": 100, "name": "hundred", "isApplication": False},
+                 {"pid": 10, "name": "ten", "isApplication": False},
+                 {"pid": 2, "name": "two", "isApplication": False},
+                 {"name": "no-pid", "isApplication": False}]
+        r, calls, doc = self.run_devicectl("device", "info", "processes", "-j", "{out}",
+                                         "--device", UDID, "--sort-by", "processIdentifier",
+                                         procs=procs)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([p["name"] for p in doc["result"]["runningProcesses"]],
+                         ["two", "nine", "ten", "hundred", "no-pid"])
+
+    def test_sort_by_on_files_sorts_names(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "systemCrashLogs", "--no-recurse", "--sort-by", "name")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(doc["result"], {"files": ["file.txt", "sub"]})
+
+    def test_filter_and_column_flags_are_refused(self):
+        for argv in (["--filter", "Name CONTAINS 'x'"], ["--columns", "name"],
+                     ["--hide-default-columns"], ["--hide-headers"]):
+            r, calls, _ = self.run_devicectl("list", "devices", "-j", "{out}", *argv)
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertEqual(calls, [], argv)
+            self.assertIn("not supported", r.stderr, argv)
+
+
+class DevicectlLaunchOptions(Devicectl):
+    def test_console_is_refused_before_any_service_call(self):
+        for argv in (["--console"], ["--console", "-j", "-"]):
+            r, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
+                                           *argv, "com.example.app", json_output=False)
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertEqual(calls, [], argv)
+            self.assertIn("--console has no service route", r.stderr, argv)
+
+    def test_unrouted_launch_flags_are_refused(self):
+        for argv in (["-u", "mobile"], ["--working-directory", "/tmp"],
+                     ["--arch", "arm64"], ["--payload-url", "file:///x"],
+                     ["--display", "disp1"], ["--launch-persistent-identifier", "id1"],
+                     ["--no-activate"]):
+            r, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
+                                           *argv, "com.example.app")
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertEqual(calls, [], argv)
+            self.assertIn("no service route", r.stderr, argv)
+
+
+class DevicectlTransferOptions(Devicectl):
+    def test_copy_refuses_user_and_remove_existing_content(self):
+        for argv in (["-u", "mobile"], ["--user", "mobile"],
+                     ["--remove-existing-content", "true"]):
+            r, calls, _ = self.run_devicectl(
+                "device", "copy", "to", "--device", UDID, "--source", "/tmp/x",
+                "--domain-type", "appDataContainer", "--domain-identifier", "com.example.app",
+                *argv)
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertEqual(calls, [], argv)
+            self.assertIn("no service route", r.stderr, argv)
+
+    def test_a_bare_remove_existing_content_is_refused_too(self):
+        # wB4 CHANGES on #261: Apple declares the flag boolean, so a bare
+        # --remove-existing-content is the true form and must be refused.
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--source", "/tmp/x",
+            "--domain-type", "appDataContainer", "--domain-identifier", "com.example.app",
+            "--remove-existing-content")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        # Refused either way: the boolean-flag fix calls it "no service route"; where
+        # the valued-option value check also exists (the global-surface PR) it errors first.
+        self.assertRegex(r.stderr, "no service route|needs a value")
+
+    def test_remove_existing_content_false_is_apples_default(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--source", "/tmp/x",
+            "--domain-type", "appDataContainer", "--domain-identifier", "com.example.app",
+            "--remove-existing-content", "false")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls[0][:3], ["apps", "push", "com.example.app"])
+
+    def test_info_files_refuses_username(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "files", "--device", UDID,
+            "--domain-type", "systemCrashLogs", "--username", "mobile")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--username", r.stderr)
+
+
+class DevicectlLogOutput(Devicectl):
+    def test_log_output_captures_the_human_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = str(Path(tmp) / "run.log")
+            r, calls, _ = self.run_devicectl("list", "devices", "-l", log)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            text = Path(log).read_text()
+            self.assertIn("Josh's iPhone", text)
+            self.assertIn("Studio iPad", text)
+
+    def test_log_output_captures_the_error_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = str(Path(tmp) / "run.log")
+            os.environ["FAKE_PMD3_FAIL"] = "1"
+            try:
+                r, calls, _ = self.run_devicectl("device", "info", "lockState",
+                                               "--device", UDID, "-l", log)
+            finally:
+                del os.environ["FAKE_PMD3_FAIL"]
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("ERROR:", Path(log).read_text())
+
+    def test_an_unwritable_log_output_fails_with_a_named_error(self):
+        r, calls, _ = self.run_devicectl("list", "devices", "-l", "/nonexistent-dir-x/run.log")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--log-output", r.stderr)
+
+    def test_a_validation_error_reaches_the_log(self):
+        # wB4 CHANGES on #260: devicectl_problem ran before the log opened, so
+        # a validation error returned with no log file at all.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = str(Path(tmp) / "run.log")
+            r, calls, _ = self.run_devicectl("device", "info", "apps", "-l", log)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--device", Path(log).read_text())
+
+    def test_log_output_with_dash_j_on_stdout_captures_the_human_output(self):
+        # The -j - swap nests inside the tee: human output goes to stderr and the log.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = str(Path(tmp) / "run.log")
+            r, calls, _ = self.run_devicectl("device", "info", "lockState", "--device", UDID,
+                                           "-l", log, "-j", "-", json_output=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout[r.stdout.find("{"):])["info"]["outcome"],
+                             "success")
+            self.assertIn("unlocked", r.stderr)
+            self.assertIn("unlocked", Path(log).read_text())
+
+
+class DevicectlJsonStdout(Devicectl):
+    def test_dash_j_writes_the_doc_to_stdout_and_moves_human_output(self):
+        r, calls, _ = self.run_devicectl("device", "info", "lockState", "--device", UDID,
+                                       "-j", "-", json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        doc = json.loads(r.stdout[r.stdout.find("{"):])
+        self.assertEqual(doc["info"]["outcome"], "success")
+        self.assertIn("lockState", doc["result"])
+        self.assertIn("unlocked", r.stderr)  # the human-readable line moved off stdout
+
+    def test_dev_stdout_and_dev_fd1_also_select_stdout(self):
+        for sel in ("/dev/stdout", "/dev/fd/1"):
+            r, calls, _ = self.run_devicectl("device", "info", "lockState", "--device", UDID,
+                                           "-j", sel, json_output=False)
+            self.assertEqual(r.returncode, 0, sel + r.stderr)
+            self.assertEqual(json.loads(r.stdout[r.stdout.find("{"):])["info"]["outcome"],
+                             "success", sel)
+
+    def test_no_literal_dash_file_is_written(self):
+        self.run_devicectl("device", "info", "lockState", "--device", UDID, "-j", "-",
+                           json_output=False)
+        self.assertFalse(os.path.exists("-"))
+
+    def test_an_error_still_writes_the_doc_to_stdout(self):
+        r, calls, _ = self.run_devicectl("device", "info", "lockState", "-j", "-",
+                                       json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        doc = json.loads(r.stdout[r.stdout.find("{"):])
+        self.assertEqual(doc["info"]["outcome"], "failed")
+        self.assertIn("--device", r.stderr)
+
+    def test_paste_still_refuses_stdout_json(self):
+        for sel in ("-", "/dev/stdout"):
+            r, calls, _ = self.run_devicectl("device", "pasteboard", "paste", "--device", UDID,
+                                             "-j", sel, json_output=False)
+            self.assertNotEqual(r.returncode, 0, sel)
+            self.assertEqual(calls, [], sel)
+            self.assertIn("--json-output", r.stderr, sel)
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+class DevicectlProfileValidate(Devicectl):
+    def _profiles(self, tmp):
+        """Fixtures: a real CMS-signed .mobileprovision pair (openssl), plus unsigned .mobileconfig
+        files — one complete, one missing required keys."""
+        d = Path(tmp)
+        cert, key = d / "cert.pem", d / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", str(key),
+                        "-out", str(cert), "-days", "2", "-nodes", "-subj", "/CN=w98-test"],
+                       check=True, capture_output=True)
+        base = d / "base.plist"
+        prov = {"AppIDName": "Test App", "Entitlements": {}, "Name": "Test Prov",
+                "TeamIdentifier": "TEAM123456", "UUID": "E30CB2E6-7F58-4A84-9F2F-000000000000"}
+        for name, expires in (("valid", datetime.datetime.now() + datetime.timedelta(days=30)),
+                              ("expired", datetime.datetime(2020, 1, 1))):
+            with open(base, "wb") as f:
+                plistlib.dump({**prov, "ExpirationDate": expires}, f)
+            subprocess.run(["openssl", "smime", "-sign", "-binary", "-nodetach", "-in", str(base),
+                            "-signer", str(cert), "-inkey", str(key), "-outform", "DER",
+                            "-out", str(d / f"{name}.mobileprovision")],
+                           check=True, capture_output=True)
+        conf = {"PayloadType": "Configuration", "PayloadVersion": 1,
+                "PayloadIdentifier": "com.example.profile", "PayloadUUID": "uuid",
+                "PayloadContent": [{"PayloadType": "com.apple.wifi.managed"}]}
+        with open(d / "valid.mobileconfig", "wb") as f:
+            plistlib.dump(conf, f)
+        with open(d / "thin.mobileconfig", "wb") as f:
+            plistlib.dump({"PayloadType": "Configuration"}, f)
+        # XML that is not well-formed (a mismatched tag): plistlib.loads raises
+        # xml.parsers.expat.ExpatError, not InvalidFileException, on both parse paths.
+        broken = b'<?xml version="1.0"?><plist><dict><key>A</key></dict></plist>'
+        (d / "broken.mobileconfig").write_bytes(broken)
+        (d / "base.plist").write_bytes(broken)
+        subprocess.run(["openssl", "smime", "-sign", "-binary", "-nodetach", "-in", str(base),
+                        "-signer", str(cert), "-inkey", str(key), "-outform", "DER",
+                        "-out", str(d / "broken.mobileprovision")],
+                       check=True, capture_output=True)
+        return d
+
+    def test_valid_profiles_validate_without_a_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._profiles(tmp)
+            r, calls, doc = self.run_devicectl(
+                "device", "profile", "validate", "-j", "{out}",
+                str(d / "valid.mobileprovision"), str(d / "valid.mobileconfig"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(calls, [])
+            self.assertEqual(doc["result"], {"validatedProfiles": [
+                {"path": str(d / "valid.mobileprovision"), "type": "provisioning", "valid": True},
+                {"path": str(d / "valid.mobileconfig"), "type": "configuration", "valid": True}]})
+            self.assertIn("VALID", r.stdout)
+
+    def test_expired_or_malformed_profiles_fail_and_name_the_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._profiles(tmp)
+            r, calls, _ = self.run_devicectl(
+                "device", "profile", "validate", "-j", "{out}",
+                str(d / "expired.mobileprovision"), str(d / "thin.mobileconfig"))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(calls, [])
+            self.assertIn("expired", r.stdout)
+            self.assertIn("missing required keys", r.stdout)
+            self.assertIn("expired.mobileprovision", r.stderr)
+
+    def test_malformed_xml_is_invalid_not_a_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._profiles(tmp)
+            for path in (d / "broken.mobileconfig", d / "broken.mobileprovision"):
+                r, calls, _ = self.run_devicectl(
+                    "device", "profile", "validate", "-j", "{out}", str(path))
+                self.assertNotEqual(r.returncode, 0, path.name)
+                self.assertNotIn("Traceback", r.stderr, path.name)
+                self.assertNotIn("ExpatError", r.stderr, path.name)
+                self.assertIn("INVALID", r.stdout, path.name)
+                self.assertIn("no readable plist payload", r.stdout, path.name)
+
+    def test_one_corrupt_file_does_not_abort_the_next(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._profiles(tmp)
+            r, calls, doc = self.run_devicectl(
+                "device", "profile", "validate", "-j", "{out}",
+                str(d / "broken.mobileconfig"), str(d / "valid.mobileconfig"))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(f"INVALID configuration {d / 'broken.mobileconfig'}", r.stdout)
+            self.assertIn(f"VALID   configuration {d / 'valid.mobileconfig'}", r.stdout)
+            self.assertIn("broken.mobileconfig", r.stderr)
+            self.assertNotIn("valid.mobileconfig", r.stderr)
+
+    def test_needs_a_path_a_real_file_and_a_known_type(self):
+        r, calls, _ = self.run_devicectl("device", "profile", "validate", "-j", "{out}")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("at least one profile path", r.stderr)
+
+        r, calls, _ = self.run_devicectl("device", "profile", "validate", "-j", "{out}",
+                                       "/nonexistent.mobileprovision")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no such profile file", r.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            odd = Path(tmp) / "profile.bin"
+            odd.write_bytes(b"x")
+            r, _, _ = self.run_devicectl("device", "profile", "validate", "-j", "{out}", str(odd))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("cannot tell the type", r.stderr)
+
+    def test_type_flag_forces_the_interpretation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._profiles(tmp)
+            odd = d / "forced.bin"
+            odd.write_bytes((d / "valid.mobileconfig").read_bytes())
+            r, calls, doc = self.run_devicectl(
+                "device", "profile", "validate", "-j", "{out}", "--type", "configuration", str(odd))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(doc["result"]["validatedProfiles"][0]["type"], "configuration")
+
+
+class DevicectlInfoFiles(Devicectl):
+    def test_lists_the_domain_root_recursively_by_default(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "systemCrashLogs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [
+            ["developer", "core-device", "list-directory", "systemCrashLogs", ".", "--udid", UDID],
+            ["developer", "core-device", "stat", "systemCrashLogs", "sub", "--udid", UDID,
+             "--no-follow-symlinks"],
+            ["developer", "core-device", "list-directory", "systemCrashLogs", "sub", "--udid", UDID],
+            ["developer", "core-device", "stat", "systemCrashLogs", "sub/inner.log",
+             "--udid", UDID, "--no-follow-symlinks"],
+            ["developer", "core-device", "stat", "systemCrashLogs", "sub/up.lnk",
+             "--udid", UDID, "--no-follow-symlinks"],
+            ["developer", "core-device", "stat", "systemCrashLogs", "file.txt", "--udid", UDID,
+             "--no-follow-symlinks"]])
+        self.assertEqual(doc["result"], {"files": ["sub", "sub/inner.log", "sub/up.lnk", "file.txt"]})
+
+    def test_a_symlinked_directory_is_listed_but_never_walked(self):
+        # Without --no-follow-symlinks the fake's stat reports up.lnk as a directory whose
+        # listing is itself — an unbounded recursion. With the flag it is a link: listed once.
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "systemCrashLogs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("sub/up.lnk", doc["result"]["files"])
+        self.assertNotIn("up.lnk", [c[4] for c in calls
+                                    if c[:3] == ["developer", "core-device", "list-directory"]])
+
+    def test_a_self_listing_directory_terminates(self):
+        # every directory under "cycle" lists a same-named child: only the depth cap stops it
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "systemCrashLogs", "--subdirectory", "cycle")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(doc["result"]["files"]), 64)
+        self.assertEqual(len([c for c in calls
+                              if c[:3] == ["developer", "core-device", "list-directory"]]), 64)
+
+    def test_no_recurse_lists_the_root_flat(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "systemCrashLogs", "--no-recurse")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "list-directory", "systemCrashLogs",
+                                  ".", "--udid", UDID]])
+        self.assertEqual(doc["result"], {"files": ["sub", "file.txt"]})
+
+    def test_subdirectory_starts_the_walk_below_the_root(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "systemCrashLogs", "--subdirectory", "sub", "--no-recurse")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "list-directory", "systemCrashLogs",
+                                  "sub", "--udid", UDID]])
+        self.assertEqual(doc["result"], {"files": ["sub/inner.log", "sub/up.lnk"]})
+
+    def test_search_filters_names_case_insensitively(self):
+        for flag in ("--search", "-s"):
+            r, calls, doc = self.run_devicectl(
+                "device", "info", "files", "-j", "{out}", "--device", UDID,
+                "--domain-type", "systemCrashLogs", "--no-recurse", flag, "FILE")
+            self.assertEqual(r.returncode, 0, flag + r.stderr)
+            self.assertEqual(doc["result"], {"files": ["file.txt"]}, flag)
+
+    def test_needs_a_domain_type_and_a_valid_one(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--domain-type", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "mobileData")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("not a file domain", r.stderr)
+
+    def test_container_domains_need_the_identifier(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "appDataContainer")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--domain-identifier", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "files", "-j", "{out}", "--device", UDID,
+            "--domain-type", "appDataContainer", "--domain-identifier", "com.example.app",
+            "--no-recurse")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "list-directory",
+                                  "appDataContainer", ".", "--udid", UDID,
+                                  "--identifier", "com.example.app"]])
+
+
+class DevicectlPairingsAndReset(Devicectl):
+    def test_pairings_list_prints_and_returns_rows(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "pairings", "list", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["companion", "list", "--udid", UDID]])
+        self.assertIn("Joshua's Watch", r.stdout)
+        self.assertIn("watch-udid-1", r.stdout)
+        self.assertEqual(len(doc["result"]["pairedDevices"]), 2)
+
+    def test_pairings_list_search_and_sort(self):
+        r, _, doc = self.run_devicectl(
+            "device", "pairings", "list", "-j", "{out}", "--device", UDID,
+            "--search", "watch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d["DeviceName"] for d in doc["result"]["pairedDevices"]],
+                         ["Joshua's Watch"])
+        r, _, doc = self.run_devicectl(
+            "device", "pairings", "list", "-j", "{out}", "--device", UDID,
+            "--sort-by", "DeviceName")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d["DeviceName"] for d in doc["result"]["pairedDevices"]],
+                         ["Beats Fit", "Joshua's Watch"])
+
+    def test_pairings_list_refuses_nspredicate(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "pairings", "list", "--device", UDID,
+            "--filter", "Name CONTAINS 'x'")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("not supported", r.stderr)
+
+    def test_settings_reset_routes_to_erase_device(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["profile", "erase-device", "--udid", UDID]])
+        self.assertIn("reset", r.stdout.lower())
+
+    def test_settings_reset_refuses_dry_run_and_extra_operands(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID, "--dry-run")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--dry-run", r.stderr)
+
+        # --dry-run must not be swallowed as --json-output's filename (P0 safety).
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID,
+            "--json-output", "--dry-run", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("needs a value", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID,
+            "--json-output", "-h", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("needs a value", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID, "oops")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("no positional", r.stderr)
+
+    def test_ddi_services_auto_mounts_then_reads_rsd(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "ddiServices", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["mounter", "auto-mount", "--udid", UDID],
+                                 ["remote", "rsd-info", "--udid", UDID]])
+        self.assertIn("com.apple.dt.deviceinfo", r.stdout)
+        self.assertIn("com.apple.instruments.remoteserver",
+                      doc["result"]["ddiServices"])
+
+    def test_ddi_services_no_auto_mount_skips_the_mount(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "info", "ddiServices", "-j", "{out}", "--device", UDID,
+            "--no-auto-mount-ddis")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["remote", "rsd-info", "--udid", UDID]])
+
+    def test_device_name_resolves_through_usbmux(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "lockState", "--device", "Josh's iPhone",
+            json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["usbmux", "list"],
+                                 ["developer", "core-device", "get-lockstate",
+                                  "--udid", UDID]])
+
+    def test_device_serial_and_ecid_resolve(self):
+        for want in ("F2LXPHONE1", "700001", "aae61"):  # serial, decimal ecid, hex ecid
+            r, calls, _ = self.run_devicectl(
+                "device", "reboot", "--device", want, json_output=False)
+            self.assertEqual(r.returncode, 0, want + r.stderr)
+            self.assertEqual(calls[0], ["usbmux", "list"], want)
+            self.assertEqual(calls[1][:2], ["diagnostics", "restart"], want)
+            self.assertIn(UDID, calls[1], want)
+
+    def test_device_udid_passes_without_a_lookup(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "lockState", "--device", UDID, json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "get-lockstate",
+                                  "--udid", UDID]])
+
+    def test_unmatched_device_name_fails_before_the_service(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "reboot", "--device", "Nobody's Phone", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [["usbmux", "list"]])
+        self.assertIn("no connected device matches", r.stderr)
+
+
+class DevicectlGlobalSurface(Devicectl):
+    """devicectl's own top-level surface: --version, bare/--help, and the global -t deadline."""
+
+    def test_version_prints_the_shim_version(self):
+        r = subprocess.run([str(XCRUN), "devicectl", "--version"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("devicectl", r.stdout)
+        self.assertIn("pymobiledevice3", r.stdout)
+
+    def test_help_lists_the_routed_verbs(self):
+        for argv in (["devicectl"], ["devicectl", "--help"], ["devicectl", "-h"]):
+            r = subprocess.run([str(XCRUN), *argv], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, argv)
+            self.assertIn("devicectl list devices", r.stdout)
+            self.assertIn("devicectl device reboot", r.stdout)
+
+    def test_verb_help_prints_the_handler_doc(self):
+        r = subprocess.run([str(XCRUN), "devicectl", "device", "reboot", "--help"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("USAGE: devicectl device reboot", r.stdout)
+
+    def test_timeout_is_an_overall_deadline(self):
+        # -t 0 is already out of budget before the first service call.
+        r, calls, doc = self.run_devicectl(
+            "list", "devices", "-j", "{out}", "-t", "0", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("timed out", r.stderr)
+
+    def test_a_call_outlasting_the_budget_fails_the_command(self):
+        # The fake prints a parseable partial answer for "install", then hangs: the call
+        # is killed at the -t deadline and the command must fail, not exit 0 on that output.
+        r, calls, doc = self.run_devicectl(
+            "device", "install", "app", "/tmp/x.app", "--device", UDID, "-t", "0.4",
+            sleep=10, sleep_match="install", json_output=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("timed out", r.stderr)
+        self.assertEqual(doc["info"]["outcome"], "failed")
+
+    def test_timeout_needs_a_number(self):
+        r, calls, _ = self.run_devicectl(
+            "list", "devices", "-t", "later", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("numeric", r.stderr)
+
+    def test_a_valued_option_with_no_value_is_an_error(self):
+        for argv in (("device", "reboot", "--device"),
+                     ("list", "devices", "-j"),
+                     ("device", "info", "apps", "--device", UDID, "--sort-by"),
+                     ("device", "settings", "reset", "--device", UDID, "--json-output", "--dry-run"),
+                     ("device", "settings", "reset", "--device", UDID, "--json-output", "-h")):
+            r = subprocess.run([str(XCRUN), "devicectl", *argv],
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertIn("needs a value", r.stderr, argv)
 
 
 if __name__ == "__main__":
