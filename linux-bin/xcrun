@@ -51,7 +51,8 @@ Apple's does. Apple's list-style FILTERING OPTIONS are honored where they have a
 --search/-s matches case-insensitively across every field of a row and --sort-by orders rows by a
 dotted key path, while --filter (an NSPredicate) and --columns/--hide-default-columns/
 --hide-headers (Apple's table shape) are refused. -l/--log-output tees everything the run writes
-to stdout and stderr into its file, like Apple's. And
+to stdout and stderr into its file, like Apple's. The file-transfer verbs refuse -u/--user,
+--username and a true --remove-existing-content — none has a service route. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import datetime
@@ -379,7 +380,12 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--latitude": "latitude", "--longitude": "longitude",
                     "--search": "search", "--subdirectory": "subdirectory",
                     "--filter": "filter", "--sort-by": "sort_by", "--columns": "columns_list",
-                    "--username": None, "-t": "timeout", "--timeout": "timeout",
+                    "--username": "user", "-u": "user", "--user": "user",
+                    "--remove-existing-content": "remove_existing",
+                    "--working-directory": "working_directory", "--arch": "arch",
+                    "--payload-url": "payload_url", "--display": "display",
+                    "--launch-persistent-identifier": "launch_persistent_identifier",
+                    "-t": "timeout", "--timeout": "timeout",
                     "-l": "log_output", "--log-output": "log_output"}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
@@ -488,6 +494,18 @@ def dc_uninstall_app(run, dev, opts, pos):
 
 
 def dc_launch(run, dev, opts, pos):
+    for flag in ("user", "working_directory", "arch", "payload_url", "display",
+                 "launch_persistent_identifier"):
+        if opts.get(flag):
+            raise RuntimeError(f"devicectl device process launch: --{flag.replace('_', '-')} "
+                               "has no service route")
+    if opts.get("--no-activate"):
+        raise RuntimeError("devicectl device process launch: --no-activate has no service route "
+                           "(a launch always activates)")
+    if opts.get("--console"):
+        raise RuntimeError("devicectl device process launch: --console has no service route "
+                           "(dvt launch --stream writes the app console on the service's own "
+                           "stderr and runs until interrupted — neither reaches this command)")
     # dvt launch kills a running instance by default; devicectl only does on --terminate-existing.
     cmd = ["developer", "dvt", "launch", shlex.join(pos), "--udid", dev,
            "--kill-existing" if opts.get("--terminate-existing") else "--no-kill-existing"]
@@ -683,6 +701,14 @@ def dc_copy(direction):
     crash pull takes (local dir, remote file) — and devicectl's --source/--destination mean exactly
     those. devicectl brackets --destination for both directions; missing it lands at the domain root."""
     def handler(run, dev, opts, pos):
+        if opts.get("user"):
+            raise RuntimeError(f"devicectl device copy {direction}: -u/--user has no service route")
+        v = opts.get("remove_existing")
+        if v is None and "remove_existing" in opts:
+            v = "true"  # Apple declares the flag boolean: bare means true, and true is refused.
+        if (v or "").lower() not in ("", "false", "0", "no"):
+            raise RuntimeError(f"devicectl device copy {direction}: --remove-existing-content has "
+                               "no service route (transfers never delete destination content)")
         src, dst = opts.get("source"), opts.get("destination") or "."
         if not src:
             raise RuntimeError(f"devicectl device copy {direction} needs --source")
@@ -1188,6 +1214,8 @@ def dc_info_files(run, dev, opts, pos):
         raise RuntimeError(f"devicectl device info files: --domain-type {domain} needs "
                            "--domain-identifier <app or app group id>")
     dc_filter_check(opts)
+    if opts.get("user"):
+        raise RuntimeError("devicectl device info files: --username has no service route")
     ident_args = ["--identifier", ident] if ident else []
     sub = opts.get("subdirectory") or "."
     recurse = not opts.get("--no-recurse")

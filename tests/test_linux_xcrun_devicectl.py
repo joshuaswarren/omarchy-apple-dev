@@ -1488,6 +1488,69 @@ class DevicectlFiltering(Devicectl):
             self.assertIn("not supported", r.stderr, argv)
 
 
+class DevicectlLaunchOptions(Devicectl):
+    def test_console_is_refused_before_any_service_call(self):
+        for argv in (["--console"], ["--console", "-j", "-"]):
+            r, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
+                                           *argv, "com.example.app", json_output=False)
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertEqual(calls, [], argv)
+            self.assertIn("--console has no service route", r.stderr, argv)
+
+    def test_unrouted_launch_flags_are_refused(self):
+        for argv in (["-u", "mobile"], ["--working-directory", "/tmp"],
+                     ["--arch", "arm64"], ["--payload-url", "file:///x"],
+                     ["--display", "disp1"], ["--launch-persistent-identifier", "id1"],
+                     ["--no-activate"]):
+            r, calls, _ = self.run_devicectl("device", "process", "launch", "--device", UDID,
+                                           *argv, "com.example.app")
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertEqual(calls, [], argv)
+            self.assertIn("no service route", r.stderr, argv)
+
+
+class DevicectlTransferOptions(Devicectl):
+    def test_copy_refuses_user_and_remove_existing_content(self):
+        for argv in (["-u", "mobile"], ["--user", "mobile"],
+                     ["--remove-existing-content", "true"]):
+            r, calls, _ = self.run_devicectl(
+                "device", "copy", "to", "--device", UDID, "--source", "/tmp/x",
+                "--domain-type", "appDataContainer", "--domain-identifier", "com.example.app",
+                *argv)
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertEqual(calls, [], argv)
+            self.assertIn("no service route", r.stderr, argv)
+
+    def test_a_bare_remove_existing_content_is_refused_too(self):
+        # wB4 CHANGES on #261: Apple declares the flag boolean, so a bare
+        # --remove-existing-content is the true form and must be refused.
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--source", "/tmp/x",
+            "--domain-type", "appDataContainer", "--domain-identifier", "com.example.app",
+            "--remove-existing-content")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        # Refused either way: the boolean-flag fix calls it "no service route"; where
+        # the valued-option value check also exists (the global-surface PR) it errors first.
+        self.assertRegex(r.stderr, "no service route|needs a value")
+
+    def test_remove_existing_content_false_is_apples_default(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "copy", "to", "--device", UDID, "--source", "/tmp/x",
+            "--domain-type", "appDataContainer", "--domain-identifier", "com.example.app",
+            "--remove-existing-content", "false")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls[0][:3], ["apps", "push", "com.example.app"])
+
+    def test_info_files_refuses_username(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "info", "files", "--device", UDID,
+            "--domain-type", "systemCrashLogs", "--username", "mobile")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--username", r.stderr)
+
+
 class DevicectlLogOutput(Devicectl):
     def test_log_output_captures_the_human_output(self):
         with tempfile.TemporaryDirectory() as tmp:
