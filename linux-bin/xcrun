@@ -1268,7 +1268,13 @@ def dc_manage_ddis_clean(run, dev, opts, pos):
     removed = []
     for name in ("Xcode_iOS_DDI_Personalized", "Xcode.app"):
         path = os.path.join(_pmd3_home(), name)
-        if os.path.isdir(path):
+        if os.path.islink(path):
+            # A link is a pointer the user placed — unlink it, never touch the target
+            # (the real Xcode.app may be the user's install).
+            os.unlink(path)
+            removed.append(path)
+            print(f"Removed cached DDI link {path}")
+        elif os.path.isdir(path):
             shutil.rmtree(path)
             removed.append(path)
             print(f"Removed cached DDI store {path}")

@@ -2067,6 +2067,24 @@ class DevicectlManageDdis(Devicectl):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("No downloaded DDIs cached.", r.stdout)
 
+    def test_clean_unlinks_a_symlinked_store_without_touching_the_target(self):
+        # A symlinked Xcode.app (real image kept on another volume) must lose only the link:
+        # shutil.rmtree on a link raises OSError and would have half-purged the cache.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            real = home / "elsewhere/Xcode.app"
+            real.mkdir(parents=True)
+            (real / "Image.dmg").write_bytes(b"x")
+            cache = home / ".local/share/pymobiledevice3"
+            (cache / "Xcode_iOS_DDI_Personalized").mkdir(parents=True)
+            os.symlink(str(real), cache / "Xcode.app")
+            r = self._run(home, "manage", "ddis", "clean")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse((cache / "Xcode.app").exists())
+            self.assertFalse((cache / "Xcode_iOS_DDI_Personalized").exists())
+            self.assertTrue((real / "Image.dmg").exists())  # the target survives
+            self.assertIn("Removed cached DDI link", r.stdout)
+
     def test_legacy_pymobiledevice3_dir_wins_over_xdg(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
