@@ -1,0 +1,84 @@
+name: Squeal CI share
+
+# Publish Squeal test results to refs/squeal/<commit> so pull-request jobs
+# import a baseline (squeal.config.json sets shared.ref: refs/squeal).
+# `squeal run pytest` records each test file's result through the daemon;
+# `squeal export` writes the passing set for `ci select`/`ci proof` and the
+# daemons that import refs/squeal on pull requests.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "receipts/**"
+
+permissions:
+  contents: write
+
+env:
+  SQUEAL_PIN_SHA256: b9c87af1d8213b2f979b0847839d53dc83cef2353732d99f71b94004b51fe813
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: unpack pinned squeal
+        run: bash tools/ci-squeal-install.sh
+      - name: install test deps into the project venv
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q pytest cryptography
+      - name: keep build dirs out of squeal's change list
+        run: |
+          { echo ".venv/"; echo "squeal-parts/"; echo "squeal-results-*.json.gz"; echo "squeal-run.json"; } >> .git/info/exclude
+      - name: record the unittest suite
+        id: record
+        # `squeal run pytest` runs the whole "pytest" check group of
+        # squeal.config.json through the daemon — the same path the PR job
+        # narrows with `--base` — and stores each test file's result at the
+        # key worktree daemons read after importing refs/squeal. The suite is
+        # unittest-style files (tests/run.sh discovers them the same way);
+        # pytest collects them per file. The rc is carried in an output, not
+        # raised: a red suite still exports what passed, and the last step
+        # fails the job on it.
+        env:
+          SQUEAL_RUN_WAIT_MS: "1200000"   # 20 min inside the job's 25
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          export OAD_IBTOOL_STRICT=1   # same pin tests/run.sh sets
+          rc=0
+          if node "$SQUEAL_CLI" start; then
+            node "$SQUEAL_CLI" run pytest --wait "$SQUEAL_RUN_WAIT_MS" || rc=$?
+          else
+            rc=3
+          fi
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+      - name: export
+        # `squeal export` writes the worktree's passing results: a test file
+        # with a failure is left out, so a red main still publishes what it
+        # proved and the files it did not stay on every PR's run list.
+        if: always()
+        run: node "$SQUEAL_CLI" export --out "squeal-results-${GITHUB_SHA::8}.json.gz"
+      - name: publish to refs/squeal
+        if: always()
+        run: |
+          if [ -f "squeal-results-${GITHUB_SHA::8}.json.gz" ]; then
+            node "$SQUEAL_CLI" ci publish "squeal-results-${GITHUB_SHA::8}.json.gz"
+          else
+            echo "no export file to publish"
+          fi
+      - name: stop squeal daemon
+        if: always()
+        run: node "$SQUEAL_CLI" stop >/dev/null 2>&1 || true
+      - name: fail when the suite did not pass
+        if: steps.record.outputs.rc != '' && steps.record.outputs.rc != '0'
+        run: exit ${{ steps.record.outputs.rc }}

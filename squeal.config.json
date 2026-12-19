@@ -1,0 +1,32 @@
+{
+  "pytest": [
+    {
+      "name": "tests",
+      "include": [
+        "tests/test_*.py",
+        "sdk-free/test_*.py"
+      ],
+      "exclude": [
+        "**/__pycache__/**",
+        "**/.*/**",
+        "**/*.egg/**",
+        "**/build/**",
+        "**/dist/**",
+        "**/node_modules/**",
+        "**/venv/**"
+      ],
+      "python": ".venv"
+    }
+  ],
+  "shared": {
+    "ref": "refs/squeal"
+  },
+  "checks": [
+    {
+      "name": "pytest",
+      "at": "manual",
+      "runner": "pytest",
+      "description": "tests/ + sdk-free/ unittest files; CI runs `squeal run pytest --base origin/<base>` on pull requests"
+    }
+  ]
+}
