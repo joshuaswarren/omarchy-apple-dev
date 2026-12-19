@@ -421,6 +421,10 @@ def devicectl_options(tokens, passthrough):
             v = val if eq else next(it, None)
             if v is None:
                 raise RuntimeError(f"devicectl: {name} needs a value")
+            # Apple rejects a following flag as the value (e.g. --json-output --dry-run).
+            opt = v.split("=", 1)[0]
+            if (v.startswith("--") or opt in DEVICECTL_VALUED or opt in DEVICECTL_IGNORED) and v != "-":
+                raise RuntimeError(f"devicectl: {name} needs a value")
             key = DEVICECTL_VALUED[name]
             if key in ("names", "files", "columns_list"):
                 opts.setdefault(key, []).append(v)

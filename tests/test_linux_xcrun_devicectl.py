@@ -1921,6 +1921,14 @@ class DevicectlPairingsAndReset(Devicectl):
         self.assertEqual(calls, [["profile", "erase-device", "--udid", UDID]])
         self.assertIn("reset", r.stdout.lower())
 
+    def test_settings_reset_refuses_dry_run_as_json_output_value(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID,
+            "--json-output", "--dry-run", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("needs a value", r.stderr)
+
     def test_ddi_services_auto_mounts_then_reads_rsd(self):
         r, calls, doc = self.run_devicectl(
             "device", "info", "ddiServices", "-j", "{out}", "--device", UDID)
@@ -2020,7 +2028,8 @@ class DevicectlGlobalSurface(Devicectl):
     def test_a_valued_option_with_no_value_is_an_error(self):
         for argv in (("device", "reboot", "--device"),
                      ("list", "devices", "-j"),
-                     ("device", "info", "apps", "--device", UDID, "--sort-by")):
+                     ("device", "info", "apps", "--device", UDID, "--sort-by"),
+                     ("device", "settings", "reset", "--device", UDID, "--json-output", "--dry-run")):
             r = subprocess.run([str(XCRUN), "devicectl", *argv],
                                capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0, argv)
