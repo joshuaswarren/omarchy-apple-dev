@@ -414,6 +414,21 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
 
+def _devicectl_valued_token_is_option(value: str) -> bool:
+    """True when `value` is another devicectl flag, not a filename or number (Apple rejects both)."""
+    if value == "-":
+        return False
+    token = value.split("=", 1)[0]
+    if token.startswith("--") or token in DEVICECTL_VALUED or token in DEVICECTL_IGNORED:
+        return True
+    if token.startswith("-"):
+        try:
+            float(token)
+        except ValueError:
+            return True
+    return False
+
+
 def devicectl_options(tokens, passthrough):
     """(options, positionals) of a verb, devicectl's own -j/-v/-q/--timeout included; --opt=value works.
     With passthrough (process launch) every token after the app is the app's own argument, as on macOS."""
@@ -426,9 +441,7 @@ def devicectl_options(tokens, passthrough):
             v = val if eq else next(it, None)
             if v is None:
                 raise RuntimeError(f"devicectl: {name} needs a value")
-            # Apple rejects a following flag as the value (e.g. --json-output --dry-run).
-            opt = v.split("=", 1)[0]
-            if (v.startswith("--") or opt in DEVICECTL_VALUED or opt in DEVICECTL_IGNORED) and v != "-":
+            if _devicectl_valued_token_is_option(v):
                 raise RuntimeError(f"devicectl: {name} needs a value")
             key = DEVICECTL_VALUED[name]
             if key in ("names", "files", "columns_list", "waypoints"):
@@ -594,11 +607,17 @@ def print_device_details(rec):
 
 def dc_info_details(run, dev, opts, pos):
     """`device info details`: the phone's own report. The device is found by its identifier, its udid
-    or its name (Apple matches a name exactly)."""
+    or its name (Apple matches a name exactly); an ambiguous match is an error, as on the other
+    verbs through dc_resolve_device — this one resolves in-handler because it prints the record."""
     devices = [d for d in json.loads(run("usbmux", "list")) if isinstance(d, dict)]
-    d = next((x for x in devices if dc_device_matches(x, dev)), None)
-    if not d:
+    hits = [x for x in devices if dc_device_matches(x, dev)]
+    if not hits:
         raise RuntimeError(f"The specified device was not found. (Name: {dev})")
+    if len(hits) > 1:
+        who = ", ".join(x.get("DeviceName") or x.get("Identifier") or "?" for x in hits)
+        raise RuntimeError(f"devicectl: --device {dev} matches {len(hits)} devices "
+                           f"({who}); give a UDID")
+    d = hits[0]
     rec = devicectl_device(d)
     rec["deviceProperties"]["developerModeStatus"] = developer_mode(run, rec["hardwareProperties"]["udid"])
     print_device_details(rec)
@@ -1616,6 +1635,13 @@ def dc_settings_reset(run, dev, opts, pos):
     """`device settings reset` -> `profile erase-device`: erase all content and settings,
     back to factory state. DESTRUCTIVE — Apple's verb carries no confirmation flag either;
     pmd3's --preserve-data-plan/--disallow-proximity-setup defaults stand."""
+    if pos:
+        raise RuntimeError("devicectl device settings reset takes no positional "
+                           f"arguments: {pos[0]}")
+    known = {"device", "json", "timeout", "log_output"}
+    stray = [k for k in opts if k not in known]
+    if stray:
+        raise RuntimeError(f"devicectl device settings reset: unknown option {stray[0]}")
     run("profile", "erase-device", "--udid", dev)
     print("Device reset requested")
     return {}

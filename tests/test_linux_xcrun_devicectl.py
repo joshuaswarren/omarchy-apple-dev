@@ -199,7 +199,7 @@ PROCS_LIST = [
 class Devicectl(unittest.TestCase):
     def run_devicectl(self, *args, fail=False, silent_fail=False, json_output=True, dev_mode="true",
                       dev_mode_fail=False, running_polls=0, stdin_text=None, procs=None,
-                      sleep=0, sleep_match=""):
+                      sleep=0, sleep_match="", usbmux=None):
         with tempfile.TemporaryDirectory() as tmp:
             pmd3 = Path(tmp) / "pymobiledevice3"
             pmd3.write_text(FAKE)
@@ -207,7 +207,8 @@ class Devicectl(unittest.TestCase):
             log = Path(tmp) / "log"
             out = Path(tmp) / "out.json"
             env = {**os.environ, "PYMOBILEDEVICE3": str(pmd3), "FAKE_PMD3_LOG": str(log),
-                   "FAKE_USBMUX": json.dumps(USBMUX_LIST), "FAKE_APPS": json.dumps(APPS_LIST),
+                   "FAKE_USBMUX": json.dumps(usbmux if usbmux is not None else USBMUX_LIST),
+                   "FAKE_APPS": json.dumps(APPS_LIST),
                    "FAKE_PROCS": json.dumps(procs if procs is not None else PROCS_LIST),
                    "FAKE_DEV_MODE": dev_mode,
                    "FAKE_RUNNING_POLLS": str(running_polls)}
@@ -709,6 +710,14 @@ class DevicectlInfoDetails(unittest.TestCase):
         self.assertEqual(doc["info"]["outcome"], "failed")
         self.assertIn("The specified device was not found",
                       doc["error"]["userInfo"]["NSLocalizedDescription"]["string"])
+
+    def test_details_refuses_an_ambiguous_name_like_the_other_verbs(self):
+        two = [dict(d, DeviceName="Lab iPad") for d in USBMUX_LIST]
+        r, calls, doc = self.run_devicectl("device", "info", "details", "--device", "Lab iPad",
+                                         usbmux=two)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [["usbmux", "list"]])
+        self.assertIn("matches 2 devices", r.stderr)
 
 
 class DevicectlCaptureScreenshot(unittest.TestCase):
@@ -2046,8 +2055,21 @@ class DevicectlPairingsAndReset(Devicectl):
 
     def test_settings_reset_refuses_dry_run_as_json_output_value(self):
         r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID, "--dry-run")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--dry-run", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
             "device", "settings", "reset", "--device", UDID,
             "--json-output", "--dry-run", json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("needs a value", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "settings", "reset", "--device", UDID,
+            "--json-output", "-h", json_output=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("needs a value", r.stderr)
@@ -2152,7 +2174,8 @@ class DevicectlGlobalSurface(Devicectl):
         for argv in (("device", "reboot", "--device"),
                      ("list", "devices", "-j"),
                      ("device", "info", "apps", "--device", UDID, "--sort-by"),
-                     ("device", "settings", "reset", "--device", UDID, "--json-output", "--dry-run")):
+                     ("device", "settings", "reset", "--device", UDID, "--json-output", "--dry-run"),
+                     ("device", "settings", "reset", "--device", UDID, "--json-output", "-h")):
             r = subprocess.run([str(XCRUN), "devicectl", *argv],
                                capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0, argv)
