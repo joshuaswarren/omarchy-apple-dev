@@ -1488,6 +1488,56 @@ class DevicectlFiltering(Devicectl):
             self.assertIn("not supported", r.stderr, argv)
 
 
+class DevicectlLogOutput(Devicectl):
+    def test_log_output_captures_the_human_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = str(Path(tmp) / "run.log")
+            r, calls, _ = self.run_devicectl("list", "devices", "-l", log)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            text = Path(log).read_text()
+            self.assertIn("Josh's iPhone", text)
+            self.assertIn("Studio iPad", text)
+
+    def test_log_output_captures_the_error_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = str(Path(tmp) / "run.log")
+            os.environ["FAKE_PMD3_FAIL"] = "1"
+            try:
+                r, calls, _ = self.run_devicectl("device", "info", "lockState",
+                                               "--device", UDID, "-l", log)
+            finally:
+                del os.environ["FAKE_PMD3_FAIL"]
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("ERROR:", Path(log).read_text())
+
+    def test_an_unwritable_log_output_fails_with_a_named_error(self):
+        r, calls, _ = self.run_devicectl("list", "devices", "-l", "/nonexistent-dir-x/run.log")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--log-output", r.stderr)
+
+    def test_a_validation_error_reaches_the_log(self):
+        # wB4 CHANGES on #260: devicectl_problem ran before the log opened, so
+        # a validation error returned with no log file at all.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = str(Path(tmp) / "run.log")
+            r, calls, _ = self.run_devicectl("device", "info", "apps", "-l", log)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--device", Path(log).read_text())
+
+    def test_log_output_with_dash_j_on_stdout_captures_the_human_output(self):
+        # The -j - swap nests inside the tee: human output goes to stderr and the log.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = str(Path(tmp) / "run.log")
+            r, calls, _ = self.run_devicectl("device", "info", "lockState", "--device", UDID,
+                                           "-l", log, "-j", "-", json_output=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout[r.stdout.find("{"):])["info"]["outcome"],
+                             "success")
+            self.assertIn("unlocked", r.stderr)
+            self.assertIn("unlocked", Path(log).read_text())
+
+
 class DevicectlJsonStdout(Devicectl):
     def test_dash_j_writes_the_doc_to_stdout_and_moves_human_output(self):
         r, calls, _ = self.run_devicectl("device", "info", "lockState", "--device", UDID,
