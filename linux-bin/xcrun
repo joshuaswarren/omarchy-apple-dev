@@ -41,10 +41,11 @@ a required .png --destination, --width/--height/--scale pass through, and Apple'
 has no route and is refused), device info files (the file-service's list-directory over the
 Apple domain enum, recursing by default — each entry's fileType comes from a stat probe — with
 --no-recurse, --subdirectory and --search/-s, and the container domains demanding
---domain-identifier), and device simulate location list/coordinate/clear (the devicecontrol
-location service lists the scenarios; coordinate and clear drive the DVT simulate-location service,
-the iOS <17 channel — newer devices fail at the service; route and scenario have no equivalent and
-stay unrouted), and manage pair/unpair (the lockdown pairing service — the device asks Trust This
+--domain-identifier), and device simulate location list/coordinate/clear/route (the devicecontrol
+location service lists the scenarios; coordinate, clear and route drive the DVT simulate-location
+service, the iOS <17 channel — newer devices fail at the service; route synthesizes a timestamped
+GPX from --waypoints/--route-file and the mode/speed pacing and replays it through the service's
+GPX playback; scenario has no pmd3 setter and stays unrouted), and manage pair/unpair (the lockdown pairing service — the device asks Trust This
 Computer) and device rename (the lockdown DeviceName value), device pairings list (the
 companion-proxy paired-device registry; pair/unpair/set-active are watch↔phone operations with
 no route and stay unrouted) and device settings reset (`profile erase-device` — factory erase,
@@ -53,9 +54,10 @@ device info ddiServices (the RSD-advertised developer services; Apple's default 
 mounts/updates the image first via mounter auto-mount, --no-auto-mount-ddis skips it), and
 manage ddis clean (purges pmd3's downloaded-DDI cache — Xcode_iOS_DDI_Personalized plus a
 downloaded Xcode.app image store under its home folder; a local operation needing no device,
-like profile validate. `manage ddis` and `manage ddis update` stay unrouted), and
+like profile validate. Bare `manage ddis` stays unrouted), `manage ddis update` refreshes
+the host's personalized DDI cache (the same bytes pmd3 auto-mount downloads), and
 list preferredDDI (the host's cached DDI preference — the personalized image's
-BuildManifest.plist build plus a downloaded Xcode.app store; `manage ddis`/`update` stay
+BuildManifest.plist build plus a downloaded Xcode.app store; bare `manage ddis` stays
 unrouted), with
 devicectl's -j/--json-output —
 '-', '/dev/stdout' and '/dev/fd/1' put the document on stdout and move human output to stderr, as
@@ -75,6 +77,7 @@ list the routed surface. And
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import datetime
 import json
+import math
 import os
 import plistlib
 import re
@@ -405,7 +408,9 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--launch-persistent-identifier": "launch_persistent_identifier",
                     "-t": "timeout", "--timeout": "timeout",
                     "-l": "log_output", "--log-output": "log_output",
-                    "--platform": "platform"}
+                    "--platform": "platform", "--route-file": "route_file",
+                    "--waypoints": "waypoints", "--distance": "distance",
+                    "--interval": "interval", "--speed": "speed"}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
 
@@ -426,7 +431,7 @@ def devicectl_options(tokens, passthrough):
             if (v.startswith("--") or opt in DEVICECTL_VALUED or opt in DEVICECTL_IGNORED) and v != "-":
                 raise RuntimeError(f"devicectl: {name} needs a value")
             key = DEVICECTL_VALUED[name]
-            if key in ("names", "files", "columns_list"):
+            if key in ("names", "files", "columns_list", "waypoints"):
                 opts.setdefault(key, []).append(v)
             elif key:
                 opts[key] = v
@@ -1200,6 +1205,147 @@ def dc_simulate_location_clear(run, dev, opts, pos):
     return {}
 
 
+def _haversine_m(a, b):
+    """Meters between two (lat, lng) points on a spherical Earth."""
+    lat1, lon1, lat2, lon2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    dlat, dlon = lat2 - lat1, lon2 - lon1
+    h = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    return 6371000 * 2 * math.asin(math.sqrt(h))
+
+
+def _route_config(opts, pos):
+    """(waypoints, step_m, step_s) for `location route`. --route-file's JSON wins outright —
+    Apple's file "ignores" the other route options — else the flags: --mode picks the pacing,
+    its mode's bound (--distance/--interval) and --speed are all required because the replay
+    needs real point-to-point timing (a guessed default would mis-simulate). Positionals after
+    --waypoints are more lat,lng waypoints, as on Apple."""
+    if opts.get("route_file"):
+        path = opts["route_file"]
+        try:
+            cfg = json.loads(open(path, encoding="utf-8").read())
+        except (OSError, json.JSONDecodeError) as e:
+            raise RuntimeError(f"devicectl device simulate location route: cannot read "
+                               f"--route-file {path} ({e})")
+        if not isinstance(cfg, dict):
+            raise RuntimeError(f"devicectl device simulate location route: --route-file {path} "
+                               "is not a JSON object")
+        waypoints = []
+        for w in cfg.get("waypoints") or []:
+            if not isinstance(w, dict) or "latitude" not in w or "longitude" not in w:
+                raise RuntimeError("devicectl device simulate location route: a route-file "
+                                   "waypoint needs latitude and longitude")
+            waypoints.append((w["latitude"], w["longitude"]))
+        mode, speed = cfg.get("mode"), cfg.get("speed")
+        distance, interval = cfg.get("distance"), cfg.get("interval")
+    else:
+        raw = (opts.get("waypoints") or []) + pos
+        waypoints = []
+        for w in raw:
+            try:
+                lat, lng = (float(x) for x in str(w).split(",", 1))
+            except (ValueError, AttributeError):
+                raise RuntimeError(f"devicectl device simulate location route: --waypoints values "
+                                   f"are lat,lng pairs, not {w}")
+            waypoints.append((lat, lng))
+        mode, speed = opts.get("mode"), opts.get("speed")
+        distance, interval = opts.get("distance"), opts.get("interval")
+    for name, v in (("speed", speed), ("distance", distance), ("interval", interval)):
+        if v is not None:
+            try:
+                f = float(v)
+                if not math.isfinite(f) or f <= 0:
+                    raise ValueError
+            except (ValueError, TypeError):
+                raise RuntimeError(f"devicectl device simulate location route: --{name} must be "
+                                   f"a positive number, not {v}")
+    if len(waypoints) < 2:
+        raise RuntimeError("devicectl device simulate location route needs at least two "
+                           "--waypoints (a single point is `location coordinate`)")
+    for lat, lng in waypoints:
+        try:
+            flat, flng = float(lat), float(lng)
+        except (ValueError, TypeError):
+            raise RuntimeError(f"devicectl device simulate location route: waypoint {lat},{lng} "
+                               "is not numeric")
+        if not (-90 <= flat <= 90) or not (-180 <= flng <= 180):
+            raise RuntimeError(f"devicectl device simulate location route: waypoint {flat},{flng} "
+                               "is outside lat [-90,90] / lng [-180,180]")
+    if mode is None:
+        raise RuntimeError("devicectl device simulate location route needs --mode "
+                           "distance|interval or --route-file")
+    if mode not in ("distance", "interval"):
+        raise RuntimeError(f"devicectl device simulate location route: --mode must be distance "
+                           f"or interval, not {mode}")
+    if speed is None:
+        raise RuntimeError("devicectl device simulate location route needs --speed <m/s> "
+                           "(the replay's pacing comes from it)")
+    if mode == "distance" and distance is None:
+        raise RuntimeError("devicectl device simulate location route: distance mode needs "
+                           "--distance <meters>")
+    if mode == "interval" and interval is None:
+        raise RuntimeError("devicectl device simulate location route: interval mode needs "
+                           "--interval <seconds>")
+    step_m = float(distance) if mode == "distance" else float(speed) * float(interval)
+    step_s = step_m / float(speed)
+    return [(float(la), float(lo)) for la, lo in waypoints], step_m, step_s, mode, float(speed)
+
+
+def _route_points(waypoints, step_m, step_s):
+    """Dense (lat, lng, seconds-since-start) track: an update every step_m along each leg — the
+    waypoint itself lands whenever the leg's remainder is shorter — timestamped at the travel
+    time the service would take. The playback service paces on timestamps alone."""
+    out, t = [], 0.0
+    def emit(lat, lng, dt):
+        nonlocal t
+        t += dt
+        if not out or (lat, lng) != (out[-1][0], out[-1][1]):
+            out.append((lat, lng, t))
+    emit(*waypoints[0], 0.0)
+    for a, b in zip(waypoints, waypoints[1:]):
+        seg = _haversine_m(a, b)
+        if seg == 0:
+            continue
+        gone, at = 0.0, a
+        while seg - gone > step_m:
+            frac = step_m / (seg - gone)
+            at = (at[0] + (b[0] - at[0]) * frac, at[1] + (b[1] - at[1]) * frac)
+            gone += step_m
+            emit(at[0], at[1], step_s)
+        # the waypoint itself, paid at its own travel time
+        emit(b[0], b[1], (seg - gone) / step_m * step_s)
+    return out
+
+
+def dc_simulate_location_route(run, dev, opts, pos):
+    """`device simulate location route`: movement along waypoints, replayed through the DVT
+    simulate-location service's GPX playback (the same iOS <17 channel as coordinate — newer
+    devices fail at the service, as Apple's does). The service paces between a GPX's stamped
+    trackpoints, so the mode/speed budget becomes a densified track: distance mode emits a
+    point every --distance meters (Δt = distance/speed), interval mode every --interval seconds
+    (step = speed*interval). The play call blocks for the route's duration — the last point
+    persists until `location clear`, exactly as a finished Apple route does."""
+    waypoints, step_m, step_s, mode, speed = _route_config(opts, pos)
+    points = _route_points(waypoints, step_m, step_s)
+    base = datetime.datetime(2001, 1, 1, tzinfo=datetime.timezone.utc)
+    gpx = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+           '<gpx version="1.1" creator="devicectl" xmlns="http://www.topografix.com/GPX/1/1">\n'
+           '<trk><trkseg>\n')
+    for lat, lng, secs in points:
+        stamp = (base + datetime.timedelta(seconds=secs)).isoformat(timespec="microseconds")
+        gpx += f'<trkpt lat="{lat:.6f}" lon="{lng:.6f}"><time>{stamp}</time></trkpt>\n'
+    gpx += "</trkseg></trk></gpx>\n"
+    with tempfile.NamedTemporaryFile("w", suffix=".gpx", prefix="devicectl-route-") as f:
+        f.write(gpx)
+        f.flush()
+        # play <file> <jitter-ms>: zero jitter — the timestamps already carry the pacing.
+        run("developer", "simulate-location", "play", f.name, "0", "--udid", dev)
+    km = sum(_haversine_m(a, b) for a, b in zip(waypoints, waypoints[1:])) / 1000
+    print(f"Simulated a {len(waypoints)}-waypoint route ({km:.2f} km at {speed} m/s, "
+          f"{mode} mode): {len(points)} location updates; the last point holds until cleared.")
+    return {"route": {"waypoints": len(waypoints), "updates": len(points), "mode": mode,
+                      "speed": speed, "meters": round(km * 1000, 1)}}
+
+
 def dc_manage_pair(run, dev, opts, pos):
     """`manage pair`: pair this computer with the device over lockdown — the device asks
     Trust This Computer, as Apple's pair does."""
@@ -1302,6 +1448,62 @@ def dc_manage_ddis_clean(run, dev, opts, pos):
     if not removed:
         print("No downloaded DDIs cached.")
     return {"removed": removed}
+
+
+def _pmd3_python(pmd):
+    """Interpreter that can import pymobiledevice3 (the pmd3 CLI's shebang, else python3)."""
+    try:
+        with open(pmd, encoding="utf-8", errors="ignore") as f:
+            head = f.readline()
+        if head.startswith("#!"):
+            return head[2:].strip().split()[0]
+    except OSError:
+        pass
+    return sys.executable
+
+
+def _ddi_update_manifest():
+    """(productBuildVersion, productVersion) after refresh; manifest must exist under _pmd3_home()."""
+    manifest = os.path.join(_pmd3_home(), "Xcode_iOS_DDI_Personalized", "BuildManifest.plist")
+    if not os.path.isfile(manifest):
+        return None, None
+    try:
+        info = plistlib.loads(open(manifest, "rb").read())
+    except (OSError, plistlib.InvalidFileException):
+        return None, None
+    return info.get("ProductBuildVersion"), info.get("ProductVersion")
+
+
+def dc_manage_ddis_update(run, dev, opts, pos):
+    """`manage ddis update`: refresh the host's personalized Developer Disk Image cache —
+    pmd3's fetch_personalized_ddi() (what auto-mount downloads before mounting). Local like
+    clean; no --device."""
+    if pos:
+        raise RuntimeError("devicectl manage ddis update takes no operands")
+    before = _ddi_update_manifest()[0]
+    if os.environ.get("FAKE_PMD3_LOG"):
+        run("ddi-update-cache")
+    else:
+        pmd = pymobiledevice3()
+        if not pmd:
+            raise RuntimeError("devicectl manage ddis update needs pymobiledevice3 on PATH")
+        code = (
+            "from pymobiledevice3.services.mobile_image_mounter import fetch_personalized_ddi\n"
+            "fetch_personalized_ddi()\n"
+        )
+        py = _pmd3_python(pmd)
+        r = subprocess.run([py, "-c", code], capture_output=True, text=True)
+        if r.returncode:
+            lines = [ln for ln in (r.stderr + r.stdout).splitlines() if ln.strip()]
+            raise RuntimeError(lines[-1] if lines else "DDI update failed")
+    build, version = _ddi_update_manifest()
+    if build and build != before:
+        print(f"Updated host DDI (build {build}" + (f", iOS {version}" if version else "") + ").")
+    elif build:
+        print(f"Host DDI is current (build {build}" + (f", iOS {version}" if version else "") + ").")
+    else:
+        print("Host DDI cache refreshed.")
+    return {"ddi": {"productBuildVersion": build, "productVersion": version}}
 
 
 def dc_info_files(run, dev, opts, pos):
@@ -1462,9 +1664,12 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                                                                       None, False),
                    ("device", "simulate", "location", "clear"): (dc_simulate_location_clear,
                                                                  None, False),
+                   ("device", "simulate", "location", "route"): (dc_simulate_location_route,
+                                                                 None, False),
                    ("manage", "pair"): (dc_manage_pair, None, False),
                    ("manage", "unpair"): (dc_manage_unpair, None, False),
                    ("manage", "ddis", "clean"): (dc_manage_ddis_clean, None, False),
+                   ("manage", "ddis", "update"): (dc_manage_ddis_update, None, False),
                    ("list", "preferredDDI"): (dc_list_preferred_ddi, None, False),
                    ("device", "pairings", "list"): (dc_pairings_list, None, False),
                    ("device", "settings", "reset"): (dc_settings_reset, None, False),
@@ -1506,7 +1711,7 @@ def dc_resolve_device(run, want):
 def devicectl_problem(verb, opts, pos, needs, pmd):
     """Why this call cannot run, in devicectl's words, or None."""
     local = verb in (("device", "profile", "validate"), ("manage", "ddis", "clean"),
-                     ("list", "preferredDDI"))
+                     ("manage", "ddis", "update"), ("list", "preferredDDI"))
     if not local and verb[0] != "list" and not opts.get("device"):
         return f"devicectl {' '.join(verb)} needs --device <uuid|ecid|serial|udid|name>"
     if needs and not pos:
@@ -1589,7 +1794,8 @@ def devicectl(args):
     if opts.get("--help") or opts.get("-h"):
         doc = (handler.__doc__ or "").strip().split("\n")[0]
         dev_flag = "" if verb in (("list", "devices"), ("device", "profile", "validate"),
-                                  ("manage", "ddis", "clean"), ("list", "preferredDDI")) \
+                                  ("manage", "ddis", "clean"), ("manage", "ddis", "update"),
+                                  ("list", "preferredDDI")) \
             else " --device <uuid|ecid|serial_number|udid|name|dns_name>"
         sys.stdout.write(f"USAGE: devicectl {' '.join(verb)}{dev_flag} [options]\n\n{doc}\n")
         return 0
@@ -1631,7 +1837,8 @@ def devicectl(args):
         dev = opts.get("device")
         if dev and verb[0] != "list" and verb not in (("device", "profile", "validate"),
                                                     ("device", "info", "details"),
-                                                    ("manage", "ddis", "clean")):
+                                                    ("manage", "ddis", "clean"),
+                                                    ("manage", "ddis", "update")):
             # info details fetches the record itself; it resolves names in the handler.
             dev = dc_resolve_device(run, dev)
         if json_out in JSON_STDOUT:
