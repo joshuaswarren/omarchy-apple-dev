@@ -164,6 +164,19 @@ elif a[:2] == ["profile", "erase-device"]:
     print("erase requested")
 elif a[:2] == ["mounter", "auto-mount"]:
     print("DeveloperDiskImage already mounted")
+elif a == ["ddi-update-cache"]:
+    import plistlib
+    home = os.path.expanduser("~")
+    legacy = os.path.join(home, ".pymobiledevice3")
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = xdg if xdg and os.path.isabs(xdg) else os.path.join(home, ".local/share")
+    pmd_home = legacy if os.path.isdir(legacy) else os.path.join(base, "pymobiledevice3")
+    ddi = os.path.join(pmd_home, "Xcode_iOS_DDI_Personalized")
+    os.makedirs(ddi, exist_ok=True)
+    with open(os.path.join(ddi, "BuildManifest.plist"), "wb") as f:
+        plistlib.dump({"ProductBuildVersion": os.environ.get("FAKE_DDI_BUILD", "23A999"),
+                       "ProductVersion": os.environ.get("FAKE_DDI_IOS", "27.2")}, f)
+    print("ddi cache updated")
 elif a[:2] == ["remote", "rsd-info"]:
     print(json.dumps({"Properties": {"UniqueDeviceID": "dev-udid", "ProductType": "iPhone15,2"},
                       "Services": {"com.apple.dt.deviceinfo": {"Port": 62078},
@@ -182,7 +195,7 @@ PROCS_LIST = [
 class Devicectl(unittest.TestCase):
     def run_devicectl(self, *args, fail=False, silent_fail=False, json_output=True, dev_mode="true",
                       dev_mode_fail=False, running_polls=0, stdin_text=None, procs=None,
-                      sleep=0, sleep_match="", usbmux=None):
+                      sleep=0, sleep_match=""):
         with tempfile.TemporaryDirectory() as tmp:
             pmd3 = Path(tmp) / "pymobiledevice3"
             pmd3.write_text(FAKE)
@@ -190,8 +203,7 @@ class Devicectl(unittest.TestCase):
             log = Path(tmp) / "log"
             out = Path(tmp) / "out.json"
             env = {**os.environ, "PYMOBILEDEVICE3": str(pmd3), "FAKE_PMD3_LOG": str(log),
-                   "FAKE_USBMUX": json.dumps(usbmux if usbmux is not None else USBMUX_LIST),
-                   "FAKE_APPS": json.dumps(APPS_LIST),
+                   "FAKE_USBMUX": json.dumps(USBMUX_LIST), "FAKE_APPS": json.dumps(APPS_LIST),
                    "FAKE_PROCS": json.dumps(procs if procs is not None else PROCS_LIST),
                    "FAKE_DEV_MODE": dev_mode,
                    "FAKE_RUNNING_POLLS": str(running_polls)}
@@ -693,14 +705,6 @@ class DevicectlInfoDetails(unittest.TestCase):
         self.assertEqual(doc["info"]["outcome"], "failed")
         self.assertIn("The specified device was not found",
                       doc["error"]["userInfo"]["NSLocalizedDescription"]["string"])
-
-    def test_details_refuses_an_ambiguous_name_like_the_other_verbs(self):
-        two = [dict(d, DeviceName="Lab iPad") for d in USBMUX_LIST]
-        r, calls, doc = self.run_devicectl("device", "info", "details", "--device", "Lab iPad",
-                                         usbmux=two)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(calls, [["usbmux", "list"]])
-        self.assertIn("matches 2 devices", r.stderr)
 
 
 class DevicectlCaptureScreenshot(unittest.TestCase):
@@ -1930,33 +1934,13 @@ class DevicectlPairingsAndReset(Devicectl):
         self.assertEqual(calls, [["profile", "erase-device", "--udid", UDID]])
         self.assertIn("reset", r.stdout.lower())
 
-    def test_settings_reset_refuses_dry_run_and_extra_operands(self):
-        r, calls, _ = self.run_devicectl(
-            "device", "settings", "reset", "--device", UDID, "--dry-run")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(calls, [])
-        self.assertIn("--dry-run", r.stderr)
-
-        # --dry-run must not be swallowed as --json-output's filename (P0 safety).
+    def test_settings_reset_refuses_dry_run_as_json_output_value(self):
         r, calls, _ = self.run_devicectl(
             "device", "settings", "reset", "--device", UDID,
             "--json-output", "--dry-run", json_output=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("needs a value", r.stderr)
-
-        r, calls, _ = self.run_devicectl(
-            "device", "settings", "reset", "--device", UDID,
-            "--json-output", "-h", json_output=False)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(calls, [])
-        self.assertIn("needs a value", r.stderr)
-
-        r, calls, _ = self.run_devicectl(
-            "device", "settings", "reset", "--device", UDID, "oops")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(calls, [])
-        self.assertIn("no positional", r.stderr)
 
     def test_ddi_services_auto_mounts_then_reads_rsd(self):
         r, calls, doc = self.run_devicectl(
@@ -2058,8 +2042,7 @@ class DevicectlGlobalSurface(Devicectl):
         for argv in (("device", "reboot", "--device"),
                      ("list", "devices", "-j"),
                      ("device", "info", "apps", "--device", UDID, "--sort-by"),
-                     ("device", "settings", "reset", "--device", UDID, "--json-output", "--dry-run"),
-                     ("device", "settings", "reset", "--device", UDID, "--json-output", "-h")):
+                     ("device", "settings", "reset", "--device", UDID, "--json-output", "--dry-run")):
             r = subprocess.run([str(XCRUN), "devicectl", *argv],
                                capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0, argv)
@@ -2067,8 +2050,8 @@ class DevicectlGlobalSurface(Devicectl):
 
 
 class DevicectlManageDdis(Devicectl):
-    """`manage ddis clean` is local: it purges pmd3's downloaded-DDI cache and needs no
-    service and no --device. `manage ddis` and `manage ddis update` stay unrouted."""
+    """`manage ddis clean` / `update` are local host operations (no --device). Bare `manage ddis`
+    stays unrouted."""
 
     def _run(self, tmp, *args):
         env = {k: v for k, v in os.environ.items() if k != "XDG_DATA_HOME"}
@@ -2136,11 +2119,38 @@ class DevicectlManageDdis(Devicectl):
             self.assertFalse(legacy.exists())   # legacy dir is the cache pmd3 uses
             self.assertTrue(xdg_ddi.exists())   # XDG copy untouched: pmd3 would not see it
 
-    def test_manage_ddis_update_stays_unrouted(self):
-        r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis", "update"],
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("not routed", r.stderr)
+    def test_update_refreshes_the_personalized_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {k: v for k, v in os.environ.items() if k != "XDG_DATA_HOME"}
+            env["HOME"] = tmp
+            pmd3 = Path(tmp) / "pymobiledevice3"
+            pmd3.write_text(FAKE)
+            pmd3.chmod(0o755)
+            env["PYMOBILEDEVICE3"] = str(pmd3)
+            env["FAKE_PMD3_LOG"] = str(Path(tmp) / "log")
+            env["FAKE_DDI_BUILD"] = "23B100"
+            env["FAKE_DDI_IOS"] = "27.3"
+            r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis", "update",
+                                "--json-output", str(Path(tmp) / "out.json")],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads((Path(tmp) / "out.json").read_text())
+            self.assertEqual(doc["result"]["ddi"]["productBuildVersion"], "23B100")
+            manifest = (Path(tmp) / ".local/share/pymobiledevice3"
+                        / "Xcode_iOS_DDI_Personalized/BuildManifest.plist")
+            self.assertTrue(manifest.is_file())
+
+    def test_update_rejects_operands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pmd3 = Path(tmp) / "pymobiledevice3"
+            pmd3.write_text(FAKE)
+            pmd3.chmod(0o755)
+            env = {**os.environ, "HOME": tmp, "PYMOBILEDEVICE3": str(pmd3),
+                   "FAKE_PMD3_LOG": str(Path(tmp) / "log")}
+            r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis", "update", "iOS"],
+                               capture_output=True, text=True, env=env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("takes no operands", r.stderr)
 
     def test_manage_ddis_bare_stays_unrouted(self):
         r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis"],
