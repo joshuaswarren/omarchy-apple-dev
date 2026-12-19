@@ -36,7 +36,10 @@ set has no route and stays unrouted), device info displays and device info authL
 service's answers, passed through), and device info appIcon (the icon service: --app-bundle-id plus
 a required .png --destination, --width/--height/--scale pass through, and Apple's false-by-default
 --allow-placeholder is inverted onto the service's allow-by-default via --no-placeholder; --app-path
-has no route and is refused), and device simulate location list/coordinate/clear (the devicecontrol
+has no route and is refused), device info files (the file-service's list-directory over the
+Apple domain enum, recursing by default — each entry's fileType comes from a stat probe — with
+--no-recurse, --subdirectory and --search/-s, and the container domains demanding
+--domain-identifier), and device simulate location list/coordinate/clear (the devicecontrol
 location service lists the scenarios; coordinate and clear drive the DVT simulate-location service,
 the iOS <17 channel — newer devices fail at the service; route and scenario have no equivalent and
 stay unrouted), and manage pair/unpair (the lockdown pairing service — the device asks Trust This
@@ -364,6 +367,7 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--allow-placeholder": "allow_placeholder",
                     "--width": "width", "--height": "height", "--scale": "scale",
                     "--latitude": "latitude", "--longitude": "longitude",
+                    "--search": "search", "--subdirectory": "subdirectory",
                     "--username": None, "-t": "timeout", "--timeout": "timeout", "--log-output": None}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
@@ -1013,6 +1017,57 @@ def dc_manage_unpair(run, dev, opts, pos):
     return {}
 
 
+def dc_info_files(run, dev, opts, pos):
+    """`device info files`: the file-service's directory list for a domain. Like Apple's it
+    recurses by default — each entry is probed with `stat` to learn whether it is a directory —
+    and `--search` filters names. `-s` lands in the global 'signal' slot but IS search on this
+    verb, so it is read back as such."""
+    domain = opts.get("domain_type")
+    if not domain:
+        raise RuntimeError("devicectl device info files needs --domain-type "
+                           "<temporary|appDataContainer|appGroupDataContainer|systemCrashLogs>")
+    if domain not in ("temporary", "appDataContainer", "appGroupDataContainer", "systemCrashLogs"):
+        raise RuntimeError(f"devicectl device info files: --domain-type {domain} is not a file domain")
+    ident = opts.get("domain_id")
+    if domain in ("appDataContainer", "appGroupDataContainer") and not ident:
+        raise RuntimeError(f"devicectl device info files: --domain-type {domain} needs "
+                           "--domain-identifier <app or app group id>")
+    ident_args = ["--identifier", ident] if ident else []
+    sub = opts.get("subdirectory") or "."
+    recurse = not opts.get("--no-recurse")
+    search = opts.get("search", opts.get("signal"))
+
+    def listing(path):
+        out = run("developer", "core-device", "list-directory", domain, path, "--udid", dev,
+                  *ident_args)
+        return json.loads(out or "[]")
+
+    def is_dir(path):
+        # --no-follow-symlinks: a link's target is irrelevant; a link is never a directory
+        # to descend into (a link back at an ancestor would otherwise walk forever).
+        out = run("developer", "core-device", "stat", domain, path, "--udid", dev,
+                  "--no-follow-symlinks", *ident_args)
+        return json.loads(out or "{}").get("fileType") == "directory"
+
+    listed, seen = [], set()
+    def walk(path, depth=0):
+        if path in seen or depth >= 64:
+            return
+        seen.add(path)
+        for name in listing(path):
+            child = name if path in ("", ".") else f"{path}/{name}"
+            listed.append(child)
+            if recurse and is_dir(child):
+                walk(child, depth + 1)
+    walk(sub)
+    if search:
+        needle = search.lower()
+        listed = [p for p in listed if needle in p.lower()]
+    for p in listed:
+        print(p)
+    return {"files": listed}
+
+
 def dc_orientation_get(run, dev, opts, pos):
     """`device orientation get`: SpringBoard's current interface orientation, passed through —
     it is the lockdown springboard service's answer (an orientation code), not the devicecontrol
@@ -1073,6 +1128,7 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "info", "displays"): (dc_info_displays, None, False),
                    ("device", "info", "authListing"): (dc_info_auth_listing, None, False),
                    ("device", "info", "appIcon"): (dc_info_app_icon, None, False),
+                   ("device", "info", "files"): (dc_info_files, None, False),
                    ("device", "simulate", "location", "list"): (dc_simulate_location_list,
                                                                 None, False),
                    ("device", "simulate", "location", "coordinate"): (dc_simulate_location_coordinate,
