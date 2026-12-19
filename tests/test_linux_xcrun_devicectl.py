@@ -2066,5 +2066,143 @@ class DevicectlGlobalSurface(Devicectl):
             self.assertIn("needs a value", r.stderr, argv)
 
 
+class DevicectlManageDdis(Devicectl):
+    """`manage ddis clean` is local: it purges pmd3's downloaded-DDI cache and needs no
+    service and no --device. `manage ddis` and `manage ddis update` stay unrouted."""
+
+    def _run(self, tmp, *args):
+        env = {k: v for k, v in os.environ.items() if k != "XDG_DATA_HOME"}
+        env["HOME"] = str(tmp)
+        env.pop("PYMOBILEDEVICE3", None)
+        return subprocess.run([str(XCRUN), "devicectl", *args],
+                              capture_output=True, text=True, env=env)
+
+    def test_clean_removes_both_cache_stores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            ddi = home / ".local/share/pymobiledevice3/Xcode_iOS_DDI_Personalized"
+            xcode = home / ".local/share/pymobiledevice3/Xcode.app/Content"
+            ddi.mkdir(parents=True)
+            xcode.mkdir(parents=True)
+            (ddi / "Image.dmg").write_bytes(b"x")
+            out = home / "out.json"
+            env = {**os.environ, "HOME": str(tmp)}
+            env.pop("XDG_DATA_HOME", None)
+            env.pop("PYMOBILEDEVICE3", None)
+            r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis", "clean",
+                                "--json-output", str(out)],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(ddi.exists())
+            self.assertFalse((home / ".local/share/pymobiledevice3/Xcode.app").exists())
+            doc = json.loads(out.read_text())
+            self.assertEqual(doc["info"]["outcome"], "success")
+            self.assertEqual(len(doc["result"]["removed"]), 2)
+            self.assertIn("Removed cached DDI store", r.stdout)
+
+    def test_clean_with_nothing_cached_is_honest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._run(Path(tmp), "manage", "ddis", "clean")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("No downloaded DDIs cached.", r.stdout)
+
+    def test_clean_unlinks_a_symlinked_store_without_touching_the_target(self):
+        # A symlinked Xcode.app (real image kept on another volume) must lose only the link:
+        # shutil.rmtree on a link raises OSError and would have half-purged the cache.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            real = home / "elsewhere/Xcode.app"
+            real.mkdir(parents=True)
+            (real / "Image.dmg").write_bytes(b"x")
+            cache = home / ".local/share/pymobiledevice3"
+            (cache / "Xcode_iOS_DDI_Personalized").mkdir(parents=True)
+            os.symlink(str(real), cache / "Xcode.app")
+            r = self._run(home, "manage", "ddis", "clean")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse((cache / "Xcode.app").exists())
+            self.assertFalse((cache / "Xcode_iOS_DDI_Personalized").exists())
+            self.assertTrue((real / "Image.dmg").exists())  # the target survives
+            self.assertIn("Removed cached DDI link", r.stdout)
+
+    def test_legacy_pymobiledevice3_dir_wins_over_xdg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            legacy = home / ".pymobiledevice3/Xcode_iOS_DDI_Personalized"
+            legacy.mkdir(parents=True)
+            xdg_ddi = home / ".local/share/pymobiledevice3/Xcode_iOS_DDI_Personalized"
+            xdg_ddi.mkdir(parents=True)
+            r = self._run(Path(tmp), "manage", "ddis", "clean")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(legacy.exists())   # legacy dir is the cache pmd3 uses
+            self.assertTrue(xdg_ddi.exists())   # XDG copy untouched: pmd3 would not see it
+
+    def test_manage_ddis_update_stays_unrouted(self):
+        r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis", "update"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not routed", r.stderr)
+
+    def test_manage_ddis_bare_stays_unrouted(self):
+        r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not routed", r.stderr)
+
+    def test_help_omits_the_device_flag(self):
+        r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis", "clean", "--help"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn("--device", r.stdout)
+
+    def test_preferred_ddi_reports_the_cached_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            ddi = home / ".local/share/pymobiledevice3/Xcode_iOS_DDI_Personalized"
+            ddi.mkdir(parents=True)
+            with open(ddi / "BuildManifest.plist", "wb") as f:
+                plistlib.dump({"ProductBuildVersion": "23A999",
+                               "ProductVersion": "27.2"}, f)
+            out = home / "out.json"
+            env = {**os.environ, "HOME": str(tmp)}
+            env.pop("XDG_DATA_HOME", None)
+            env.pop("PYMOBILEDEVICE3", None)
+            r = subprocess.run([str(XCRUN), "devicectl", "list", "preferredDDI",
+                                "--json-output", str(out)],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(out.read_text())
+            d = doc["result"]["ddis"][0]
+            self.assertEqual(d["type"], "personalized")
+            self.assertEqual(d["productBuildVersion"], "23A999")
+            self.assertIn("23A999", r.stdout)
+
+    def test_preferred_ddi_with_empty_cache_is_honest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._run(Path(tmp), "list", "preferredDDI")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("No downloaded DDI is cached", r.stdout)
+
+    def test_preferred_ddi_watchos_does_not_report_the_ios_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            ddi = home / ".local/share/pymobiledevice3/Xcode_iOS_DDI_Personalized"
+            ddi.mkdir(parents=True)
+            with open(ddi / "BuildManifest.plist", "wb") as f:
+                plistlib.dump({"ProductBuildVersion": "23A999",
+                               "ProductVersion": "27.2"}, f)
+            out = home / "out.json"
+            env = {**os.environ, "HOME": str(tmp)}
+            env.pop("XDG_DATA_HOME", None)
+            env.pop("PYMOBILEDEVICE3", None)
+            r = subprocess.run([str(XCRUN), "devicectl", "list", "preferredDDI",
+                                "--platform", "watchOS", "--json-output", str(out)],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(out.read_text())
+            self.assertEqual(doc["result"]["ddis"], [])
+            self.assertIn("No downloaded DDI is cached", r.stdout)
+            self.assertNotIn("23A999", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
