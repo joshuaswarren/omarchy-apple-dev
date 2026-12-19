@@ -118,6 +118,10 @@ elif a[:3] == ["developer", "core-device", "get-display-info"]:
     print(json.dumps([{"uniqueId": "disp1", "localizedName": "Built-in"}]))
 elif a[:3] == ["developer", "core-device", "get-auth-listing-identifiers"]:
     print(json.dumps({"ECID": 123, "SerialNumber": "X1"}))
+elif a[:4] == ["developer", "core-device", "location", "available-scenarios"]:
+    print(json.dumps({"scenarios": [{"name": "freeway-drive"}]}))
+elif a[:2] == ["developer", "simulate-location"]:
+    print(f"location {a[2]}")
 elif a[:3] == ["developer", "core-device", "fetch-app-icon"]:
     with open(a[4], "wb") as f:
         f.write(b"png")
@@ -155,7 +159,8 @@ class Devicectl(unittest.TestCase):
             if dev_mode_fail:
                 env["FAKE_DEV_MODE_FAIL"] = "1"
             # The verb, then --json-output: after a launch's app it would be the app's own argument.
-            n = 2 if args[:1] == ("list",) else 3
+            n = 4 if args[:3] == ("device", "simulate", "location") else (
+                2 if args[:1] == ("list",) else 3)
             args = [a.replace("{out}", str(out)) for a in args]
             argv = [str(XCRUN), "devicectl", *args[:n], *(["--json-output", str(out)] if json_output else []),
                     *args[n:]]
@@ -1357,6 +1362,86 @@ class DevicectlInfoServices(Devicectl):
                 "--allow-placeholder", "false")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("--no-placeholder", calls[0])
+
+
+class DevicectlSimulateLocation(Devicectl):
+    def test_list_passes_the_scenarios_through(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "simulate", "location", "list", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "core-device", "location", "available-scenarios",
+                                  "--udid", UDID]])
+        self.assertEqual(doc["result"], {"locationScenarios":
+                                         {"scenarios": [{"name": "freeway-drive"}]}})
+
+    def test_coordinate_sets_a_fixed_location(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "simulate", "location", "coordinate", "-j", "{out}", "--device", UDID,
+            "--latitude", "37.7749", "--longitude", "-122.4194")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "simulate-location", "set", "--udid", UDID,
+                                  "--", "37.7749", "-122.4194"]])
+        self.assertEqual(doc["result"], {"location": {"latitude": 37.7749,
+                                                      "longitude": -122.4194}})
+
+    def test_coordinate_puts_negative_values_after_the_separator(self):
+        # w71 CHANGES on #252: click reads a leading "-" as an option unless the
+        # coordinates follow a "--" separator; options must come before it.
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "coordinate", "-j", "{out}", "--device", UDID,
+            "--latitude", "-33.8688", "--longitude", "151.2093")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "simulate-location", "set", "--udid", UDID,
+                                  "--", "-33.8688", "151.2093"]])
+
+    def test_coordinate_needs_both_angles_and_numeric_ones(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "coordinate", "-j", "{out}", "--device", UDID,
+            "--latitude", "37.7749")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--longitude", r.stderr)
+
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "coordinate", "-j", "{out}", "--device", UDID,
+            "--latitude", "north", "--longitude", "west")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("--latitude", r.stderr)
+
+        for lat, lng, needle in (("999", "0", "--latitude"), ("0", "999", "--longitude"),
+                                 ("-91", "0", "--latitude"), ("0", "-181", "--longitude"),
+                                 ("nan", "0", "--latitude"), ("inf", "0", "--latitude"),
+                                 ("1e999", "0", "--latitude")):
+            r, calls, _ = self.run_devicectl(
+                "device", "simulate", "location", "coordinate", "-j", "{out}", "--device", UDID,
+                "--latitude", lat, "--longitude", lng)
+            self.assertNotEqual(r.returncode, 0, (lat, lng))
+            self.assertEqual(calls, [], (lat, lng))
+            self.assertIn(needle, r.stderr, (lat, lng))
+
+    def test_clear_routes_to_the_simulate_location_service(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "clear", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["developer", "simulate-location", "clear", "--udid", UDID]])
+
+    def test_clear_refuses_an_extra_operand_before_dispatch(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "clear", "-j", "{out}", "--device", UDID,
+            "extra")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("no positional", r.stderr)
+
+    def test_route_and_scenario_stay_unrouted(self):
+        for sub in ("route", "scenario"):
+            r, calls, _ = self.run_devicectl(
+                "device", "simulate", "location", sub, "-j", "{out}", "--device", UDID,
+                json_output=False)
+            self.assertNotEqual(r.returncode, 0, sub)
+            self.assertEqual(calls, [], sub)
+            self.assertIn("not routed on Linux", r.stderr)
 
 
 if __name__ == "__main__":
