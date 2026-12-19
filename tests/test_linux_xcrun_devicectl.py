@@ -124,6 +124,8 @@ elif a[:2] == ["developer", "simulate-location"]:
     print(f"location {a[2]}")
 elif a[:2] in (["lockdown", "pair"], ["lockdown", "unpair"]):
     print(f"{a[1]}ed")
+elif a[:2] == ["springboard", "orientation"]:
+    print("1")
 elif a[:3] == ["developer", "core-device", "fetch-app-icon"]:
     with open(a[4], "wb") as f:
         f.write(b"png")
@@ -1197,14 +1199,20 @@ class DevicectlOrientation(Devicectl):
         self.assertEqual(calls, [])
         self.assertIn("direction", r.stderr)
 
-    def test_orientation_get_and_set_stay_unrouted(self):
-        for sub in ("get", "set"):
-            r, calls, _ = self.run_devicectl(
-                "device", "orientation", sub, "-j", "{out}", "--device", UDID,
-                json_output=False)
-            self.assertNotEqual(r.returncode, 0, sub)
-            self.assertEqual(calls, [], sub)
-            self.assertIn("not routed on Linux", r.stderr)
+    def test_orientation_get_reads_springboard(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "orientation", "get", "-j", "{out}", "--device", UDID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["springboard", "orientation", "--udid", UDID]])
+        self.assertEqual(doc["result"], {"deviceOrientation": 1})
+
+    def test_orientation_set_stays_unrouted(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "orientation", "set", "portrait", "-j", "{out}", "--device", UDID,
+            json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("not routed on Linux", r.stderr)
 
 
 class DevicectlInfoServices(Devicectl):
