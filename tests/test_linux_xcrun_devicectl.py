@@ -131,6 +131,10 @@ elif a[:3] == ["developer", "core-device", "get-auth-listing-identifiers"]:
 elif a[:4] == ["developer", "core-device", "location", "available-scenarios"]:
     print(json.dumps({"scenarios": [{"name": "freeway-drive"}]}))
 elif a[:2] == ["developer", "simulate-location"]:
+    if a[2] == "play":
+        # Record the replayed GPX (the timing contract lives in its trackpoints).
+        with open(os.environ["FAKE_PMD3_LOG"], "a") as f:
+            f.write(json.dumps(["<gpx>", open(a[3]).read()]) + "\\n")
     print(f"location {a[2]}")
 elif a[:2] in (["lockdown", "pair"], ["lockdown", "unpair"]):
     print(f"{a[1]}ed")
@@ -1428,14 +1432,151 @@ class DevicectlSimulateLocation(Devicectl):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls, [["developer", "simulate-location", "clear", "--udid", UDID]])
 
-    def test_route_and_scenario_stay_unrouted(self):
-        for sub in ("route", "scenario"):
-            r, calls, _ = self.run_devicectl(
-                "device", "simulate", "location", sub, "-j", "{out}", "--device", UDID,
-                json_output=False)
-            self.assertNotEqual(r.returncode, 0, sub)
-            self.assertEqual(calls, [], sub)
-            self.assertIn("not routed on Linux", r.stderr)
+    def test_route_replays_a_densified_gpx_in_interval_mode(self):
+        # 3.6 km of leg at 2 m/s with 300 s updates: one midpoint per leg plus the waypoints.
+        r, calls, doc = self.run_devicectl(
+            "device", "simulate", "location", "route", "-j", "{out}", "--device", UDID,
+            "--mode", "interval", "--interval", "300", "--speed", "2",
+            "--waypoints", "0.0,0.0", "0.01,0.0", "--waypoints", "0.01,0.02")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        play = [c for c in calls if c[:3] == ["developer", "simulate-location", "play"]]
+        self.assertEqual(len(play), 1)
+        self.assertEqual(play[0][4], "0")
+        gpx = next(c[1] for c in calls if c[0] == "<gpx>")
+        pts = gpx.count("<trkpt")
+        # 1111 m + 2219 m legs, 600 m steps -> 2 + 4 updates between, plus 3 waypoints.
+        self.assertEqual(pts, doc["result"]["route"]["updates"])
+        self.assertIn("0.000000", gpx)
+        self.assertIn("<time>", gpx)
+        # adjacent timestamps pace at the interval (or a waypoint remainder, never 0 dt
+        # back-to-back beyond the seeded start point).
+        import re as _re
+        stamps = _re.findall(r"<time>([^<]+)</time>", gpx)
+        self.assertEqual(len(stamps), pts)
+        self.assertEqual(doc["result"]["route"]["mode"], "interval")
+        self.assertEqual(doc["result"]["route"]["waypoints"], 3)
+
+    def test_route_preserves_argv_interleaving_of_waypoints(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "simulate", "location", "route", "-j", "{out}", "--device", UDID,
+            "--mode", "distance", "--distance", "1000", "--speed", "10",
+            "--waypoints", "0.0,0.0", "--waypoints", "0.0,0.02", "0.0,0.01")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        gpx = next(c[1] for c in calls if c[0] == "<gpx>")
+        self.assertLess(gpx.index('lon="0.010000"'), gpx.index('lon="0.020000"'))
+
+    def test_route_waypoints_accepts_southern_latitude_comma_pairs(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "route", "-j", "{out}", "--device", UDID,
+            "--mode", "distance", "--distance", "100", "--speed", "10",
+            "--waypoints", "-1,2", "--waypoints", "3,4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        gpx = next(c[1] for c in calls if c[0] == "<gpx>")
+        self.assertIn('lat="-1.000000"', gpx)
+        self.assertIn('lat="3.000000"', gpx)
+
+    def test_route_short_arcs_across_the_date_line(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "route", "-j", "{out}", "--device", UDID,
+            "--mode", "distance", "--distance", "500", "--speed", "100",
+            "--waypoints", "0.0,179.99", "0.0,-179.99")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        import re as _re
+        gpx = next(c[1] for c in calls if c[0] == "<gpx>")
+        lons = [float(m.group(1)) for m in _re.finditer(r'lon="([^"]+)"', gpx)]
+        self.assertGreater(len(lons), 2)
+        self.assertTrue(any(abs(lon) >= 179.9 for lon in lons[1:-1]))
+
+    def test_route_distance_mode_paces_by_distance_over_speed(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "simulate", "location", "route", "-j", "{out}", "--device", UDID,
+            "--mode", "distance", "--distance", "100", "--speed", "10",
+            "--waypoints", "0.0,0.0", "0.0,0.004")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        gpx = next(c[1] for c in calls if c[0] == "<gpx>")
+        # ~444 m at 100 m steps: 4 midpoint updates + start + waypoint = 6 points, 10 s each.
+        import re as _re
+        stamps = _re.findall(r"<time>([^<]+)</time>", gpx)
+        self.assertEqual(len(stamps), 6)
+        import datetime as _dt
+        epochs = [_dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() for s in stamps]
+        secs = [round(e - epochs[0], 1) for e in epochs]
+        # ~444 m at 100 m steps: 10 s per full step, the waypoint paid at its own remainder.
+        self.assertEqual(secs[:5], [0.0, 10.0, 20.0, 30.0, 40.0])
+        self.assertGreater(secs[-1], 40.0)
+        self.assertLess(secs[-1], 50.0)
+
+    def test_route_file_wins_over_other_route_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "route.json"
+            cfg.write_text(json.dumps({"mode": "distance", "distance": 50, "speed": 5,
+                                       "waypoints": [{"latitude": 1.0, "longitude": 2.0},
+                                                     {"latitude": 1.001, "longitude": 2.0}]}))
+            r, calls, doc = self.run_devicectl(
+                "device", "simulate", "location", "route", "-j", "{out}", "--device", UDID,
+                "--route-file", str(cfg), "--mode", "interval", "--interval", "1",
+                "--speed", "99", "--waypoints", "9.9,9.9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(doc["result"]["route"]["mode"], "distance")
+        gpx = next(c[1] for c in calls if c[0] == "<gpx>")
+        self.assertNotIn("9.900000", gpx)
+
+    def test_route_needs_two_waypoints_mode_and_speed(self):
+        for args, fragment in [
+            (("--waypoints", "1.0,2.0"), "at least two"),
+            (("--waypoints", "1.0,2.0", "3.0,4.0"), "--mode"),
+            (("--waypoints", "1.0,2.0", "3.0,4.0", "--mode", "distance",
+              "--distance", "100"), "--speed"),
+            (("--waypoints", "1.0,2.0", "3.0,4.0", "--mode", "distance",
+              "--speed", "10"), "--distance"),
+            (("--waypoints", "bad", "3.0,4.0", "--mode", "distance",
+              "--distance", "100", "--speed", "10"), "lat,lng"),
+            (("--waypoints", "91.0,2.0", "3.0,4.0", "--mode", "distance",
+              "--distance", "100", "--speed", "10"), "outside lat"),
+        ]:
+            r, calls, doc = self.run_devicectl(
+                "device", "simulate", "location", "route", "-j", "{out}",
+                "--device", UDID, *args)
+            self.assertNotEqual(r.returncode, 0, (args, r.stdout))
+            self.assertIn(fragment, r.stderr, args)
+            self.assertFalse([c for c in calls if "simulate-location" in c[:2]], args)
+
+    def test_route_rejects_a_bad_mode_and_nonpositive_numbers(self):
+        for extra, fragment in [
+            (("--mode", "teleport"), "distance or interval"),
+            (("--mode", "distance", "--distance", "0", "--speed", "10"), "positive"),
+            (("--mode", "interval", "--interval", "-1", "--speed", "10"), "positive"),
+            (("--mode", "interval", "--interval", "5", "--speed", "nan"), "positive"),
+        ]:
+            r, calls, doc = self.run_devicectl(
+                "device", "simulate", "location", "route", "-j", "{out}",
+                "--device", UDID, "--waypoints", "1.0,2.0", "3.0,4.0", *extra)
+            self.assertNotEqual(r.returncode, 0, (extra, r.stdout))
+            self.assertIn(fragment, r.stderr, extra)
+
+    def test_route_needs_a_device_and_rejects_bad_route_files(self):
+        r, calls, doc = self.run_devicectl(
+            "device", "simulate", "location", "route",
+            "--waypoints", "1.0,2.0", "3.0,4.0", "--mode", "distance",
+            "--distance", "100", "--speed", "10")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--device", r.stderr)
+        r, calls, doc = self.run_devicectl(
+            "device", "simulate", "location", "route", "--device", UDID,
+            "--route-file", "/nonexistent/route.json")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot read --route-file", r.stderr)
+
+    def test_scenario_stays_unrouted(self):
+        # `route` now replays a synthesized GPX through the same DVT service (see the
+        # route tests above); `scenario` alone still has no pmd3 setter — the service's
+        # scenarios are read-only, so it keeps the honest refusal.
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "scenario", "-j", "{out}", "--device", UDID,
+            json_output=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("not routed on Linux", r.stderr)
 
 
 class DevicectlManage(Devicectl):

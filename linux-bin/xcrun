@@ -41,10 +41,11 @@ a required .png --destination, --width/--height/--scale pass through, and Apple'
 has no route and is refused), device info files (the file-service's list-directory over the
 Apple domain enum, recursing by default — each entry's fileType comes from a stat probe — with
 --no-recurse, --subdirectory and --search/-s, and the container domains demanding
---domain-identifier), and device simulate location list/coordinate/clear (the devicecontrol
-location service lists the scenarios; coordinate and clear drive the DVT simulate-location service,
-the iOS <17 channel — newer devices fail at the service; route and scenario have no equivalent and
-stay unrouted), and manage pair/unpair (the lockdown pairing service — the device asks Trust This
+--domain-identifier), and device simulate location list/coordinate/clear/route (the devicecontrol
+location service lists the scenarios; coordinate, clear and route drive the DVT simulate-location
+service, the iOS <17 channel — newer devices fail at the service; route synthesizes a timestamped
+GPX from --waypoints/--route-file and the mode/speed pacing and replays it through the service's
+GPX playback; scenario has no pmd3 setter and stays unrouted), and manage pair/unpair (the lockdown pairing service — the device asks Trust This
 Computer) and device rename (the lockdown DeviceName value), device pairings list (the
 companion-proxy paired-device registry; pair/unpair/set-active are watch↔phone operations with
 no route and stay unrouted) and device settings reset (`profile erase-device` — factory erase,
@@ -76,6 +77,7 @@ list the routed surface. And
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import datetime
 import json
+import math
 import os
 import plistlib
 import re
@@ -406,13 +408,25 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--launch-persistent-identifier": "launch_persistent_identifier",
                     "-t": "timeout", "--timeout": "timeout",
                     "-l": "log_output", "--log-output": "log_output",
-                    "--platform": "platform"}
+                    "--platform": "platform", "--route-file": "route_file",
+                    "--waypoints": "waypoints", "--distance": "distance",
+                    "--interval": "interval", "--speed": "speed"}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
+
+
+def _devicectl_latlng_pair(value: str) -> bool:
+    try:
+        lat, lng = (float(x) for x in str(value).split(",", 1))
+    except (ValueError, AttributeError):
+        return False
+    return math.isfinite(lat) and math.isfinite(lng)
 
 
 def _devicectl_valued_token_is_option(value: str) -> bool:
     """True when `value` is another devicectl flag, not a filename or number (Apple rejects both)."""
     if value == "-":
+        return False
+    if _devicectl_latlng_pair(value):
         return False
     token = value.split("=", 1)[0]
     if token.startswith("--") or token in DEVICECTL_VALUED or token in DEVICECTL_IGNORED:
@@ -433,6 +447,13 @@ def devicectl_options(tokens, passthrough):
         name, eq, val = a.partition("=")
         if (pos and passthrough) or not a.startswith("-"):
             pos.append(a)
+            if _devicectl_latlng_pair(a):
+                seq = opts.setdefault("waypoint_order", [])
+                # A positional after `--waypoints V` precedes V on Apple's route CLI.
+                if seq:
+                    seq.insert(len(seq) - 1, a)
+                else:
+                    seq.append(a)
         elif name in DEVICECTL_VALUED:
             v = val if eq else next(it, None)
             if v is None:
@@ -440,8 +461,10 @@ def devicectl_options(tokens, passthrough):
             if _devicectl_valued_token_is_option(v):
                 raise RuntimeError(f"devicectl: {name} needs a value")
             key = DEVICECTL_VALUED[name]
-            if key in ("names", "files", "columns_list"):
+            if key in ("names", "files", "columns_list", "waypoints"):
                 opts.setdefault(key, []).append(v)
+                if key == "waypoints":
+                    opts.setdefault("waypoint_order", []).append(v)
             elif key:
                 opts[key] = v
         elif name not in DEVICECTL_IGNORED:
@@ -1220,6 +1243,178 @@ def dc_simulate_location_clear(run, dev, opts, pos):
     return {}
 
 
+def _haversine_m(a, b):
+    """Meters between two (lat, lng) points on a spherical Earth."""
+    lat1, lon1, lat2, lon2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    dlat, dlon = lat2 - lat1, lon2 - lon1
+    dlon = (dlon + math.pi) % (2 * math.pi) - math.pi
+    h = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    return 6371000 * 2 * math.asin(math.sqrt(h))
+
+
+def _route_config(opts, pos):
+    """(waypoints, step_m, step_s) for `location route`. --route-file's JSON wins outright —
+    Apple's file "ignores" the other route options — else the flags: --mode picks the pacing,
+    its mode's bound (--distance/--interval) and --speed are all required because the replay
+    needs real point-to-point timing (a guessed default would mis-simulate). Positionals after
+    --waypoints are more lat,lng waypoints, as on Apple."""
+    if opts.get("route_file"):
+        path = opts["route_file"]
+        try:
+            cfg = json.loads(open(path, encoding="utf-8").read())
+        except (OSError, json.JSONDecodeError) as e:
+            raise RuntimeError(f"devicectl device simulate location route: cannot read "
+                               f"--route-file {path} ({e})")
+        if not isinstance(cfg, dict):
+            raise RuntimeError(f"devicectl device simulate location route: --route-file {path} "
+                               "is not a JSON object")
+        waypoints = []
+        for w in cfg.get("waypoints") or []:
+            if not isinstance(w, dict) or "latitude" not in w or "longitude" not in w:
+                raise RuntimeError("devicectl device simulate location route: a route-file "
+                                   "waypoint needs latitude and longitude")
+            waypoints.append((w["latitude"], w["longitude"]))
+        mode, speed = cfg.get("mode"), cfg.get("speed")
+        distance, interval = cfg.get("distance"), cfg.get("interval")
+    else:
+        raw = opts.get("waypoint_order") or (opts.get("waypoints") or []) + pos
+        waypoints = []
+        for w in raw:
+            try:
+                lat, lng = (float(x) for x in str(w).split(",", 1))
+            except (ValueError, AttributeError):
+                raise RuntimeError(f"devicectl device simulate location route: --waypoints values "
+                                   f"are lat,lng pairs, not {w}")
+            waypoints.append((lat, lng))
+        mode, speed = opts.get("mode"), opts.get("speed")
+        distance, interval = opts.get("distance"), opts.get("interval")
+    for name, v in (("speed", speed), ("distance", distance), ("interval", interval)):
+        if v is not None:
+            try:
+                f = float(v)
+                if not math.isfinite(f) or f <= 0:
+                    raise ValueError
+            except (ValueError, TypeError):
+                raise RuntimeError(f"devicectl device simulate location route: --{name} must be "
+                                   f"a positive number, not {v}")
+    if len(waypoints) < 2:
+        raise RuntimeError("devicectl device simulate location route needs at least two "
+                           "--waypoints (a single point is `location coordinate`)")
+    for lat, lng in waypoints:
+        try:
+            flat, flng = float(lat), float(lng)
+        except (ValueError, TypeError):
+            raise RuntimeError(f"devicectl device simulate location route: waypoint {lat},{lng} "
+                               "is not numeric")
+        if not (-90 <= flat <= 90) or not (-180 <= flng <= 180):
+            raise RuntimeError(f"devicectl device simulate location route: waypoint {flat},{flng} "
+                               "is outside lat [-90,90] / lng [-180,180]")
+    if mode is None:
+        raise RuntimeError("devicectl device simulate location route needs --mode "
+                           "distance|interval or --route-file")
+    if mode not in ("distance", "interval"):
+        raise RuntimeError(f"devicectl device simulate location route: --mode must be distance "
+                           f"or interval, not {mode}")
+    if speed is None:
+        raise RuntimeError("devicectl device simulate location route needs --speed <m/s> "
+                           "(the replay's pacing comes from it)")
+    if mode == "distance" and distance is None:
+        raise RuntimeError("devicectl device simulate location route: distance mode needs "
+                           "--distance <meters>")
+    if mode == "interval" and interval is None:
+        raise RuntimeError("devicectl device simulate location route: interval mode needs "
+                           "--interval <seconds>")
+    step_m = float(distance) if mode == "distance" else float(speed) * float(interval)
+    step_s = step_m / float(speed)
+    return [(float(la), float(lo)) for la, lo in waypoints], step_m, step_s, mode, float(speed)
+
+
+def _slerp_latlng(a, b, frac):
+    """Fraction `frac` along the short great-circle arc from a to b."""
+    frac = max(0.0, min(1.0, float(frac)))
+    if frac <= 0.0:
+        return a
+    if frac >= 1.0:
+        return b
+
+    def _xyz(lat, lng):
+        lat, lng = math.radians(lat), math.radians(lng)
+        c = math.cos(lat)
+        return (c * math.cos(lng), c * math.sin(lng), math.sin(lat))
+
+    def _latlng(x, y, z):
+        r = math.hypot(math.hypot(x, y), z) or 1.0
+        x, y, z = x / r, y / r, z / r
+        return (math.degrees(math.asin(max(-1.0, min(1.0, z)))),
+                math.degrees(math.atan2(y, x)))
+
+    ax, ay, az = _xyz(a[0], a[1])
+    bx, by, bz = _xyz(b[0], b[1])
+    dot = max(-1.0, min(1.0, ax * bx + ay * by + az * bz))
+    omega = math.acos(dot)
+    if omega < 1e-12:
+        return (a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac)
+    s = math.sin(omega)
+    w1 = math.sin((1.0 - frac) * omega) / s
+    w2 = math.sin(frac * omega) / s
+    return _latlng(w1 * ax + w2 * bx, w1 * ay + w2 * by, w1 * az + w2 * bz)
+
+
+def _route_points(waypoints, step_m, step_s):
+    """Dense (lat, lng, seconds-since-start) track: an update every step_m along each leg — the
+    waypoint itself lands whenever the leg's remainder is shorter — timestamped at the travel
+    time the service would take. The playback service paces on timestamps alone."""
+    out, t = [], 0.0
+    def emit(lat, lng, dt):
+        nonlocal t
+        t += dt
+        if not out or (lat, lng) != (out[-1][0], out[-1][1]):
+            out.append((lat, lng, t))
+    emit(*waypoints[0], 0.0)
+    for a, b in zip(waypoints, waypoints[1:]):
+        seg = _haversine_m(a, b)
+        if seg == 0:
+            continue
+        gone = 0.0
+        while seg - gone > step_m:
+            gone += step_m
+            at = _slerp_latlng(a, b, gone / seg)
+            emit(at[0], at[1], step_s)
+        # the waypoint itself, paid at its own travel time
+        emit(b[0], b[1], (seg - gone) / step_m * step_s)
+    return out
+
+
+def dc_simulate_location_route(run, dev, opts, pos):
+    """`device simulate location route`: movement along waypoints, replayed through the DVT
+    simulate-location service's GPX playback (the same iOS <17 channel as coordinate — newer
+    devices fail at the service, as Apple's does). The service paces between a GPX's stamped
+    trackpoints, so the mode/speed budget becomes a densified track: distance mode emits a
+    point every --distance meters (Δt = distance/speed), interval mode every --interval seconds
+    (step = speed*interval). The play call blocks for the route's duration — the last point
+    persists until `location clear`, exactly as a finished Apple route does."""
+    waypoints, step_m, step_s, mode, speed = _route_config(opts, pos)
+    points = _route_points(waypoints, step_m, step_s)
+    base = datetime.datetime(2001, 1, 1, tzinfo=datetime.timezone.utc)
+    gpx = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+           '<gpx version="1.1" creator="devicectl" xmlns="http://www.topografix.com/GPX/1/1">\n'
+           '<trk><trkseg>\n')
+    for lat, lng, secs in points:
+        stamp = (base + datetime.timedelta(seconds=secs)).isoformat(timespec="microseconds")
+        gpx += f'<trkpt lat="{lat:.6f}" lon="{lng:.6f}"><time>{stamp}</time></trkpt>\n'
+    gpx += "</trkseg></trk></gpx>\n"
+    with tempfile.NamedTemporaryFile("w", suffix=".gpx", prefix="devicectl-route-") as f:
+        f.write(gpx)
+        f.flush()
+        # play <file> <jitter-ms>: zero jitter — the timestamps already carry the pacing.
+        run("developer", "simulate-location", "play", f.name, "0", "--udid", dev)
+    km = sum(_haversine_m(a, b) for a, b in zip(waypoints, waypoints[1:])) / 1000
+    print(f"Simulated a {len(waypoints)}-waypoint route ({km:.2f} km at {speed} m/s, "
+          f"{mode} mode): {len(points)} location updates; the last point holds until cleared.")
+    return {"route": {"waypoints": len(waypoints), "updates": len(points), "mode": mode,
+                      "speed": speed, "meters": round(km * 1000, 1)}}
+
+
 def dc_manage_pair(run, dev, opts, pos):
     """`manage pair`: pair this computer with the device over lockdown — the device asks
     Trust This Computer, as Apple's pair does."""
@@ -1548,6 +1743,8 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "simulate", "location", "coordinate"): (dc_simulate_location_coordinate,
                                                                       None, False),
                    ("device", "simulate", "location", "clear"): (dc_simulate_location_clear,
+                                                                 None, False),
+                   ("device", "simulate", "location", "route"): (dc_simulate_location_route,
                                                                  None, False),
                    ("manage", "pair"): (dc_manage_pair, None, False),
                    ("manage", "unpair"): (dc_manage_unpair, None, False),
