@@ -31,7 +31,11 @@ like Apple's, refuses -j -), device info appearance and device settings appearan
 (the devicecontrol configuration service's user-interface style; every other appearance knob is
 refused), and device orientation rotate (a 90-degree left/right step through the devicecontrol
 orientation feature, whose reply carries the resulting orientation; orientation get and set have no
-service route and stay unrouted), with devicectl's -j/--json-output. And
+service route and stay unrouted), device info displays and device info authListing (the device-info
+service's answers, passed through), and device info appIcon (the icon service: --app-bundle-id plus
+a required .png --destination, --width/--height/--scale pass through, and Apple's false-by-default
+--allow-placeholder is inverted onto the service's allow-by-default via --no-placeholder; --app-path
+has no route and is refused), with devicectl's -j/--json-output. And
 `xcrun xcresulttool` is Apple's own (x86sim xcresulttool: from Xcode.xip, run in a booted phone); everything
 else goes to the fork's xcrun stand-in (flutter/shims/xcrun: SDK paths, clang, ld, lipo, ...)."""
 import json
@@ -351,20 +355,35 @@ DEVICECTL_VALUED = {"-d": "device", "--device": "device", "--environment-variabl
                     "--show-borders": "show_borders", "--liquid-glass-opacity": "liquid_glass_opacity",
                     "--color-filter": "color_filter", "--color-filter-type": "color_filter_type",
                     "--color-filter-intensity": "color_filter_intensity",
+                    "--app-bundle-id": "app_bundle_id", "--app-path": "app_path",
+                    "--allow-placeholder": "allow_placeholder",
+                    "--width": "width", "--height": "height", "--scale": "scale",
                     "--username": None, "-t": "timeout", "--timeout": "timeout", "--log-output": None}
 DEVICECTL_IGNORED = ("-q", "--quiet", "-v", "--verbose")
 
 
 def devicectl_options(tokens, passthrough):
     """(options, positionals) of a verb, devicectl's own -j/-v/-q/--timeout included; --opt=value works.
-    With passthrough (process launch) every token after the app is the app's own argument, as on macOS."""
-    opts, pos, it = {}, [], iter(tokens)
-    for a in it:
+    With passthrough (process launch) every token after the app is the app's own argument, as on macOS.
+    --allow-placeholder is Apple's optional-value flag: bare means true; only a true/false token is
+    consumed as its value."""
+    opts, pos, i = {}, [], 0
+    while i < len(tokens):
+        a = tokens[i]; i += 1
         name, eq, val = a.partition("=")
         if (pos and passthrough) or not a.startswith("-"):
             pos.append(a)
         elif name in DEVICECTL_VALUED:
-            v = val if eq else next(it, None)
+            if eq:
+                v = val
+            elif name == "--allow-placeholder":
+                v = "true"
+                if i < len(tokens) and tokens[i] in ("true", "false"):
+                    v = tokens[i]; i += 1
+            elif i < len(tokens):
+                v = tokens[i]; i += 1
+            else:
+                v = None
             key = DEVICECTL_VALUED[name]
             if key in ("names", "files"):
                 opts.setdefault(key, []).append(v)
@@ -373,6 +392,18 @@ def devicectl_options(tokens, passthrough):
         elif name not in DEVICECTL_IGNORED:
             opts[name] = True
     return opts, pos
+
+
+def dc_finite(name, value):
+    """float(value) as a finite number, or a devicectl-style error naming --name: nan, inf and
+    overflow (1e999) are not numbers an Apple option accepts."""
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        n = float("nan")
+    if n != n or n in (float("inf"), float("-inf")):
+        raise RuntimeError(f"devicectl: --{name} must be a number, not {value}")
+    return n
 
 
 def pmd3_runner(pmd):
@@ -894,6 +925,67 @@ def dc_settings_appearance(run, dev, opts, pos):
     return {"appearance": {"userInterfaceStyle": style}}
 
 
+def dc_info_displays(run, dev, opts, pos):
+    """`device info displays`: the device-info service's display inventory, passed through."""
+    state = json.loads(run("developer", "core-device", "get-display-info", "--udid", dev) or "{}")
+    print(json.dumps(state))
+    return {"displays": state}
+
+
+def dc_info_auth_listing(run, dev, opts, pos):
+    """`device info authListing`: the device-info service's hardware identifiers (ECID, chip and
+    board IDs, serial number), passed through."""
+    ids = json.loads(run("developer", "core-device", "get-auth-listing-identifiers", "--udid", dev) or "{}")
+    print(json.dumps(ids))
+    return {"authListing": ids}
+
+
+def dc_info_app_icon(run, dev, opts, pos):
+    """`device info appIcon`: an app's icon as PNG through the icon service. Apple defaults
+    --allow-placeholder to false while the service defaults to allowing one, so the option is
+    inverted to --no-placeholder unless explicitly true. --app-path has no service route."""
+    if opts.get("app_path") is not None:
+        raise RuntimeError("devicectl device info appIcon: --app-path is not supported "
+                           "(the icon service looks icons up by bundle identifier)")
+    if pos:
+        raise RuntimeError(f"devicectl device info appIcon takes no positional arguments: {pos[0]}")
+    bundle = opts.get("app_bundle_id")
+    if not bundle:
+        raise RuntimeError("devicectl device info appIcon needs --app-bundle-id <bundle id>")
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9.-]*$", bundle):
+        raise RuntimeError(f"devicectl device info appIcon: --app-bundle-id {bundle} is not a "
+                           "bundle identifier")
+    out = opts.get("destination")
+    if not out:
+        raise RuntimeError("devicectl device info appIcon needs --destination <file.png>")
+    if not out.endswith(".png"):
+        raise RuntimeError(f"devicectl device info appIcon: --destination {out} is not a .png file "
+                           "(devicectl refuses the wrong extension, it does not coerce it)")
+    where = os.path.dirname(out) or "."
+    if not os.path.isdir(where):
+        raise RuntimeError(f"devicectl device info appIcon: the directory {where} does not exist")
+    allow = opts.get("allow_placeholder")
+    if allow is not None and allow not in ("true", "false"):
+        raise RuntimeError(f"devicectl device info appIcon: --allow-placeholder must be true or false, "
+                           f"not {allow}")
+    dims = []
+    for key, default in (("width", "0"), ("height", "0"), ("scale", "1")):
+        v = opts.get(key, default)
+        n = dc_finite(key, v)
+        if key == "scale":
+            if n <= 0:
+                raise RuntimeError(f"devicectl device info appIcon: --scale must be a positive "
+                                   f"number, not {v}")
+        elif n < 0:
+            raise RuntimeError(f"devicectl device info appIcon: --{key} must be a non-negative "
+                               f"number, not {v}")
+        dims += [f"--{key}", v]
+    run("developer", "core-device", "fetch-app-icon", bundle, out, "--udid", dev, *dims,
+        *([] if allow == "true" else ["--no-placeholder"]))
+    print(f"Fetched icon for {bundle} to {out}.")
+    return {"iconPath": out}
+
+
 def dc_orientation_rotate(run, dev, opts, pos):
     """`device orientation rotate`: a 90-degree step left (CCW) or right (CW) through the
     devicecontrol orientation feature; the service's reply carries the resulting orientation."""
@@ -937,7 +1029,10 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("device", "info", "appearance"): (dc_info_appearance, None, False),
                    ("device", "settings", "appearance"): (dc_settings_appearance, None, False),
                    ("device", "orientation", "rotate"): (dc_orientation_rotate,
-                                                         "a rotation direction (left or right)", False)}
+                                                         "a rotation direction (left or right)", False),
+                   ("device", "info", "displays"): (dc_info_displays, None, False),
+                   ("device", "info", "authListing"): (dc_info_auth_listing, None, False),
+                   ("device", "info", "appIcon"): (dc_info_app_icon, None, False)}
 
 
 def devicectl_problem(verb, opts, pos, needs, pmd):
