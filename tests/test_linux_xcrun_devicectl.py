@@ -1225,7 +1225,9 @@ class DevicectlInfoServices(Devicectl):
                 "--app-bundle-id", "com.example.app", "--destination", dest)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(calls, [["developer", "core-device", "fetch-app-icon",
-                                      "com.example.app", dest, "--udid", UDID, "--no-placeholder"]])
+                                      "com.example.app", dest, "--udid", UDID,
+                                      "--width", "0", "--height", "0", "--scale", "1",
+                                      "--no-placeholder"]])
             self.assertTrue(os.path.exists(dest))
             self.assertEqual(doc["result"], {"iconPath": dest})
 
@@ -1242,6 +1244,19 @@ class DevicectlInfoServices(Devicectl):
                                       "--width", "100", "--height", "100", "--scale", "3",
                                       "--no-placeholder"]])
 
+    def test_app_icon_accepts_fractional_point_sizes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "icon.png")
+            r, calls, _ = self.run_devicectl(
+                "device", "info", "appIcon", "-j", "{out}", "--device", UDID,
+                "--app-bundle-id", "com.example.app", "--destination", dest,
+                "--width", "2.5", "--height", "0")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(calls, [["developer", "core-device", "fetch-app-icon",
+                                      "com.example.app", dest, "--udid", UDID,
+                                      "--width", "2.5", "--height", "0", "--scale", "1",
+                                      "--no-placeholder"]])
+
     def test_app_icon_allow_placeholder_true_drops_no_placeholder(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = os.path.join(tmp, "icon.png")
@@ -1251,7 +1266,8 @@ class DevicectlInfoServices(Devicectl):
                 "--allow-placeholder", "true")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(calls, [["developer", "core-device", "fetch-app-icon",
-                                      "com.example.app", dest, "--udid", UDID]])
+                                      "com.example.app", dest, "--udid", UDID,
+                                      "--width", "0", "--height", "0", "--scale", "1"]])
 
     def test_app_icon_needs_a_bundle_id_and_a_destination(self):
         r, calls, _ = self.run_devicectl(
@@ -1295,8 +1311,7 @@ class DevicectlInfoServices(Devicectl):
                     (["--width", "inf"], "--width"),
                     (["--width", "1e999"], "--width"),
                     (["--width", "-5"], "--width"),
-                    (["--width", "2.5"], "--width"),
-                    (["--height", "0"], "--height"),
+                    (["--height", "-1"], "--height"),
                     (["--scale", "0"], "--scale"),
                     (["--scale", "nan"], "--scale")):
                 r, calls, _ = self.run_devicectl(

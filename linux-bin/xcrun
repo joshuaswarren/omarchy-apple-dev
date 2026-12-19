@@ -969,14 +969,16 @@ def dc_info_app_icon(run, dev, opts, pos):
         raise RuntimeError(f"devicectl device info appIcon: --allow-placeholder must be true or false, "
                            f"not {allow}")
     dims = []
-    for key in ("width", "height", "scale"):
-        v = opts.get(key)
-        if v is None:
-            continue
+    for key, default in (("width", "0"), ("height", "0"), ("scale", "1")):
+        v = opts.get(key, default)
         n = dc_finite(key, v)
-        if n <= 0 or (key != "scale" and n != int(n)):
-            raise RuntimeError(f"devicectl device info appIcon: --{key} must be a positive "
-                               f"{'integer' if key != 'scale' else 'number'}, not {v}")
+        if key == "scale":
+            if n <= 0:
+                raise RuntimeError(f"devicectl device info appIcon: --scale must be a positive "
+                                   f"number, not {v}")
+        elif n < 0:
+            raise RuntimeError(f"devicectl device info appIcon: --{key} must be a non-negative "
+                               f"number, not {v}")
         dims += [f"--{key}", v]
     run("developer", "core-device", "fetch-app-icon", bundle, out, "--udid", dev, *dims,
         *([] if allow == "true" else ["--no-placeholder"]))
