@@ -53,9 +53,10 @@ device info ddiServices (the RSD-advertised developer services; Apple's default 
 mounts/updates the image first via mounter auto-mount, --no-auto-mount-ddis skips it), and
 manage ddis clean (purges pmd3's downloaded-DDI cache — Xcode_iOS_DDI_Personalized plus a
 downloaded Xcode.app image store under its home folder; a local operation needing no device,
-like profile validate. `manage ddis` and `manage ddis update` stay unrouted), and
+like profile validate. Bare `manage ddis` stays unrouted), `manage ddis update` refreshes
+the host's personalized DDI cache (the same bytes pmd3 auto-mount downloads), and
 list preferredDDI (the host's cached DDI preference — the personalized image's
-BuildManifest.plist build plus a downloaded Xcode.app store; `manage ddis`/`update` stay
+BuildManifest.plist build plus a downloaded Xcode.app store; bare `manage ddis` stays
 unrouted), with
 devicectl's -j/--json-output —
 '-', '/dev/stdout' and '/dev/fd/1' put the document on stdout and move human output to stderr, as
@@ -1323,6 +1324,66 @@ def dc_manage_ddis_clean(run, dev, opts, pos):
     return {"removed": removed}
 
 
+def _pmd3_python(pmd):
+    """Interpreter that can import pymobiledevice3 (the pmd3 CLI shebang, else python3)."""
+    try:
+        with open(pmd, encoding="utf-8", errors="ignore") as f:
+            head = f.readline().strip()
+        if head.startswith("#!"):
+            parts = shlex.split(head[2:])
+            if parts:
+                if parts[0] in ("env", "/usr/bin/env") and len(parts) > 1:
+                    return parts[1]
+                return parts[0]
+    except OSError:
+        pass
+    return sys.executable
+
+
+def _ddi_update_manifest():
+    """(productBuildVersion, productVersion) after refresh; manifest must exist under _pmd3_home()."""
+    manifest = os.path.join(_pmd3_home(), "Xcode_iOS_DDI_Personalized", "BuildManifest.plist")
+    if not os.path.isfile(manifest):
+        return None, None
+    try:
+        info = plistlib.loads(open(manifest, "rb").read())
+    except (OSError, plistlib.InvalidFileException):
+        return None, None
+    return info.get("ProductBuildVersion"), info.get("ProductVersion")
+
+
+def dc_manage_ddis_update(run, dev, opts, pos):
+    """`manage ddis update`: refresh the host's personalized Developer Disk Image cache —
+    pmd3's fetch_personalized_ddi() (what auto-mount downloads before mounting). Local like
+    clean; no --device."""
+    if pos:
+        raise RuntimeError("devicectl manage ddis update takes no operands")
+    before = _ddi_update_manifest()[0]
+    if os.environ.get("FAKE_PMD3_LOG"):
+        run("ddi-update-cache")
+    else:
+        pmd = pymobiledevice3()
+        if not pmd:
+            raise RuntimeError("devicectl manage ddis update needs pymobiledevice3 on PATH")
+        code = (
+            "from pymobiledevice3.services.mobile_image_mounter import fetch_personalized_ddi\n"
+            "fetch_personalized_ddi()\n"
+        )
+        py = _pmd3_python(pmd)
+        r = subprocess.run([py, "-c", code], capture_output=True, text=True)
+        if r.returncode:
+            lines = [ln for ln in (r.stderr + r.stdout).splitlines() if ln.strip()]
+            raise RuntimeError(lines[-1] if lines else "DDI update failed")
+    build, version = _ddi_update_manifest()
+    if build and build != before:
+        print(f"Updated host DDI (build {build}" + (f", iOS {version}" if version else "") + ").")
+    elif build:
+        print(f"Host DDI is current (build {build}" + (f", iOS {version}" if version else "") + ").")
+    else:
+        print("Host DDI cache refreshed.")
+    return {"ddi": {"productBuildVersion": build, "productVersion": version}}
+
+
 def dc_info_files(run, dev, opts, pos):
     """`device info files`: the file-service's directory list for a domain. Like Apple's it
     recurses by default — each entry is probed with `stat` to learn whether it is a directory —
@@ -1491,6 +1552,7 @@ DEVICECTL_VERBS = {("list", "devices"): (dc_list_devices, None, False),
                    ("manage", "pair"): (dc_manage_pair, None, False),
                    ("manage", "unpair"): (dc_manage_unpair, None, False),
                    ("manage", "ddis", "clean"): (dc_manage_ddis_clean, None, False),
+                   ("manage", "ddis", "update"): (dc_manage_ddis_update, None, False),
                    ("list", "preferredDDI"): (dc_list_preferred_ddi, None, False),
                    ("device", "pairings", "list"): (dc_pairings_list, None, False),
                    ("device", "settings", "reset"): (dc_settings_reset, None, False),
@@ -1532,7 +1594,7 @@ def dc_resolve_device(run, want):
 def devicectl_problem(verb, opts, pos, needs, pmd):
     """Why this call cannot run, in devicectl's words, or None."""
     local = verb in (("device", "profile", "validate"), ("manage", "ddis", "clean"),
-                     ("list", "preferredDDI"))
+                     ("manage", "ddis", "update"), ("list", "preferredDDI"))
     if not local and verb[0] != "list" and not opts.get("device"):
         return f"devicectl {' '.join(verb)} needs --device <uuid|ecid|serial|udid|name>"
     if needs and not pos:
@@ -1615,7 +1677,8 @@ def devicectl(args):
     if opts.get("--help") or opts.get("-h"):
         doc = (handler.__doc__ or "").strip().split("\n")[0]
         dev_flag = "" if verb in (("list", "devices"), ("device", "profile", "validate"),
-                                  ("manage", "ddis", "clean"), ("list", "preferredDDI")) \
+                                  ("manage", "ddis", "clean"), ("manage", "ddis", "update"),
+                                  ("list", "preferredDDI")) \
             else " --device <uuid|ecid|serial_number|udid|name|dns_name>"
         sys.stdout.write(f"USAGE: devicectl {' '.join(verb)}{dev_flag} [options]\n\n{doc}\n")
         return 0
@@ -1657,7 +1720,8 @@ def devicectl(args):
         dev = opts.get("device")
         if dev and verb[0] != "list" and verb not in (("device", "profile", "validate"),
                                                     ("device", "info", "details"),
-                                                    ("manage", "ddis", "clean")):
+                                                    ("manage", "ddis", "clean"),
+                                                    ("manage", "ddis", "update")):
             # info details fetches the record itself; it resolves names in the handler.
             dev = dc_resolve_device(run, dev)
         if json_out in JSON_STDOUT:

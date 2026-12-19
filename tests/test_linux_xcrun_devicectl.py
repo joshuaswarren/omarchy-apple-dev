@@ -164,6 +164,19 @@ elif a[:2] == ["profile", "erase-device"]:
     print("erase requested")
 elif a[:2] == ["mounter", "auto-mount"]:
     print("DeveloperDiskImage already mounted")
+elif a == ["ddi-update-cache"]:
+    import plistlib
+    home = os.path.expanduser("~")
+    legacy = os.path.join(home, ".pymobiledevice3")
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = xdg if xdg and os.path.isabs(xdg) else os.path.join(home, ".local/share")
+    pmd_home = legacy if os.path.isdir(legacy) else os.path.join(base, "pymobiledevice3")
+    ddi = os.path.join(pmd_home, "Xcode_iOS_DDI_Personalized")
+    os.makedirs(ddi, exist_ok=True)
+    with open(os.path.join(ddi, "BuildManifest.plist"), "wb") as f:
+        plistlib.dump({"ProductBuildVersion": os.environ.get("FAKE_DDI_BUILD", "23A999"),
+                       "ProductVersion": os.environ.get("FAKE_DDI_IOS", "27.2")}, f)
+    print("ddi cache updated")
 elif a[:2] == ["remote", "rsd-info"]:
     print(json.dumps({"Properties": {"UniqueDeviceID": "dev-udid", "ProductType": "iPhone15,2"},
                       "Services": {"com.apple.dt.deviceinfo": {"Port": 62078},
@@ -2067,8 +2080,8 @@ class DevicectlGlobalSurface(Devicectl):
 
 
 class DevicectlManageDdis(Devicectl):
-    """`manage ddis clean` is local: it purges pmd3's downloaded-DDI cache and needs no
-    service and no --device. `manage ddis` and `manage ddis update` stay unrouted."""
+    """`manage ddis clean` / `update` are local host operations (no --device). Bare `manage ddis`
+    stays unrouted."""
 
     def _run(self, tmp, *args):
         env = {k: v for k, v in os.environ.items() if k != "XDG_DATA_HOME"}
@@ -2136,11 +2149,48 @@ class DevicectlManageDdis(Devicectl):
             self.assertFalse(legacy.exists())   # legacy dir is the cache pmd3 uses
             self.assertTrue(xdg_ddi.exists())   # XDG copy untouched: pmd3 would not see it
 
-    def test_manage_ddis_update_stays_unrouted(self):
-        r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis", "update"],
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("not routed", r.stderr)
+    def test_update_refreshes_the_personalized_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {k: v for k, v in os.environ.items() if k != "XDG_DATA_HOME"}
+            env["HOME"] = tmp
+            pmd3 = Path(tmp) / "pymobiledevice3"
+            pmd3.write_text(FAKE)
+            pmd3.chmod(0o755)
+            env["PYMOBILEDEVICE3"] = str(pmd3)
+            env["FAKE_PMD3_LOG"] = str(Path(tmp) / "log")
+            env["FAKE_DDI_BUILD"] = "23B100"
+            env["FAKE_DDI_IOS"] = "27.3"
+            r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis", "update",
+                                "--json-output", str(Path(tmp) / "out.json")],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads((Path(tmp) / "out.json").read_text())
+            self.assertEqual(doc["result"]["ddi"]["productBuildVersion"], "23B100")
+            manifest = (Path(tmp) / ".local/share/pymobiledevice3"
+                        / "Xcode_iOS_DDI_Personalized/BuildManifest.plist")
+            self.assertTrue(manifest.is_file())
+
+    def test_update_rejects_operands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pmd3 = Path(tmp) / "pymobiledevice3"
+            pmd3.write_text(FAKE)
+            pmd3.chmod(0o755)
+            env = {**os.environ, "HOME": tmp, "PYMOBILEDEVICE3": str(pmd3),
+                   "FAKE_PMD3_LOG": str(Path(tmp) / "log")}
+            r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis", "update", "iOS"],
+                               capture_output=True, text=True, env=env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("takes no operands", r.stderr)
+
+    def test_pmd3_python_reads_env_shebang(self):
+        """Real pmd3 launchers use #!/usr/bin/env python3; DDI update must not run /usr/bin/env -c."""
+        from importlib.machinery import SourceFileLoader
+
+        mod = SourceFileLoader("xcrun_linux", str(XCRUN)).load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            pmd3 = Path(tmp) / "pymobiledevice3"
+            pmd3.write_text("#!/usr/bin/env python3\n")
+            self.assertEqual(mod._pmd3_python(str(pmd3)), "python3")
 
     def test_manage_ddis_bare_stays_unrouted(self):
         r = subprocess.run([str(XCRUN), "devicectl", "manage", "ddis"],
