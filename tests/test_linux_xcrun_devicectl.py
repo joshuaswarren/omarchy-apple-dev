@@ -124,6 +124,8 @@ elif a[:2] == ["developer", "simulate-location"]:
     print(f"location {a[2]}")
 elif a[:2] in (["lockdown", "pair"], ["lockdown", "unpair"]):
     print(f"{a[1]}ed")
+elif a[:2] == ["lockdown", "device-name"]:
+    print(f"name is now {a[2]}")
 elif a[:2] == ["springboard", "orientation"]:
     print("1")
 elif a[:3] == ["developer", "core-device", "list-directory"]:
@@ -1407,6 +1409,23 @@ class DevicectlManage(Devicectl):
             self.assertNotEqual(r.returncode, 0, verb)
             self.assertEqual(calls, [], verb)
             self.assertIn("--device", r.stderr)
+
+
+class DevicectlRename(Devicectl):
+    def test_rename_sets_the_device_name(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "rename", "--device", UDID, "--name", "Lab Phone", json_output=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [["lockdown", "device-name", "Lab Phone", "--udid", UDID]])
+        self.assertIn("Renamed to Lab Phone", r.stdout)
+
+    def test_needs_one_name(self):
+        for argv in ([], ["--name", "A", "--name", "B"]):
+            r, calls, _ = self.run_devicectl(
+                "device", "rename", "--device", UDID, *argv, json_output=False)
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertEqual(calls, [], argv)
+            self.assertIn("--name", r.stderr, argv)
 
 
 class DevicectlInfoFiles(Devicectl):
