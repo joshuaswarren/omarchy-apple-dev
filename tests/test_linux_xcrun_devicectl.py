@@ -1411,6 +1411,14 @@ class DevicectlSimulateLocation(Devicectl):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls, [["developer", "simulate-location", "clear", "--udid", UDID]])
 
+    def test_clear_refuses_an_extra_operand_before_dispatch(self):
+        r, calls, _ = self.run_devicectl(
+            "device", "simulate", "location", "clear", "-j", "{out}", "--device", UDID,
+            "extra")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("no positional", r.stderr)
+
     def test_route_and_scenario_stay_unrouted(self):
         for sub in ("route", "scenario"):
             r, calls, _ = self.run_devicectl(

@@ -1021,6 +1021,9 @@ def dc_simulate_location_coordinate(run, dev, opts, pos):
 def dc_simulate_location_clear(run, dev, opts, pos):
     """`device simulate location clear`: stop simulation and resume real GPS through the same
     DVT service as coordinate."""
+    if pos:
+        raise RuntimeError("devicectl device simulate location clear takes no positional "
+                           f"arguments: {pos[0]}")
     run("developer", "simulate-location", "clear", "--udid", dev)
     print("Cleared the simulated location.")
     return {}
