@@ -223,9 +223,11 @@ class Devicectl(unittest.TestCase):
             args = [a.replace("{out}", str(out)) for a in args]
             argv = [str(XCRUN), "devicectl", *args[:n], *(["--json-output", str(out)] if json_output else []),
                     *args[n:]]
-            r = subprocess.run(argv, capture_output=True, text=True, env=env, input=stdin_text)
+            r = subprocess.run(argv, capture_output=True, text=True, env=env, input=stdin_text,
+                               cwd=tmp)
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             doc = json.loads(out.read_text()) if out.exists() else None
+            self.last_tmp_files = {p.name for p in Path(tmp).iterdir()}
             return r, calls, doc
 
     def test_list_devices_reads_usbmux_and_writes_devicectl_json(self):
@@ -1171,6 +1173,8 @@ class DevicectlPasteboard(Devicectl):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("json", r.stderr)
+        # #266: a refused `-` must not leave a file literally named '-' behind
+        self.assertNotIn("-", self.last_tmp_files)
 
     def test_paste_refuses_a_non_text_type_and_an_item_index(self):
         for extra in (["--type", "public.png"], ["--item", "2"]):
