@@ -2221,9 +2221,30 @@ class DevicectlManageDdis(Devicectl):
                                capture_output=True, text=True, env=env)
             self.assertEqual(r.returncode, 0, r.stderr)
             doc = json.loads(out.read_text())
-            d = doc["result"]["ddis"][0]
-            self.assertEqual(d["type"], "personalized")
-            self.assertEqual(d["productBuildVersion"], "23A999")
+            platforms = doc["result"]["platforms"]
+            # Apple's shape: every platform key present, only iOS populated on Linux.
+            self.assertEqual(sorted(platforms), ["iOS", "macOS", "tvOS", "watchOS", "xrOS"])
+            self.assertIn("hostCoreDeviceVersion", doc["result"])
+            self.assertEqual(len(platforms["iOS"]), 1)
+            entry = platforms["iOS"][0]
+            meta = entry["ddiMetadata"]
+            self.assertEqual(meta["platform"], "iOS")
+            self.assertEqual(meta["variant"], "personalized")
+            self.assertTrue(entry["hostDDI"].startswith("file://"))
+            self.assertTrue(entry["hostDDI"].endswith("Xcode_iOS_DDI_Personalized"))
+            # Fields only a real CoreDevice can answer emit null, not a plausible
+            # value — developmentRevision included (#270 review).
+            for key in ("buildUpdate", "contentIsCompatible",
+                        "coreDeviceVersionChecksIncludeDevelopmentRevision",
+                        "developmentRevision", "enforcingCoreDeviceVersionChecks",
+                        "isUsable"):
+                self.assertIsNone(meta[key], key)
+            # Human output prints the plain cache path, not the file:// URL.
+            self.assertIn(str(ddi), r.stdout)
+            self.assertNotIn("file://", r.stdout)
+            versions = {p["name"]: p["version"] for p in meta["projectMetadata"]}
+            self.assertEqual(versions["ProductBuildVersion"], "23A999")
+            self.assertEqual(versions["ProductVersion"], "27.2")
             self.assertIn("23A999", r.stdout)
 
     def test_preferred_ddi_with_empty_cache_is_honest(self):
@@ -2231,6 +2252,48 @@ class DevicectlManageDdis(Devicectl):
             r = self._run(Path(tmp), "list", "preferredDDI")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("No downloaded DDI is cached", r.stdout)
+
+    def test_preferred_ddi_accepts_apples_xros_and_macos_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for platform in ("xrOS", "macOS"):
+                r = self._run(Path(tmp), "list", "preferredDDI",
+                              "--platform", platform)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("No downloaded DDI is cached", r.stdout)
+
+    def test_preferred_ddi_empty_cache_emits_all_platform_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.json"
+            env = {**os.environ, "HOME": str(tmp)}
+            env.pop("XDG_DATA_HOME", None)
+            env.pop("PYMOBILEDEVICE3", None)
+            r = subprocess.run([str(XCRUN), "devicectl", "list", "preferredDDI",
+                                "--json-output", str(out)],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            doc = json.loads(out.read_text())
+            self.assertEqual(sorted(doc["result"]["platforms"]),
+                             ["iOS", "macOS", "tvOS", "watchOS", "xrOS"])
+            self.assertFalse(any(doc["result"]["platforms"].values()))
+
+    def test_preferred_ddi_percent_encodes_a_space_in_the_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home dir"
+            ddi = home / ".local/share/pymobiledevice3/Xcode_iOS_DDI_Personalized"
+            ddi.mkdir(parents=True)
+            with open(ddi / "BuildManifest.plist", "wb") as f:
+                plistlib.dump({"ProductBuildVersion": "23A999"}, f)
+            out = home / "out.json"
+            env = {**os.environ, "HOME": str(home)}
+            env.pop("XDG_DATA_HOME", None)
+            env.pop("PYMOBILEDEVICE3", None)
+            r = subprocess.run([str(XCRUN), "devicectl", "list", "preferredDDI",
+                                "--json-output", str(out)],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            entry = json.loads(out.read_text())["result"]["platforms"]["iOS"][0]
+            self.assertIn("%20", entry["hostDDI"])
+            self.assertNotIn(" ", entry["hostDDI"])
 
     def test_preferred_ddi_watchos_does_not_report_the_ios_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2249,7 +2312,9 @@ class DevicectlManageDdis(Devicectl):
                                capture_output=True, text=True, env=env)
             self.assertEqual(r.returncode, 0, r.stderr)
             doc = json.loads(out.read_text())
-            self.assertEqual(doc["result"]["ddis"], [])
+            # --platform filters which list is populated; all Apple keys stay present.
+            self.assertEqual(doc["result"]["platforms"]["watchOS"], [])
+            self.assertEqual(doc["result"]["platforms"]["iOS"], [])
             self.assertIn("No downloaded DDI is cached", r.stdout)
             self.assertNotIn("23A999", r.stdout)
 
