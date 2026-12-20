@@ -56,7 +56,8 @@ downloaded Xcode.app image store under its home folder; a local operation needin
 like profile validate. Bare `manage ddis` stays unrouted), `manage ddis update` refreshes
 the host's personalized DDI cache (the same bytes pmd3 auto-mount downloads), and
 list preferredDDI (the host's cached DDI preference — the personalized image's
-BuildManifest.plist build plus a downloaded Xcode.app store; bare `manage ddis` stays
+BuildManifest.plist build plus a downloaded Xcode.app store, in Apple's
+result.hostCoreDeviceVersion/result.platforms JSON shape; bare `manage ddis` stays
 unrouted), with
 devicectl's -j/--json-output —
 '-', '/dev/stdout' and '/dev/fd/1' put the document on stdout and move human output to stderr, as
@@ -1257,10 +1258,35 @@ def _pmd3_home():
     return os.path.join(base, "pymobiledevice3")
 
 
+DDI_PLATFORMS = ("iOS", "macOS", "tvOS", "watchOS", "xrOS")
+
+
+def _ddi_metadata(platform, variant, project_metadata):
+    """One `ddiMetadata` record in Apple's `list preferredDDI` shape. Fields only
+    Apple's CoreDevice can answer — host compatibility checks and the build train —
+    stay null on Linux rather than guessed; the cache path and the BuildManifest
+    versions are what we actually know."""
+    return {
+        "platform": platform,
+        "variant": variant,
+        "projectMetadata": project_metadata,
+        "buildUpdate": None,
+        "contentIsCompatible": None,
+        "coreDeviceVersionChecksIncludeDevelopmentRevision": None,
+        "developmentRevision": 0,
+        "enforcingCoreDeviceVersionChecks": None,
+        "isUsable": None,
+    }
+
+
 def dc_list_preferred_ddi(run, dev, opts, pos):
     """`list preferredDDI`: the DDI the host prefers — pmd3's cached personalized image
     (BuildManifest.plist ProductBuildVersion/ProductVersion) plus a downloaded classic
-    Xcode.app image store under its home folder. Reads the cache only; no device needed."""
+    Xcode.app image store under its home folder. Reads the cache only; no device needed.
+    --json-output carries Apple's shape: result.hostCoreDeviceVersion plus
+    result.platforms keyed iOS/macOS/tvOS/watchOS/xrOS, each a list of
+    {hostDDI, ddiMetadata} — scripts written against Apple's output find the same
+    keys here (omarchy-apple-dev#265)."""
     platform = opts.get("platform")
     if pos:
         if platform:
@@ -1269,37 +1295,44 @@ def dc_list_preferred_ddi(run, dev, opts, pos):
         if len(pos) > 1:
             raise RuntimeError("devicectl list preferredDDI takes at most one platform operand")
         platform = pos[0]
-    platform = platform or "iOS"
+    if platform == "visionOS":
+        platform = "xrOS"  # Apple's key for the visionOS platform
+    if platform and platform not in DDI_PLATFORMS:
+        raise RuntimeError(f"devicectl list preferredDDI: unknown platform {platform}")
     home = _pmd3_home()
     ddis = []
-    if platform != "iOS":
-        # The Linux cache layout only mirrors Apple's iOS DDI store today; never answer a
-        # watchOS/tvOS query with an iOS image — that lied on cross-platform hosts.
-        if platform not in ("watchOS", "tvOS", "visionOS"):
-            raise RuntimeError(f"devicectl list preferredDDI: unknown platform {platform}")
-        print("No downloaded DDI is cached; mounter auto-mount fetches one on first use.")
-        return {"ddis": []}
     manifest = os.path.join(home, "Xcode_iOS_DDI_Personalized", "BuildManifest.plist")
     if os.path.exists(manifest):
         try:
             info = plistlib.loads(open(manifest, "rb").read())
         except (plistlib.InvalidFileException, OSError):
             info = {}
-        ddis.append({"path": os.path.dirname(manifest), "type": "personalized",
-                     "productBuildVersion": info.get("ProductBuildVersion"),
-                     "productVersion": info.get("ProductVersion")})
+        project_metadata = [
+            {"name": k, "version": str(info[k])}
+            for k in ("ProductBuildVersion", "ProductVersion") if info.get(k)]
+        ddis.append({"hostDDI": "file://" + os.path.dirname(manifest),
+                     "ddiMetadata": _ddi_metadata("iOS", "personalized", project_metadata)})
     xcode_store = os.path.join(home, "Xcode.app")
     if os.path.isdir(xcode_store):
-        ddis.append({"path": xcode_store, "type": "classic",
-                     "productBuildVersion": None, "productVersion": None})
-    if ddis:
-        for d in ddis:
-            print(f"{d['type']}: {d['path']}"
-                  + (f" (build {d['productBuildVersion']}, iOS {d['productVersion']})"
-                     if d["productBuildVersion"] else ""))
-    else:
+        ddis.append({"hostDDI": "file://" + xcode_store,
+                     "ddiMetadata": _ddi_metadata("iOS", "external", [])})
+    platforms = {name: [] for name in DDI_PLATFORMS}
+    if platform in (None, "iOS"):
+        platforms["iOS"] = ddis
+    if platform and platform != "iOS" or not ddis:
+        # The Linux cache layout only mirrors Apple's iOS DDI store today; never
+        # answer another platform's query with an iOS image — that lied on
+        # cross-platform hosts.
         print("No downloaded DDI is cached; mounter auto-mount fetches one on first use.")
-    return {"ddis": ddis}
+    else:
+        for d in ddis:
+            meta = d["ddiMetadata"]
+            versions = {p["name"]: p["version"] for p in meta["projectMetadata"]}
+            print(f"{meta['variant']}: {d['hostDDI']}"
+                  + (f" (build {versions['ProductBuildVersion']},"
+                     f" iOS {versions.get('ProductVersion')})"
+                     if versions.get("ProductBuildVersion") else ""))
+    return {"hostCoreDeviceVersion": "", "platforms": platforms}
 
 
 def dc_manage_ddis_clean(run, dev, opts, pos):
