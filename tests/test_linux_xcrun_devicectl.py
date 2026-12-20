@@ -2232,6 +2232,16 @@ class DevicectlManageDdis(Devicectl):
             self.assertEqual(meta["variant"], "personalized")
             self.assertTrue(entry["hostDDI"].startswith("file://"))
             self.assertTrue(entry["hostDDI"].endswith("Xcode_iOS_DDI_Personalized"))
+            # Fields only a real CoreDevice can answer emit null, not a plausible
+            # value — developmentRevision included (#270 review).
+            for key in ("buildUpdate", "contentIsCompatible",
+                        "coreDeviceVersionChecksIncludeDevelopmentRevision",
+                        "developmentRevision", "enforcingCoreDeviceVersionChecks",
+                        "isUsable"):
+                self.assertIsNone(meta[key], key)
+            # Human output prints the plain cache path, not the file:// URL.
+            self.assertIn(str(ddi), r.stdout)
+            self.assertNotIn("file://", r.stdout)
             versions = {p["name"]: p["version"] for p in meta["projectMetadata"]}
             self.assertEqual(versions["ProductBuildVersion"], "23A999")
             self.assertEqual(versions["ProductVersion"], "27.2")
@@ -2265,6 +2275,25 @@ class DevicectlManageDdis(Devicectl):
             self.assertEqual(sorted(doc["result"]["platforms"]),
                              ["iOS", "macOS", "tvOS", "watchOS", "xrOS"])
             self.assertFalse(any(doc["result"]["platforms"].values()))
+
+    def test_preferred_ddi_percent_encodes_a_space_in_the_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home dir"
+            ddi = home / ".local/share/pymobiledevice3/Xcode_iOS_DDI_Personalized"
+            ddi.mkdir(parents=True)
+            with open(ddi / "BuildManifest.plist", "wb") as f:
+                plistlib.dump({"ProductBuildVersion": "23A999"}, f)
+            out = home / "out.json"
+            env = {**os.environ, "HOME": str(home)}
+            env.pop("XDG_DATA_HOME", None)
+            env.pop("PYMOBILEDEVICE3", None)
+            r = subprocess.run([str(XCRUN), "devicectl", "list", "preferredDDI",
+                                "--json-output", str(out)],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            entry = json.loads(out.read_text())["result"]["platforms"]["iOS"][0]
+            self.assertIn("%20", entry["hostDDI"])
+            self.assertNotIn(" ", entry["hostDDI"])
 
     def test_preferred_ddi_watchos_does_not_report_the_ios_cache(self):
         with tempfile.TemporaryDirectory() as tmp:

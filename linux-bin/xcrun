@@ -86,6 +86,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import xml.parsers.expat
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -1273,10 +1274,16 @@ def _ddi_metadata(platform, variant, project_metadata):
         "buildUpdate": None,
         "contentIsCompatible": None,
         "coreDeviceVersionChecksIncludeDevelopmentRevision": None,
-        "developmentRevision": 0,
+        "developmentRevision": None,
         "enforcingCoreDeviceVersionChecks": None,
         "isUsable": None,
     }
+
+
+def _file_url(path):
+    """file:// URL for an absolute cache path — percent-encoded so a path with
+    spaces or non-ASCII still parses the way Apple's parser expects."""
+    return "file://" + urllib.parse.quote(path)
 
 
 def dc_list_preferred_ddi(run, dev, opts, pos):
@@ -1310,25 +1317,27 @@ def dc_list_preferred_ddi(run, dev, opts, pos):
         project_metadata = [
             {"name": k, "version": str(info[k])}
             for k in ("ProductBuildVersion", "ProductVersion") if info.get(k)]
-        ddis.append({"hostDDI": "file://" + os.path.dirname(manifest),
-                     "ddiMetadata": _ddi_metadata("iOS", "personalized", project_metadata)})
+        ddis.append((os.path.dirname(manifest),
+                     {"hostDDI": _file_url(os.path.dirname(manifest)),
+                      "ddiMetadata": _ddi_metadata("iOS", "personalized", project_metadata)}))
     xcode_store = os.path.join(home, "Xcode.app")
     if os.path.isdir(xcode_store):
-        ddis.append({"hostDDI": "file://" + xcode_store,
-                     "ddiMetadata": _ddi_metadata("iOS", "external", [])})
+        ddis.append((xcode_store,
+                     {"hostDDI": _file_url(xcode_store),
+                      "ddiMetadata": _ddi_metadata("iOS", "external", [])}))
     platforms = {name: [] for name in DDI_PLATFORMS}
     if platform in (None, "iOS"):
-        platforms["iOS"] = ddis
+        platforms["iOS"] = [record for _, record in ddis]
     if platform and platform != "iOS" or not ddis:
         # The Linux cache layout only mirrors Apple's iOS DDI store today; never
         # answer another platform's query with an iOS image — that lied on
         # cross-platform hosts.
         print("No downloaded DDI is cached; mounter auto-mount fetches one on first use.")
     else:
-        for d in ddis:
+        for path, d in ddis:
             meta = d["ddiMetadata"]
             versions = {p["name"]: p["version"] for p in meta["projectMetadata"]}
-            print(f"{meta['variant']}: {d['hostDDI']}"
+            print(f"{meta['variant']}: {path}"
                   + (f" (build {versions['ProductBuildVersion']},"
                      f" iOS {versions.get('ProductVersion')})"
                      if versions.get("ProductBuildVersion") else ""))
