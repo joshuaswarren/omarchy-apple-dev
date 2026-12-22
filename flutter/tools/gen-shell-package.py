@@ -155,8 +155,13 @@ if pod_plugins:
     reg_flags = ["-I", os.path.join(pods_dir, "Pods/Headers/Public"), "-fmodules"]
     for p in pod_plugins:
         reg_flags += ["-I", os.path.join(pods_dir, "Pods/Headers/Public", p["name"]),
-                      "-I", os.path.join(products_dir, p["name"], "Swift Compatibility Header"),
-                      "-fmodule-map-file=" + os.path.join(products_dir, p["name"], p["name"] + ".modulemap")]
+                      "-I", os.path.join(products_dir, p["name"], "Swift Compatibility Header")]
+        # Only a pod with Swift sources gets a generated <name>.modulemap in the
+        # products directory. An Objective-C-only pod (flutter_local_notifications
+        # 18 and earlier) has none, and clang treats a missing -fmodule-map-file
+        # as a fatal error.
+        if any(f.endswith(".swift") for _, _, files in os.walk(p["path"]) for f in files):
+            reg_flags.append("-fmodule-map-file=" + os.path.join(products_dir, p["name"], p["name"] + ".modulemap"))
 reg_settings = f"""
       cSettings: [.unsafeFlags({json.dumps(reg_flags)})],""" if reg_flags else ""
 
