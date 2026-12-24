@@ -1318,7 +1318,7 @@ def _view_constraints_and_guides(b, el, o, where, id_map, guides, keys):
     return guide_kinds
 
 
-def _stack_view_extras(b, el, o, where, subs):
+def _stack_view_extras(b, el, o, where, subs, id_map):
     # probe AccountsAddLocal [55]/[57] (empty stacks), ShareViewController
     # [11] (arranged subviews + NSStackViewBeginningContainer)
     align = el.get("alignment")
@@ -1493,7 +1493,7 @@ def _view(b, el, where, superview=None, id_map=None, guides=None, parent=None,
         o.add("NSDoNotTranslateAutoresizingMask", *b.boolean(False))
     _view_constraints_and_guides(b, el, o, where, id_map, guides, keys)
     if el.tag == "stackView":
-        _stack_view_extras(b, el, o, where, subs)
+        _stack_view_extras(b, el, o, where, subs, id_map)
     if el.tag == "gridView":
         _grid_view_extras(b, el, o, where, id_map)
     return o, keys
@@ -2959,7 +2959,7 @@ def _scroll_doc_view(b, el, cv_el, cv, where, id_map, carr):
     return doc, doc_el, is_table
 
 
-def _scroll_header_clip(b, o, arr, hv_el):
+def _scroll_header_clip(b, o, arr, hv_el, id_map, doc):
     """The header clip view wrapping a table's headerView; joins the scroll
     view's subviews (probe CurrentActivity [19])."""
     hr = hv_el.find("rect[@key='frame']")
@@ -3151,7 +3151,7 @@ def _scroll_view(b, el, where, superview, id_map, parent=None):
     arr.add("UINibEncoderEmptyKey", *b.ref(cv))
     hv_el0 = _scroll_clip_keys(b, cv_el, cv, doc, doc_el, is_table, o)
     hv_el = doc_el.find("tableHeaderView[@key='headerView']") if is_table else None
-    hclip = _scroll_header_clip(b, o, arr, hv_el) if hv_el is not None else None
+    hclip = _scroll_header_clip(b, o, arr, hv_el, id_map, doc) if hv_el is not None else None
     _scroll_clip_bg(b, cv_el, cv, is_table, where)
     h_el, v_el, hs, vs = _scroll_scrollers(b, el, o, arr, where)
     _scroll_frame_keys(b, el, o, where, superview, cv)
