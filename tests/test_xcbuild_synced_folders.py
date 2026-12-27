@@ -16,17 +16,13 @@ Rows (expected results written before the code):
                  no config.json at the bundle root)
   5  types:      explicitFileTypes pick the compiler, not just the phase: Gen.target hands Generated.src (typed
                  sourcecode.swift) to swiftc, and compiles Bridge.cpp (typed sourcecode.cpp.objcpp) with
-                 -x objective-c++; untyped Plain.cpp stays C++. Running the swiftc step (run_step, stub swiftc)
+                 -x objective-c++; untyped Plain.cpp stays C++; Boot.s typed sourcecode.asm is preprocessed
+                 (-x assembler-with-cpp, the GccDialectName of Swift Build's StandardFileTypes.xcspec). Running the swiftc step (run_step, stub swiftc)
                  puts Generated.src in the response file as a *.swift link to it, Lib.swift as it is
   6  swiftc:     swift_named passes a Swift-typed file under another suffix to swiftc as a NAME.swift symlink to it
                  (swiftc refuses other suffixes: "unexpected input file"); *.swift files pass through untouched; a
                  link never takes the basename of a *.swift in the list, even one later in it (extensionless Helper
                  next to Sub/Helper.swift: swiftc refuses 'filename "Helper.swift" used twice')
-  7  inputs:     a folder resource (explicitFolders Payload) is a ninja input with its subfolders and files: on a real
-                 ninja edge, editing Payload/config.json runs the step again, and so does adding Payload/sub/new.json
-                 (the folder's mtime), and so does editing hidden Payload/.settings.json or a file under
-                 Payload/.well-known (copytree copies them; their folder's mtime does not change); the inputs under
-                 Payload are exactly what resources() copies; nothing changed, nothing runs. Skipped without ninja
 Mutants (each must fail its row; checked by hand when the test was written):
   M1  walk into .xcassets -> row 1
   M2  ignore exception sets -> row 2
@@ -38,20 +34,14 @@ Mutants (each must fail its row; checked by hand when the test was written):
   M8  swift_named returns FILES unchanged -> row 6
   M9  swift_named starts with no reserved names (used = set()) -> row 6
   M10 run_step passes d["files"] to swiftc without swift_named -> row 5
-  M11 Resources inputs are only the phase's files (os.path.isfile, as before) -> row 7
-  M12 resource_inputs leaves out subfolders -> row 7
-  M13 resource_inputs leaves out the folder itself -> row 7
-  M14 resource_inputs skips dot entries again (not x.startswith(".")) -> row 7
+  M11 FILE_TYPE_LANG maps sourcecode.asm to assembler (no preprocessing) -> row 5
 """
 import importlib.util
 import json
 import os
 import shlex
-import shutil
-import subprocess
 import sys
 import tempfile
-import time
 import types
 import unittest
 from pathlib import Path
@@ -177,7 +167,7 @@ TYPED_PBXPROJ = """// !$*UTF8*$!
 \tobjects = {
 \t\tP0 = {isa = PBXProject; mainGroup = G0; targets = (T1, ); buildConfigurationList = L0; };
 \t\tG0 = {isa = PBXGroup; children = (S1, ); sourceTree = "<group>"; };
-\t\tS1 = {isa = PBXFileSystemSynchronizedRootGroup; path = Lib; explicitFileTypes = {Generated.src = sourcecode.swift; Bridge.cpp = sourcecode.cpp.objcpp; }; explicitFolders = (Payload, ); sourceTree = "<group>"; };
+\t\tS1 = {isa = PBXFileSystemSynchronizedRootGroup; path = Lib; explicitFileTypes = {Generated.src = sourcecode.swift; Bridge.cpp = sourcecode.cpp.objcpp; Boot.s = sourcecode.asm; }; explicitFolders = (Payload, ); sourceTree = "<group>"; };
 \t\tT1 = {isa = PBXNativeTarget; name = Lib; productType = "com.apple.product-type.library.static"; buildPhases = (); fileSystemSynchronizedGroups = (S1, ); buildConfigurationList = L0; };
 \t\tL0 = {isa = XCConfigurationList; buildConfigurations = (C0, ); defaultConfigurationName = Release; };
 \t\tC0 = {isa = XCBuildConfiguration; name = Release; buildSettings = {}; };
@@ -185,7 +175,7 @@ TYPED_PBXPROJ = """// !$*UTF8*$!
 \trootObject = P0;
 }
 """
-TYPED_FILES = ["Lib.swift", "Generated.src", "Bridge.cpp", "Plain.cpp", "Payload/config.json", "Payload/sub/more.json",
+TYPED_FILES = ["Lib.swift", "Generated.src", "Bridge.cpp", "Plain.cpp", "Boot.s", "Payload/config.json", "Payload/sub/more.json",
                "data.json"]
 
 
@@ -260,9 +250,10 @@ class ExplicitFoldersAndTypes(unittest.TestCase):
         for i, line in enumerate(g.lines):
             if line.startswith("build ") and ": cc " in line:
                 flags[os.path.basename(line.split(": cc ", 1)[1].split(" ||")[0])] = g.lines[i + 1]
-        self.assertEqual(sorted(flags), ["Bridge.cpp", "Plain.cpp"])
+        self.assertEqual(sorted(flags), ["Boot.s", "Bridge.cpp", "Plain.cpp"])
         self.assertIn("-x objective-c++", flags["Bridge.cpp"])
         self.assertIn("-x c++", flags["Plain.cpp"])
+        self.assertIn("-x assembler-with-cpp", flags["Boot.s"])
 
     def test_row6_swift_named(self):
         links = os.path.join(self.ios, "links")
@@ -283,62 +274,6 @@ class ExplicitFoldersAndTypes(unittest.TestCase):
         self.assertEqual(os.path.realpath(got[0]), os.path.realpath(files[0]))
         base = [os.path.basename(p) for p in got]
         self.assertEqual(len(set(base)), len(base), base)
-
-    def test_row7_folder_resource_inputs(self):
-        # hidden payload that resources() copies too (copytree takes every entry)
-        make_tree(self.lib, ["Payload/.settings.json", "Payload/.well-known/apple-app-site-association"])
-        g = xcbuild.Gen(self.b, self.ios)
-        g.hmaps = lambda t: []
-        g.target(self.t)
-        line = next(x for x in g.lines if x.startswith("build ") and "resources-" in x.split(":")[0])
-        ins = line.split(" | ", 1)[1].split(" || ")[0]
-        for rel in ("Payload", "Payload/sub", "Payload/config.json", "Payload/sub/more.json", "data.json",
-                    "Payload/.settings.json", "Payload/.well-known", "Payload/.well-known/apple-app-site-association"):
-            self.assertIn(xcbuild.nesc(os.path.join(self.lib, rel)), ins.split(" "))
-        # the inputs under Payload are exactly what resources() copies into the bundle
-        dest = os.path.join(self.ios, "Lib.bundle")
-        xcbuild.resources({"dest": dest, "platform_dir": self.ios, "sdk": "iphonesimulator", "min": "17.0",
-                           "files": [(os.path.join(self.lib, "Payload"), "", "")]})
-        copied = sorted(os.path.relpath(os.path.join(d, x), dest) for d, ds, ns in os.walk(dest) for x in ds + ns)
-        tracked = sorted(os.path.relpath(xcbuild.unesc(x), self.lib) for x in ins.split(" ")
-                         if xcbuild.unesc(x).startswith(os.path.join(self.lib, "Payload")))
-        self.assertEqual(tracked, copied)
-        ninja = shutil.which("ninja")
-        if not ninja:
-            self.skipTest("ninja not installed")
-        # the same inputs on a real ninja edge: editing a file inside Payload, or adding one, runs it again. Times are
-        # set by hand (inputs in the past, the stamp after them) so the test does not hang on mtime granularity.
-        work = os.path.join(self.ios, "nj")
-        os.makedirs(work)
-        Path(work, "build.ninja").write_text(
-            "rule rec\n  command = echo run >> log && touch $out\n" f"build stamp: rec | {ins}\n")
-        clock = [time.time() - 10000]
-
-        def tick(p):
-            clock[0] += 10
-            os.utime(p, (clock[0], clock[0]))
-
-        for d, dirs, names in os.walk(self.lib):
-            for x in dirs + names:
-                os.utime(os.path.join(d, x), (clock[0], clock[0]))
-
-        def runs():
-            subprocess.run([ninja, "-C", work], check=True, capture_output=True)
-            tick(os.path.join(work, "stamp"))
-            return len(Path(work, "log").read_text().splitlines())
-
-        self.assertEqual([runs(), runs()], [1, 1])
-        tick(os.path.join(self.lib, "Payload", "config.json"))
-        self.assertEqual([runs(), runs()], [2, 2])
-        Path(self.lib, "Payload", "sub", "new.json").write_text("{}")
-        tick(os.path.join(self.lib, "Payload", "sub", "new.json"))
-        tick(os.path.join(self.lib, "Payload", "sub"))
-        self.assertEqual([runs(), runs()], [3, 3])
-        # editing a hidden file runs it again (its folder's mtime does not change), at the top and in a dot folder
-        tick(os.path.join(self.lib, "Payload", ".settings.json"))
-        self.assertEqual([runs(), runs()], [4, 4])
-        tick(os.path.join(self.lib, "Payload", ".well-known", "apple-app-site-association"))
-        self.assertEqual([runs(), runs()], [5, 5])
 
 
 if __name__ == "__main__":

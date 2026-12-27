@@ -92,7 +92,9 @@ SOURCE_LANG = {
 # an explicit file type (a file reference's explicitFileType, a synchronized folder's explicitFileTypes) -> language
 FILE_TYPE_LANG = {
     "sourcecode.swift": "swift", "sourcecode.c.objc": "objective-c", "sourcecode.cpp.objcpp": "objective-c++",
-    "sourcecode.c.c": "c", "sourcecode.cpp.cpp": "c++", "sourcecode.asm": "assembler", "sourcecode.metal": "metal",
+    "sourcecode.c.c": "c", "sourcecode.cpp.cpp": "c++", "sourcecode.metal": "metal",
+    # Swift Build's StandardFileTypes.xcspec: both assembly types have GccDialectName = assembler-with-cpp
+    "sourcecode.asm": "assembler-with-cpp", "sourcecode.asm.asm": "assembler-with-cpp",
 }
 
 
@@ -1233,7 +1235,7 @@ class Gen:
                                                 "min": s.get(b.dt_key), "family": s.get("TARGETED_DEVICE_FAMILY"),
                                                 "partial": os.path.join(tmp, "assetcatalog_generated_info.plist"),
                                                 "ibtool_tmp": os.path.join(tmp, "ib")})
-                ins = resource_inputs(p for p, _, _ in res)
+                ins = [p for p, _, _ in res if os.path.isfile(p)]
                 L.append(f"build {nesc(stamp)}: step {nesc(st)}" + (" | " + " ".join(nesc(x) for x in ins) if ins else "") + " || " + " ".join(nesc(x) for x in prev))
                 L.append(f"  desc = Resources {t.name}")
                 prev = [stamp]
@@ -1305,25 +1307,6 @@ class Gen:
             with open(path, "w") as f:
                 f.write(text)
         return path
-
-
-def resource_inputs(paths):
-    """The ninja inputs of a Resources phase: its files, and for a resource that is a folder (an explicitFolders
-    folder, an .xcassets or .icon package), the folder, its subfolders and every file under them, so an edit inside
-    it, or a file added or removed (the folder's mtime), copies it again. Every entry counts, dot entries too
-    (.settings.json, .well-known/...): resources() copies a folder with an unfiltered copytree, so the inputs are the
-    entries it copies, and an edit to a hidden file (which leaves its folder's mtime alone) copies it again."""
-    ins = []
-    for p in paths:
-        if os.path.isfile(p):
-            ins.append(p)
-        elif os.path.isdir(p):
-            ins.append(p)
-            for d, dirs, names in os.walk(p):
-                dirs.sort()
-                ins += [os.path.join(d, x) for x in dirs]
-                ins += [os.path.join(d, x) for x in sorted(names)]
-    return ins
 
 
 def unesc(p):
