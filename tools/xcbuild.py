@@ -1233,7 +1233,7 @@ class Gen:
                                                 "min": s.get(b.dt_key), "family": s.get("TARGETED_DEVICE_FAMILY"),
                                                 "partial": os.path.join(tmp, "assetcatalog_generated_info.plist"),
                                                 "ibtool_tmp": os.path.join(tmp, "ib")})
-                ins = [p for p, _, _ in res if os.path.isfile(p)]
+                ins = resource_inputs(p for p, _, _ in res)
                 L.append(f"build {nesc(stamp)}: step {nesc(st)}" + (" | " + " ".join(nesc(x) for x in ins) if ins else "") + " || " + " ".join(nesc(x) for x in prev))
                 L.append(f"  desc = Resources {t.name}")
                 prev = [stamp]
@@ -1307,6 +1307,23 @@ class Gen:
         return path
 
 
+def resource_inputs(paths):
+    """The ninja inputs of a Resources phase: its files, and for a resource that is a folder (an explicitFolders
+    folder, an .xcassets or .icon package), the folder, its subfolders and every file under them, so an edit inside
+    it, or a file added or removed (the folder's mtime), copies it again. Dot entries (.git, .DS_Store) are left out."""
+    ins = []
+    for p in paths:
+        if os.path.isfile(p):
+            ins.append(p)
+        elif os.path.isdir(p):
+            ins.append(p)
+            for d, dirs, names in os.walk(p):
+                dirs[:] = sorted(x for x in dirs if not x.startswith("."))
+                ins += [os.path.join(d, x) for x in dirs]
+                ins += [os.path.join(d, x) for x in sorted(names) if not x.startswith(".")]
+    return ins
+
+
 def unesc(p):
     return re.sub(r"\$(.)", r"\1", p)
 
@@ -1338,7 +1355,9 @@ def read_filelist(p):
 def swift_named(files, link_dir):
     """FILES for swiftc, which takes only *.swift: a file typed Swift under another suffix (explicitFileTypes) is
     passed as a NAME.swift symlink to it in LINK_DIR"""
-    out, used = [], set()
+    out = []
+    # swiftc refuses two inputs with one basename: the links keep clear of every *.swift passed as it is
+    used = {os.path.basename(p) for p in files if p.endswith(".swift")}
     for p in files:
         if p.endswith(".swift"):
             out.append(p)

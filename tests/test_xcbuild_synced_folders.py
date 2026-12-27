@@ -16,9 +16,15 @@ Rows (expected results written before the code):
                  no config.json at the bundle root)
   5  types:      explicitFileTypes pick the compiler, not just the phase: Gen.target hands Generated.src (typed
                  sourcecode.swift) to swiftc, and compiles Bridge.cpp (typed sourcecode.cpp.objcpp) with
-                 -x objective-c++; untyped Plain.cpp stays C++
+                 -x objective-c++; untyped Plain.cpp stays C++. Running the swiftc step (run_step, stub swiftc)
+                 puts Generated.src in the response file as a *.swift link to it, Lib.swift as it is
   6  swiftc:     swift_named passes a Swift-typed file under another suffix to swiftc as a NAME.swift symlink to it
-                 (swiftc refuses other suffixes: "unexpected input file"); *.swift files pass through untouched
+                 (swiftc refuses other suffixes: "unexpected input file"); *.swift files pass through untouched; a
+                 link never takes the basename of a *.swift in the list, even one later in it (extensionless Helper
+                 next to Sub/Helper.swift: swiftc refuses 'filename "Helper.swift" used twice')
+  7  inputs:     a folder resource (explicitFolders Payload) is a ninja input with its subfolders and files: on a real
+                 ninja edge, editing Payload/config.json runs the step again, and so does adding Payload/sub/new.json
+                 (the folder's mtime); nothing changed, nothing runs. Skipped without ninja
 Mutants (each must fail its row; checked by hand when the test was written):
   M1  walk into .xcassets -> row 1
   M2  ignore exception sets -> row 2
@@ -28,12 +34,21 @@ Mutants (each must fail its row; checked by hand when the test was written):
   M6  source_lang ignores explicitFileType (suffix only, as before) -> row 5
   M7  Gen.target picks Swift files by p.endswith(".swift") again -> row 5
   M8  swift_named returns FILES unchanged -> row 6
+  M9  swift_named starts with no reserved names (used = set()) -> row 6
+  M10 run_step passes d["files"] to swiftc without swift_named -> row 5
+  M11 Resources inputs are only the phase's files (os.path.isfile, as before) -> row 7
+  M12 resource_inputs leaves out subfolders -> row 7
+  M13 resource_inputs leaves out the folder itself -> row 7
 """
 import importlib.util
 import json
 import os
+import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -217,13 +232,27 @@ class ExplicitFoldersAndTypes(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(dest, "more.json")))
 
     def test_row5_explicit_types_pick_the_compiler(self):
+        # a stub swiftc that keeps the response file run_step hands it
+        stub = os.path.join(self.ios, "swiftc-stub")
+        with open(stub, "w") as f:
+            f.write('#!/bin/sh\ncp "${1#@}" "$0.rsp"\n')
+        os.chmod(stub, 0o755)
+        self.b.swiftc = stub
         g = xcbuild.Gen(self.b, self.ios)
         g.hmaps = lambda t: []
         g.target(self.t)
         steps = os.path.join(self.b.dd, "xcbuild", "steps")
-        swiftc = [json.loads(Path(steps, n).read_text()) for n in sorted(os.listdir(steps)) if "-swiftc-" in n]
+        names = [n for n in sorted(os.listdir(steps)) if "-swiftc-" in n]
+        swiftc = [json.loads(Path(steps, n).read_text()) for n in names]
         self.assertEqual(len(swiftc), 1)
         self.assertEqual(sorted(os.path.relpath(p, self.lib) for p in swiftc[0]["files"]), ["Generated.src", "Lib.swift"])
+        # run the step: swiftc gets Generated.src as a *.swift path (a link to it), Lib.swift as it is
+        xcbuild.run_step(os.path.join(steps, names[0]))
+        args = shlex.split(Path(stub + ".rsp").read_text())
+        inputs = {os.path.realpath(a): a for a in args if os.path.realpath(a).startswith(os.path.realpath(self.lib))}
+        self.assertEqual(sorted(os.path.basename(p) for p in inputs), ["Generated.src", "Lib.swift"])
+        self.assertTrue(inputs[os.path.realpath(os.path.join(self.lib, "Generated.src"))].endswith(".swift"))
+        self.assertEqual(inputs[os.path.realpath(os.path.join(self.lib, "Lib.swift"))], os.path.join(self.lib, "Lib.swift"))
         flags = {}
         for i, line in enumerate(g.lines):
             if line.startswith("build ") and ": cc " in line:
@@ -240,6 +269,57 @@ class ExplicitFoldersAndTypes(unittest.TestCase):
         self.assertEqual(os.path.realpath(got[1]), os.path.realpath(os.path.join(self.lib, "Generated.src")))
         # a second run (an incremental build) replaces the link
         self.assertEqual(xcbuild.swift_named([os.path.join(self.lib, "Generated.src")], links), got[1:])
+        # an extensionless Swift-typed Helper next to a Helper.swift, which comes later in the list: the link takes
+        # another name, so no two inputs share a basename (swiftc: filename "Helper.swift" used twice)
+        make_tree(self.lib, ["Helper", "Sub/Helper.swift"])
+        files = [os.path.join(self.lib, "Helper"), os.path.join(self.lib, "Sub", "Helper.swift"),
+                 os.path.join(self.lib, "Lib.swift"), os.path.join(self.lib, "Generated.src")]
+        got = xcbuild.swift_named(files, links)
+        self.assertEqual(got[1:3], files[1:3])
+        self.assertTrue(got[0].endswith(".swift") and got[3].endswith(".swift"))
+        self.assertEqual(os.path.realpath(got[0]), os.path.realpath(files[0]))
+        base = [os.path.basename(p) for p in got]
+        self.assertEqual(len(set(base)), len(base), base)
+
+    def test_row7_folder_resource_inputs(self):
+        g = xcbuild.Gen(self.b, self.ios)
+        g.hmaps = lambda t: []
+        g.target(self.t)
+        line = next(x for x in g.lines if x.startswith("build ") and "resources-" in x.split(":")[0])
+        ins = line.split(" | ", 1)[1].split(" || ")[0]
+        for rel in ("Payload", "Payload/sub", "Payload/config.json", "Payload/sub/more.json", "data.json"):
+            self.assertIn(xcbuild.nesc(os.path.join(self.lib, rel)), ins.split(" "))
+        ninja = shutil.which("ninja")
+        if not ninja:
+            self.skipTest("ninja not installed")
+        # the same inputs on a real ninja edge: editing a file inside Payload, or adding one, runs it again. Times are
+        # set by hand (inputs in the past, the stamp after them) so the test does not hang on mtime granularity.
+        work = os.path.join(self.ios, "nj")
+        os.makedirs(work)
+        Path(work, "build.ninja").write_text(
+            "rule rec\n  command = echo run >> log && touch $out\n" f"build stamp: rec | {ins}\n")
+        clock = [time.time() - 10000]
+
+        def tick(p):
+            clock[0] += 10
+            os.utime(p, (clock[0], clock[0]))
+
+        for d, dirs, names in os.walk(self.lib):
+            for x in dirs + names:
+                os.utime(os.path.join(d, x), (clock[0], clock[0]))
+
+        def runs():
+            subprocess.run([ninja, "-C", work], check=True, capture_output=True)
+            tick(os.path.join(work, "stamp"))
+            return len(Path(work, "log").read_text().splitlines())
+
+        self.assertEqual([runs(), runs()], [1, 1])
+        tick(os.path.join(self.lib, "Payload", "config.json"))
+        self.assertEqual([runs(), runs()], [2, 2])
+        Path(self.lib, "Payload", "sub", "new.json").write_text("{}")
+        tick(os.path.join(self.lib, "Payload", "sub", "new.json"))
+        tick(os.path.join(self.lib, "Payload", "sub"))
+        self.assertEqual([runs(), runs()], [3, 3])
 
 
 if __name__ == "__main__":
