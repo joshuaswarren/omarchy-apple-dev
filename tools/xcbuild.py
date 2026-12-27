@@ -1232,20 +1232,24 @@ class Gen:
                            "10": s.get("FRAMEWORKS_FOLDER_PATH"), "11": s.get("SHARED_FRAMEWORKS_FOLDER_PATH"),
                            "13": s.get("PLUGINS_FOLDER_PATH"), "16": s.get("CONTENTS_FOLDER_PATH") + "/Extensions"}.get(str(ph.get("dstSubfolderSpec")), "")
                 dst = os.path.join(s.get("TARGET_BUILD_DIR") if str(ph.get("dstSubfolderSpec")) != "16" else s.get("TARGET_BUILD_DIR"), dst_sub or "", s.expand(ph.get("dstPath", "")))
-                copies = [(p, os.path.join(dst, os.path.basename(p))) for p, _, _, _ in b.phase_files(t, ph)]
+                copies = []
+                after, owners = [], []
+                for p, _, _, _ in b.phase_files(t, ph):
+                    # another target's product (an .appex in Embed Foundation Extensions, a framework): copy it from
+                    # where that target puts it (its own CONFIGURATION_BUILD_DIR), after that target is done, a
+                    # bundle directory has no rule of its own
+                    owner = b.product_owner.get(os.path.basename(p))
+                    if owner is not None and owner is not t and owner in self.done:
+                        if getattr(owner, "product_path", None):
+                            p = owner.product_path
+                        owners.append(self.done[owner])
+                    elif p.startswith(b.dd):
+                        after.append(p)
+                    copies.append((p, os.path.join(dst, os.path.basename(p))))
                 if not copies:
                     continue
                 stamp = os.path.join(stamps, f"copy-{phase_i}.stamp")
                 st = self.step(t, "copy", {"copies": copies, "stamp": stamp})
-                # another target's product (an .appex in Embed Foundation Extensions, a framework): wait for that
-                # target to finish, a bundle directory has no rule of its own
-                after, owners = [], []
-                for c in copies:
-                    owner = b.product_owner.get(os.path.basename(c[0]))
-                    if owner is not None and owner is not t and owner in self.done:
-                        owners.append(self.done[owner])
-                    elif c[0].startswith(b.dd):
-                        after.append(c[0])
                 L.append(f"build {nesc(stamp)}: step {nesc(st)}" + (" | " + " ".join(nesc(x) for x in owners) if owners else "")
                          + " || " + " ".join(nesc(x) for x in prev + after))
                 L.append(f"  desc = Copy {t.name}")
