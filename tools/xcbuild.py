@@ -1267,8 +1267,10 @@ class Gen:
             L.append(f"build {nesc(info)}: step {nesc(st)}" + (" | " + nesc(ip) if ip and os.path.exists(ip) else "") + " || " + " ".join(nesc(x) for x in prev))
             L.append(f"  desc = Info.plist {s.get('FULL_PRODUCT_NAME')}")
             prev.append(info)
-        # implicit, so a target that embeds this one (the copy phase above) sees it change
-        L.append(f"build {nesc(final)}: stamp | " + " ".join(nesc(x) for x in prev))
+        # implicit, so a target that embeds this one (the copy phase above) sees it change; the linked product too, as
+        # the phases after the link (Resources) only wait on it order-only and do not re-run when it alone changes
+        done_in = prev + ([product] if product and product not in prev else [])
+        L.append(f"build {nesc(final)}: stamp | " + " ".join(nesc(x) for x in done_in))
         self.done[t] = final
         if product:
             self.products.add(product)
