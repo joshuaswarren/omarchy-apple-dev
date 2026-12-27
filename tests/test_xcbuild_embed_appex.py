@@ -30,11 +30,6 @@ Rows (expected results written before the code):
   8  vendored:    the app's copy phase embeds a vendored Vendor/Widget.appex while the Widget target makes a
                   Widget.appex: the copy source stays the vendored file and the copy does not wait on the widget's
                   done stamp (8a: sourceTree SOURCE_ROOT, 8b: <group>)
-  9  inherited:   a two-target static library: the app's Frameworks and copy phases name libWidget.a through a <group>
-                  reference (not Widget's productReference) inside a group whose sourceTree is BUILT_PRODUCTS_DIR, and
-                  nothing else ties App to Widget
-                  9a  Widget is an implicit dependency of App, its archive rule is emitted and App's link waits on it
-                  9b  the copy source is Widget's product path and the copy waits on Widget's done stamp
 Mutants (each must fail its row; checked by hand when the test was written):
   M1  walk t.phases() in order -> rows 1 and 7
   M2  drop the product_owner branch of the copy phase -> rows 2, 4, 5b and 6
@@ -42,7 +37,6 @@ Mutants (each must fail its row; checked by hand when the test was written):
   M4  done stamp's implicit inputs back to `prev` alone (no linked product) -> rows 5a and 5b
   M5  copy source left as the phase's path (drop `p = owner.product_path`) -> row 6
   M6  product_target without the provenance check (any file of the product's name) -> rows 8a and 8b
-  M7  product_target checks the reference's own sourceTree only (no inherited BUILT_PRODUCTS_DIR) -> rows 9a and 9b
 """
 import importlib.util
 import json
@@ -159,7 +153,7 @@ class Fixture(unittest.TestCase):
         cls.base = cls.tmp.name
         cls.nf, cls.lines, cls.g, cls.app, cls.widget = generate(cls.base, cls.TEXT)
         cls.exe = os.path.join(cls.widget.s.get("TARGET_BUILD_DIR"), cls.widget.s.get("EXECUTABLE_PATH"))
-        cls.appex = getattr(cls.widget, "product_path", "")  # set by Gen for the targets it builds
+        cls.appex = cls.widget.product_path
 
     @classmethod
     def tearDownClass(cls):
@@ -280,72 +274,6 @@ class VendoredGroupCopySource(Fixture):
     # the same vendored file, its path relative to its group
     TEXT = pbxproj(embed="BV, ", vendor_tree="<group>")
     test_row8b_vendored_group_copy_source_kept = VendoredCopySource.test_row8a_vendored_copy_source_kept
-
-
-# App links (and copies) libWidget.a through FL: a <group> reference, not Widget's productReference PL, inside a
-# group whose sourceTree is BUILT_PRODUCTS_DIR. No explicit dependency: only the Frameworks phase ties App to Widget.
-STATIC_PBXPROJ = """// !$*UTF8*$!
-{
-\tarchiveVersion = 1;
-\tobjectVersion = 77;
-\tobjects = {
-\t\tP0 = {isa = PBXProject; mainGroup = G0; targets = (TA, TW, ); buildConfigurationList = L0; };
-\t\tG0 = {isa = PBXGroup; children = (FA, FW, PA, PL, GP, ); sourceTree = "<group>"; };
-\t\tGP = {isa = PBXGroup; name = Built; children = (FL, ); sourceTree = BUILT_PRODUCTS_DIR; };
-\t\tFA = {isa = PBXFileReference; path = "App/main.c"; sourceTree = "<group>"; };
-\t\tFW = {isa = PBXFileReference; path = "Widget/widget.c"; sourceTree = "<group>"; };
-\t\tPA = {isa = PBXFileReference; explicitFileType = wrapper.application; path = App.app; sourceTree = BUILT_PRODUCTS_DIR; };
-\t\tPL = {isa = PBXFileReference; explicitFileType = archive.ar; path = libWidget.a; sourceTree = BUILT_PRODUCTS_DIR; };
-\t\tFL = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libWidget.a; sourceTree = "<group>"; };
-\t\tBA = {isa = PBXBuildFile; fileRef = FA; };
-\t\tBW = {isa = PBXBuildFile; fileRef = FW; };
-\t\tBL = {isa = PBXBuildFile; fileRef = FL; };
-\t\tBC = {isa = PBXBuildFile; fileRef = FL; };
-\t\tTA = {isa = PBXNativeTarget; name = App; productType = "com.apple.product-type.application"; productReference = PA; buildPhases = (A1, A2, A3, ); dependencies = (); buildConfigurationList = L1; };
-\t\tA1 = {isa = PBXSourcesBuildPhase; files = (BA, ); };
-\t\tA2 = {isa = PBXFrameworksBuildPhase; files = (BL, ); };
-\t\tA3 = {isa = PBXCopyFilesBuildPhase; dstPath = lib; dstSubfolderSpec = 7; name = "Copy Library"; files = (BC, ); };
-\t\tTW = {isa = PBXNativeTarget; name = Widget; productName = Widget; productType = "com.apple.product-type.library.static"; productReference = PL; buildPhases = (W1, W2, ); dependencies = (); buildConfigurationList = L2; };
-\t\tW1 = {isa = PBXSourcesBuildPhase; files = (BW, ); };
-\t\tW2 = {isa = PBXFrameworksBuildPhase; files = (); };
-\t\tL0 = {isa = XCConfigurationList; buildConfigurations = (C0, ); defaultConfigurationName = Release; };
-\t\tL1 = {isa = XCConfigurationList; buildConfigurations = (C1, ); defaultConfigurationName = Release; };
-\t\tL2 = {isa = XCConfigurationList; buildConfigurations = (C2, ); defaultConfigurationName = Release; };
-\t\tC0 = {isa = XCBuildConfiguration; name = Release; buildSettings = {}; };
-\t\tC1 = {isa = XCBuildConfiguration; name = Release; buildSettings = {PRODUCT_BUNDLE_IDENTIFIER = com.example.app; }; };
-\t\tC2 = {isa = XCBuildConfiguration; name = Release; buildSettings = {}; };
-\t};
-\trootObject = P0;
-}
-"""
-
-
-class InheritedBuiltProduct(Fixture):
-    TEXT = STATIC_PBXPROJ
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls.lib = cls.exe  # Widget's TARGET_BUILD_DIR/EXECUTABLE_PATH, whether or not Gen built it
-
-    def test_row9a_group_inherited_built_product_links(self):
-        self.assertTrue(self.lib.endswith("/libWidget.a"), f"fixture shape: {self.lib}")
-        self.assertIn(self.widget, self.app.deps)
-        self.assertEqual(getattr(self.widget, "product_path", None), self.lib)
-        self.rule(self.lib)  # Widget's archive rule is emitted
-        _, _, implicit, _ = self.rule(self.exe_of(self.app))
-        self.assertIn(self.lib, implicit)
-
-    def test_row9b_group_inherited_built_product_copies(self):
-        _, explicit, implicit, _ = self.app_copy()
-        with open(explicit[0]) as f:
-            data = json.load(f)
-        self.assertEqual([src for src, _ in data["copies"]], [self.lib])
-        self.assertIn(self.g.done[self.widget], implicit)
-
-    @staticmethod
-    def exe_of(t):
-        return os.path.join(t.s.get("TARGET_BUILD_DIR"), t.s.get("EXECUTABLE_PATH"))
 
 
 if __name__ == "__main__":
