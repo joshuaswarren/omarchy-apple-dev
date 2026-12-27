@@ -1063,7 +1063,16 @@ class Gen:
         prev = [prep]
         link_inputs = []
         phase_i = 0
-        for ph in t.phases():
+        phases = t.phases()
+        # Xcode compiles before it links whatever the phase order (@bacons/apple-targets lists Frameworks first)
+        srcs_at = [i for i, ph in enumerate(phases) if ph.get("isa") == "PBXSourcesBuildPhase"]
+        fw_at = [i for i, ph in enumerate(phases) if ph.get("isa") == "PBXFrameworksBuildPhase"]
+        if srcs_at and fw_at and fw_at[0] < srcs_at[-1]:
+            fws = [phases[i] for i in fw_at]
+            rest = [ph for i, ph in enumerate(phases) if i not in fw_at]
+            last = max(i for i, ph in enumerate(rest) if ph.get("isa") == "PBXSourcesBuildPhase")
+            phases = rest[: last + 1] + fws + rest[last + 1 :]
+        for ph in phases:
             phase_i += 1
             isa = ph.get("isa")
             if isa == "PBXShellScriptBuildPhase":
@@ -1228,7 +1237,17 @@ class Gen:
                     continue
                 stamp = os.path.join(stamps, f"copy-{phase_i}.stamp")
                 st = self.step(t, "copy", {"copies": copies, "stamp": stamp})
-                L.append(f"build {nesc(stamp)}: step {nesc(st)} || " + " ".join(nesc(x) for x in prev + [c[0] for c in copies if c[0].startswith(b.dd)]))
+                # another target's product (an .appex in Embed Foundation Extensions, a framework): wait for that
+                # target to finish, a bundle directory has no rule of its own
+                after, owners = [], []
+                for c in copies:
+                    owner = b.product_owner.get(os.path.basename(c[0]))
+                    if owner is not None and owner is not t and owner in self.done:
+                        owners.append(self.done[owner])
+                    elif c[0].startswith(b.dd):
+                        after.append(c[0])
+                L.append(f"build {nesc(stamp)}: step {nesc(st)}" + (" | " + " ".join(nesc(x) for x in owners) if owners else "")
+                         + " || " + " ".join(nesc(x) for x in prev + after))
                 L.append(f"  desc = Copy {t.name}")
                 prev = [stamp]
         # Info.plist and PkgInfo (bundles), then the target is done
@@ -1248,7 +1267,8 @@ class Gen:
             L.append(f"build {nesc(info)}: step {nesc(st)}" + (" | " + nesc(ip) if ip and os.path.exists(ip) else "") + " || " + " ".join(nesc(x) for x in prev))
             L.append(f"  desc = Info.plist {s.get('FULL_PRODUCT_NAME')}")
             prev.append(info)
-        L.append(f"build {nesc(final)}: stamp || " + " ".join(nesc(x) for x in prev))
+        # implicit, so a target that embeds this one (the copy phase above) sees it change
+        L.append(f"build {nesc(final)}: stamp | " + " ".join(nesc(x) for x in prev))
         self.done[t] = final
         if product:
             self.products.add(product)
