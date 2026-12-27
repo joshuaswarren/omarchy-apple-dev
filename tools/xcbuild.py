@@ -1262,7 +1262,10 @@ class Gen:
         # each executable's signature to register capabilities and App Groups) need them there. Like Xcode it re-signs
         # on every build, also with no CODE_SIGN_ENTITLEMENTS (src ""): an executable in reused derived data must not
         # keep the entitlements of an earlier build once the file is emptied or the setting removed. The step file
-        # holds src and the resolved settings, so a change to either rewrites it and ninja reruns the step.
+        # holds src and the resolved settings, so a change to either rewrites it and ninja reruns the step. It also
+        # holds whether src exists: a deleted plist is no ninja input any more (it cannot be one while missing, a Run
+        # Script phase may create it, and ninja has no rule for script outputs), so the flag rewrites the step file
+        # and the rerun fails on the missing file as a clean build does, instead of keeping the old signature.
         ent = s.get("CODE_SIGN_ENTITLEMENTS")
         if kind in ("app", "appex") and not b.env and s.yes("CODE_SIGNING_ALLOWED", True) and exe_path:
             if ent and not os.path.isabs(ent):
@@ -1273,9 +1276,11 @@ class Gen:
             for k in ("AppIdentifierPrefix", "TeamIdentifierPrefix"):
                 env_all.setdefault(k, "")  # set by settings_for when there is a DEVELOPMENT_TEAM
             env_all.setdefault("PRODUCT_BUNDLE_IDENTIFIER", s.get("PRODUCT_BUNDLE_IDENTIFIER"))
-            st = self.step(t, "entitlements", {"src": ent or "", "xcent": xcent, "settings": env_all, "exe": exe_path,
-                                               "stamp": sign_stamp, "rcodesign": shutil.which("rcodesign") or ""})
-            L.append(f"build {nesc(sign_stamp)}: step {nesc(st)} | " + " ".join(nesc(x) for x in ([ent] if ent and os.path.exists(ent) else []) + ([product] if product else []) + prev))
+            ent_exists = bool(ent) and os.path.exists(ent)
+            st = self.step(t, "entitlements", {"src": ent or "", "src_exists": ent_exists, "xcent": xcent,
+                                               "settings": env_all, "exe": exe_path, "stamp": sign_stamp,
+                                               "rcodesign": shutil.which("rcodesign") or ""})
+            L.append(f"build {nesc(sign_stamp)}: step {nesc(st)} | " + " ".join(nesc(x) for x in ([ent] if ent_exists else []) + ([product] if product else []) + prev))
             L.append(f"  desc = Sign {s.get('FULL_PRODUCT_NAME')} (ad hoc, entitlements)")
             prev.append(sign_stamp)
         L.append(f"build {nesc(final)}: stamp || " + " ".join(nesc(x) for x in prev))
@@ -1523,6 +1528,8 @@ def sign_entitlements(d):
     passed: `rcodesign sign` without --entitlements-xml-file keeps the entitlements of the existing signature."""
     ents = {}
     if d["src"]:
+        if not os.path.isfile(d["src"]):
+            die(f"CODE_SIGN_ENTITLEMENTS file not found: {d['src']}")
         with open(d["src"], "rb") as f:
             ents = plist_expand(plistlib.load(f), d["settings"])
     old = {}

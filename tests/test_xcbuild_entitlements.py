@@ -25,6 +25,10 @@ Rows (expected results written before the code):
                 entitlements gives ABCDE12345.com.example.shared in the .xcent (the
                 prefix is a setting before dependent settings are expanded and cached); with no team the prefix is
                 empty and unset, as before
+  10 deleted:   the configured plist deleted after a signed build, CODE_SIGN_ENTITLEMENTS unchanged -> regenerated,
+                ninja reruns the sign step (the step file records that src is missing) and it fails naming the file,
+                as a clean build does, instead of "no work to do" with the old .xcent and signature; a plist absent
+                when generated but there when the step runs (made by a Run Script phase) is signed (real ninja)
 rcodesign 0.29.0, checked by hand: `rcodesign sign` with no --entitlements-xml-file on an executable signed with
 entitlements keeps them; with an empty plist it replaces them with an empty set. Hence row 5/6 pass the empty .xcent.
 Mutants (each must fail its row; checked by hand when the test was written):
@@ -40,6 +44,9 @@ Mutants (each must fail its row; checked by hand when the test was written):
   M10 seed the prefixes only into the step's settings (setdefault after Settings has resolved KEYCHAIN_GROUP, as in
       cd49e2b) -> row 9
   M11 seed an empty prefix when there is no DEVELOPMENT_TEAM -> row 9 (no team)
+  M12 drop "src_exists" from the step file (the guard drops the deleted plist, nothing else changes) -> row 10
+  M13 always make the configured plist an implicit input -> row 10 (ninja: missing and no known rule, before a
+      Run Script phase could make it)
 """
 import contextlib
 import importlib.util
@@ -205,6 +212,7 @@ ENT_SETTING = 'CODE_SIGN_ENTITLEMENTS = "App/App.entitlements"; '
 
 class Wired(unittest.TestCase):
     def generate(self, sdk, base=None, ent_setting=ENT_SETTING, ents=ENTITLEMENTS, team="ABCDE12345"):
+        """ents None: leave App/App.entitlements as it is (absent if it was deleted)."""
         if base is None:
             base = tempfile.mkdtemp()
             self.addCleanup(shutil.rmtree, base)
@@ -220,8 +228,9 @@ class Wired(unittest.TestCase):
         os.makedirs(os.path.join(base, "App"), exist_ok=True)
         with open(os.path.join(base, "App", "main.c"), "w") as f:
             f.write("int main(void) { return 0; }\n")
-        with open(os.path.join(base, "App", "App.entitlements"), "wb") as f:
-            plistlib.dump(ents, f)
+        if ents is not None:
+            with open(os.path.join(base, "App", "App.entitlements"), "wb") as f:
+                plistlib.dump(ents, f)
         with mock.patch.dict(os.environ, {"DARWIN_SDK_BUNDLE": bundle}):
             a = xcbuild.parse_args(["-project", proj, "-sdk", sdk, "-configuration", "Release",
                                     "-derivedDataPath", os.path.join(base, "dd")])
@@ -328,6 +337,59 @@ class Wired(unittest.TestCase):
         self.assertEqual(ninja_for("")["src"], "")
         self.assertIn("touch", ninja())
         self.assertIn("no work to do", ninja())
+
+    @unittest.skipUnless(shutil.which("ninja"), "ninja is not installed")
+    def test_row10_deleted_plist_fails_loudly(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base)
+        mini = os.path.join(base, "mini.ninja")
+        ent = os.path.join(base, "App", "App.entitlements")
+
+        def ninja_for(ents):
+            # the generated step rule (the real sign step) and sign statement, keeping of its implicit inputs only
+            # sources (paths no generated statement builds: the link outputs and stamps cannot be built here)
+            lines, _, _, steps, d = self.generate("iphoneos", base=base, ents=ents)
+            path, data, stmt = self.sign_statement(lines, d, steps)
+            built = {o for l in lines if l.startswith("build ")
+                     for o in xcbuild.unesc(l[6:].split(": ")[0]).split()}
+            head, _, rest = stmt.partition(" | ")
+            srcs = [x for x in rest.split(" || ")[0].split() if xcbuild.unesc(x) not in built]
+            i = lines.index(stmt)
+            rule = [l for l in lines[lines.index("rule step"):][:3] if not l.startswith("  description")]
+            with open(mini, "w") as f:
+                f.write("\n".join(rule + [head + (" | " + " ".join(srcs) if srcs else ""), lines[i + 1],
+                                          lines[i + 2]]) + "\n")
+            os.makedirs(os.path.dirname(data["exe"]), exist_ok=True)
+            if not os.path.exists(data["exe"]):
+                with open(data["exe"], "wb") as f:
+                    f.write(macho())
+            return data
+
+        def ninja():
+            return subprocess.run(["ninja", "-f", mini], cwd=base, capture_output=True, text=True)
+
+        ninja_for(ENTITLEMENTS)
+        r = ninja()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no work to do", ninja().stdout)
+        os.remove(ent)
+        # CODE_SIGN_ENTITLEMENTS unchanged, its file gone: as from a clean build, the sign step must fail on it
+        # instead of ninja keeping the earlier .xcent and signature with "no work to do"
+        ninja_for(None)
+        r = ninja()
+        self.assertNotIn("no work to do", r.stdout)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(ent, r.stdout + r.stderr)
+        self.assertIn("CODE_SIGN_ENTITLEMENTS file not found", r.stdout + r.stderr)
+        # absent when generated, there when the step runs (made by a Run Script phase, which has no ninja rule for
+        # it): the step reads it, so the configured path must not be an input ninja insists on beforehand
+        data = ninja_for(None)
+        with open(ent, "wb") as f:
+            plistlib.dump(ENTITLEMENTS, f)
+        r = ninja()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(data["xcent"], "rb") as f:
+            self.assertIn("com.apple.security.application-groups", plistlib.load(f))
 
 
 if __name__ == "__main__":
