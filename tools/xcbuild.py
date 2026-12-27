@@ -89,6 +89,16 @@ SOURCE_LANG = {
     ".m": "objective-c", ".mm": "objective-c++", ".c": "c", ".cc": "c++", ".cpp": "c++", ".cxx": "c++",
     ".c++": "c++", ".s": "assembler", ".S": "assembler-with-cpp", ".swift": "swift", ".metal": "metal",
 }
+# an explicit file type (a file reference's explicitFileType, a synchronized folder's explicitFileTypes) -> language
+FILE_TYPE_LANG = {
+    "sourcecode.swift": "swift", "sourcecode.c.objc": "objective-c", "sourcecode.cpp.objcpp": "objective-c++",
+    "sourcecode.c.c": "c", "sourcecode.cpp.cpp": "c++", "sourcecode.asm": "assembler", "sourcecode.metal": "metal",
+}
+
+
+def source_lang(path, ref=None):
+    """The language a source file compiles as: its explicit file type when it has one, as in Xcode, else its suffix"""
+    return FILE_TYPE_LANG.get((ref or {}).get("explicitFileType", "")) or SOURCE_LANG.get(os.path.splitext(path)[1])
 
 # ---------------------------------------------------------------------------------------------- settings
 
@@ -383,7 +393,7 @@ def sync_folder_files(root, exceptions=(), explicit_types=None, compiler_flags=N
         name = os.path.basename(path)
         ext = os.path.splitext(name)[1]
         ftype = explicit_types.get(rel, "")
-        ref = {"isa": "PBXFileReference", "path": rel, "lastKnownFileType": ftype, "synchronized": True}
+        ref = {"isa": "PBXFileReference", "path": rel, "explicitFileType": ftype, "synchronized": True}
         settings = {"COMPILER_FLAGS": compiler_flags[rel]} if rel in compiler_flags else {}
         if ftype.startswith("sourcecode.") and not ftype.startswith("sourcecode.c.h") or (not ftype and ext in SOURCE_LANG):
             out["sources"].append((path, settings, ref, lproj))
@@ -1122,13 +1132,13 @@ class Gen:
                 if hm is None:
                     hm = self.hmaps(t)
                 objdir = os.path.join(s.get("OBJECT_FILE_DIR_normal"), b.arch)
-                swift = [p for p, _, _, _ in files if p.endswith(".swift")]
+                swift = [p for p, _, r, _ in files if source_lang(p, r) == "swift"]
                 gen_header = ""
                 swift_stamp = None
                 if swift:
                     mod = s.get("SWIFT_MODULE_NAME")
                     mm = ""
-                    has_c = any(SOURCE_LANG.get(os.path.splitext(p)[1], "").startswith(("objective", "c")) for p, _, _, _ in files) \
+                    has_c = any((source_lang(p, r) or "").startswith(("objective", "c")) for p, _, r, _ in files) \
                         or any(ph2.get("isa") == "PBXHeadersBuildPhase" and ph2.get("files") for ph2 in t.phases())
                     if s.yes("DEFINES_MODULE") and has_c:
                         mm = s.get("MODULEMAP_FILE")
@@ -1151,9 +1161,8 @@ class Gen:
                     swift_stamp = gen_header
                 used = set()
                 for path, fs, ref, _ in files:
-                    ext = os.path.splitext(path)[1]
-                    lang = SOURCE_LANG.get(ext)
-                    if ext in (".swift",) or not lang or lang == "metal":
+                    lang = source_lang(path, ref)
+                    if not lang or lang in ("swift", "metal"):
                         continue
                     base = os.path.splitext(os.path.basename(path))[0]
                     on = base
@@ -1326,6 +1335,28 @@ def read_filelist(p):
         return []
 
 
+def swift_named(files, link_dir):
+    """FILES for swiftc, which takes only *.swift: a file typed Swift under another suffix (explicitFileTypes) is
+    passed as a NAME.swift symlink to it in LINK_DIR"""
+    out, used = [], set()
+    for p in files:
+        if p.endswith(".swift"):
+            out.append(p)
+            continue
+        os.makedirs(link_dir, exist_ok=True)
+        name, i = os.path.basename(p) + ".swift", 1
+        while name in used:
+            i += 1
+            name = f"{os.path.basename(p)}-{i}.swift"
+        used.add(name)
+        link = os.path.join(link_dir, name)
+        if os.path.islink(link) or os.path.exists(link):
+            os.remove(link)
+        os.symlink(os.path.abspath(p), link)
+        out.append(link)
+    return out
+
+
 def run_step(path):
     d = json.load(open(path))
     k = d["kind"]
@@ -1383,7 +1414,7 @@ def run_step(path):
         rsp = d["obj"] + ".rsp"
         args = d["flags"] + (["-parse-as-library"] if d["parse_as_library"] else []) + [
             "-wmo", "-c", "-o", d["obj"], "-emit-module", "-emit-module-path", d["module"],
-            "-emit-objc-header", "-emit-objc-header-path", d["header"]] + d["files"]
+            "-emit-objc-header", "-emit-objc-header-path", d["header"]] + swift_named(d["files"], d["obj"] + ".inputs")
         with open(rsp, "w") as f:
             f.write("\n".join(shlex.quote(a) for a in args))
         r = subprocess.run([d["swiftc"], "@" + rsp])

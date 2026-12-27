@@ -14,14 +14,23 @@ Rows (expected results written before the code):
   4  folders:    a folder in explicitFolders is one resource, not walked; Build.sync_files reads explicitFolders
                  from the pbxproj, and resources() copies it whole (Payload/config.json under Payload/ in the bundle,
                  no config.json at the bundle root)
+  5  types:      explicitFileTypes pick the compiler, not just the phase: Gen.target hands Generated.src (typed
+                 sourcecode.swift) to swiftc, and compiles Bridge.cpp (typed sourcecode.cpp.objcpp) with
+                 -x objective-c++; untyped Plain.cpp stays C++
+  6  swiftc:     swift_named passes a Swift-typed file under another suffix to swiftc as a NAME.swift symlink to it
+                 (swiftc refuses other suffixes: "unexpected input file"); *.swift files pass through untouched
 Mutants (each must fail its row; checked by hand when the test was written):
   M1  walk into .xcassets -> row 1
   M2  ignore exception sets -> row 2
   M3  take exception sets of every target -> row 3
   M4  drop the explicit_folders branch in sync_folder_files (walk the folder) -> row 4
   M5  Build.sync_files does not pass explicitFolders -> row 4
+  M6  source_lang ignores explicitFileType (suffix only, as before) -> row 5
+  M7  Gen.target picks Swift files by p.endswith(".swift") again -> row 5
+  M8  swift_named returns FILES unchanged -> row 6
 """
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -162,7 +171,7 @@ TYPED_FILES = ["Lib.swift", "Generated.src", "Bridge.cpp", "Plain.cpp", "Payload
                "data.json"]
 
 
-class ExplicitFolders(unittest.TestCase):
+class ExplicitFoldersAndTypes(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.ios = self.tmp.name
@@ -186,6 +195,8 @@ class ExplicitFolders(unittest.TestCase):
                                   sdk="iphonesimulator", platform_dir=self.ios, dt_key="IPHONEOS_DEPLOYMENT_TARGET")
         b.sync_files = types.MethodType(xcbuild.Build.sync_files, b)
         b.phase_files = types.MethodType(xcbuild.Build.phase_files, b)
+        b.swift_flags = lambda t, hm, mm: []
+        b.clang_flags = lambda t, lang, hm: ["-x", lang]
         self.b = b
 
     def tearDown(self):
@@ -204,6 +215,31 @@ class ExplicitFolders(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(dest, "Payload", "sub", "more.json")))
         self.assertFalse(os.path.exists(os.path.join(dest, "config.json")))
         self.assertFalse(os.path.exists(os.path.join(dest, "more.json")))
+
+    def test_row5_explicit_types_pick_the_compiler(self):
+        g = xcbuild.Gen(self.b, self.ios)
+        g.hmaps = lambda t: []
+        g.target(self.t)
+        steps = os.path.join(self.b.dd, "xcbuild", "steps")
+        swiftc = [json.loads(Path(steps, n).read_text()) for n in sorted(os.listdir(steps)) if "-swiftc-" in n]
+        self.assertEqual(len(swiftc), 1)
+        self.assertEqual(sorted(os.path.relpath(p, self.lib) for p in swiftc[0]["files"]), ["Generated.src", "Lib.swift"])
+        flags = {}
+        for i, line in enumerate(g.lines):
+            if line.startswith("build ") and ": cc " in line:
+                flags[os.path.basename(line.split(": cc ", 1)[1].split(" ||")[0])] = g.lines[i + 1]
+        self.assertEqual(sorted(flags), ["Bridge.cpp", "Plain.cpp"])
+        self.assertIn("-x objective-c++", flags["Bridge.cpp"])
+        self.assertIn("-x c++", flags["Plain.cpp"])
+
+    def test_row6_swift_named(self):
+        links = os.path.join(self.ios, "links")
+        got = xcbuild.swift_named([os.path.join(self.lib, "Lib.swift"), os.path.join(self.lib, "Generated.src")], links)
+        self.assertEqual(got[0], os.path.join(self.lib, "Lib.swift"))
+        self.assertTrue(got[1].endswith(".swift"))
+        self.assertEqual(os.path.realpath(got[1]), os.path.realpath(os.path.join(self.lib, "Generated.src")))
+        # a second run (an incremental build) replaces the link
+        self.assertEqual(xcbuild.swift_named([os.path.join(self.lib, "Generated.src")], links), got[1:])
 
 
 if __name__ == "__main__":
