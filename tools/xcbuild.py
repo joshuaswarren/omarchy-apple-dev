@@ -334,7 +334,80 @@ class Target:
         return f"<{self.proj.name}:{self.name}>"
 
     def phases(self):
-        return [self.proj.o[p] for p in self.t.get("buildPhases", [])]
+        out = [self.proj.o[p] for p in self.t.get("buildPhases", [])]
+        if self.t.get("fileSystemSynchronizedGroups"):
+            # a synchronized folder's files build even when the target lists no phase for them, as in Xcode
+            have = {ph.get("isa") for ph in out}
+            for isa in ("PBXSourcesBuildPhase", "PBXResourcesBuildPhase"):
+                if isa not in have:
+                    out.append({"isa": isa, "files": [], "synthesized": True})
+        return out
+
+
+# ---------------------------------------------------------------------------------------------- synchronized folders
+
+# Xcode 16's PBXFileSystemSynchronizedRootGroup: a folder whose files belong to the targets that list it in
+# fileSystemSynchronizedGroups, minus each PBXFileSystemSynchronizedBuildFileExceptionSet's membershipExceptions
+# (paths relative to the folder) for its target. Directories with these extensions are one item, not walked.
+SYNC_PACKAGES = (".xcassets", ".icon", ".xcdatamodeld", ".xcdatamodel", ".xcmappingmodel", ".bundle", ".framework",
+                 ".xcframework", ".storyboardc", ".scnassets", ".rcproject", ".realityproject", ".mlpackage",
+                 ".docc", ".playground", ".app", ".appex", ".mlmodelc")
+SYNC_HEADERS = (".h", ".hh", ".hpp", ".hxx", ".pch", ".inc", ".ipp", ".tcc")
+# files a synchronized folder holds that Xcode builds into no phase (everything else unknown is copied as a resource)
+SYNC_IGNORED = (".xcconfig", ".entitlements", ".modulemap", ".docc", ".playground", ".xctestplan")
+
+
+def sync_folder_files(root, exceptions=(), explicit_types=None, compiler_flags=None, skip=()):
+    """The files of a synchronized folder ROOT for one target, by the phase Xcode builds them in:
+    {"sources": [...], "resources": [...], "headers": [...]}, each item (abs path, build settings, ref, lproj).
+    EXCEPTIONS: relative paths (files or folders) that are not members of the target. EXPLICIT_TYPES: relative path ->
+    file type (explicitFileTypes). COMPILER_FLAGS: relative path -> flags. SKIP: absolute paths left out (the target's
+    Info.plist and entitlements, which Xcode refuses to copy as resources)."""
+    explicit_types = explicit_types or {}
+    compiler_flags = compiler_flags or {}
+    excluded = {e.strip("/") for e in exceptions}
+    skip = {os.path.normpath(p) for p in skip if p}
+    out = {"sources": [], "resources": [], "headers": []}
+    if not root or not os.path.isdir(root):
+        return out
+
+    def is_excluded(rel):
+        parts = rel.split("/")
+        return any("/".join(parts[:i]) in excluded for i in range(1, len(parts) + 1))
+
+    def add(path, rel, lproj):
+        if is_excluded(rel) or os.path.normpath(path) in skip:
+            return
+        name = os.path.basename(path)
+        ext = os.path.splitext(name)[1]
+        ftype = explicit_types.get(rel, "")
+        ref = {"isa": "PBXFileReference", "path": rel, "lastKnownFileType": ftype, "synchronized": True}
+        settings = {"COMPILER_FLAGS": compiler_flags[rel]} if rel in compiler_flags else {}
+        if ftype.startswith("sourcecode.") and not ftype.startswith("sourcecode.c.h") or (not ftype and ext in SOURCE_LANG):
+            out["sources"].append((path, settings, ref, lproj))
+        elif ext in SYNC_HEADERS or ftype.startswith("sourcecode.c.h"):
+            out["headers"].append((path, settings, ref, lproj))
+        elif ext in SYNC_IGNORED:
+            return
+        else:
+            out["resources"].append((path, settings, ref, lproj))
+
+    def walk(d, rel_d, lproj):
+        for name in sorted(os.listdir(d)):
+            if name.startswith(".") or name in (".DS_Store",):
+                continue
+            path = os.path.join(d, name)
+            rel = f"{rel_d}/{name}" if rel_d else name
+            if os.path.isdir(path) and not name.endswith(SYNC_PACKAGES):
+                if name.endswith(".lproj"):
+                    walk(path, rel, name[: -len(".lproj")])
+                elif not is_excluded(rel):
+                    walk(path, rel, lproj)
+                continue
+            add(path, rel, lproj)
+
+    walk(root, "", "")
+    return out
 
 
 class Workspace:
@@ -596,7 +669,43 @@ class Build:
             path = p.ref_path(rid, bp, self.sdkroot)
             if path:
                 out.append((path, b.get("settings", {}), ref, ""))
+        if ph.get("isa") == "PBXSourcesBuildPhase":
+            out += self.sync_files(t)["sources"] + self.sync_files(t)["headers"]
+        elif ph.get("isa") == "PBXResourcesBuildPhase":
+            out += self.sync_files(t)["resources"]
         return out
+
+    def sync_files(self, t):
+        """The target's files from its synchronized folders (fileSystemSynchronizedGroups), by phase"""
+        cached = getattr(t, "_sync_files", None)
+        if cached is not None:
+            return cached
+        p = t.proj
+        res = {"sources": [], "resources": [], "headers": []}
+        s = t.s
+        skip = []
+        for key in ("INFOPLIST_FILE", "CODE_SIGN_ENTITLEMENTS"):
+            v = s.get(key) if s else ""
+            if v:
+                skip.append(v if os.path.isabs(v) else os.path.join(s.get("SRCROOT"), v))
+        for gid in t.t.get("fileSystemSynchronizedGroups", []):
+            g = p.o.get(gid, {})
+            if g.get("isa") != "PBXFileSystemSynchronizedRootGroup":
+                continue
+            root = p.ref_path(gid, s.get("BUILT_PRODUCTS_DIR") if s else None, self.sdkroot)
+            exceptions, flags = [], {}
+            for eid in g.get("exceptions", []):
+                e = p.o.get(eid, {})
+                if e.get("isa") != "PBXFileSystemSynchronizedBuildFileExceptionSet" or e.get("target") != t.id:
+                    continue
+                exceptions += e.get("membershipExceptions", [])
+                flags.update(e.get("additionalCompilerFlagsByRelativePath", {}) or {})
+            types = g.get("explicitFileTypes", {}) or {}
+            got = sync_folder_files(root, exceptions, types if isinstance(types, dict) else {}, flags, skip)
+            for k in res:
+                res[k] += got[k]
+        t._sync_files = res
+        return res
 
     # --- flags
 

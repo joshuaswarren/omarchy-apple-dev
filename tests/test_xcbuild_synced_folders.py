@@ -1,0 +1,142 @@
+"""tools/xcbuild.py builds the files of Xcode 16 synchronized folders (PBXFileSystemSynchronizedRootGroup), as Xcode
+does: every file under the folder belongs to each target that lists the folder in fileSystemSynchronizedGroups, minus
+the membershipExceptions of that target's PBXFileSystemSynchronizedBuildFileExceptionSet. @bacons/apple-targets (Expo
+widgets) makes its extension targets this way, with empty Sources and Resources phases.
+
+Rows (expected results written before the code):
+  1  classify:   .swift/.m -> sources, .h -> headers, .xcassets / .icon (one item, not walked) and other files ->
+                 resources, X.lproj/* -> resources localized to X, .entitlements / .xcconfig -> nothing
+  2  exceptions: a file or a whole folder in membershipExceptions is left out; the target's INFOPLIST_FILE and
+                 CODE_SIGN_ENTITLEMENTS are left out even when not listed
+  3  project:    Build.sync_files reads the folder of a pbxproj target (path relative to its parent group), honours
+                 only the exception sets whose target is this one, and phase_files appends the folder's sources to
+                 the Sources phase and its resources to the Resources phase
+Mutants (each must fail its row; checked by hand when the test was written):
+  M1  walk into .xcassets -> row 1
+  M2  ignore exception sets -> row 2
+  M3  take exception sets of every target -> row 3
+"""
+import importlib.util
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+sys.path.insert(0, str(TOOLS))
+spec = importlib.util.spec_from_file_location("xcbuild", TOOLS / "xcbuild.py")
+xcbuild = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(xcbuild)
+
+
+def make_tree(root, files):
+    for rel in files:
+        p = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write("x")
+
+
+WIDGET_FILES = [
+    "Widget.swift", "Helpers/Snapshot.swift", "Bridge.m", "Bridge.h", "Info.plist", "expo-target.config.js",
+    "Assets.xcassets/Contents.json", "Assets.xcassets/a.imageset/Contents.json", "App.icon/icon.json",
+    "en.lproj/Localizable.strings", "data.json", "generated.entitlements", "Base.xcconfig",
+    "Preview Content/Preview.swift",
+]
+
+PBXPROJ = """// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 77;
+	objects = {
+		P0 = {isa = PBXProject; mainGroup = G0; targets = (T1, T2, ); buildConfigurationList = L0; };
+		G0 = {isa = PBXGroup; children = (G1, ); sourceTree = "<group>"; };
+		G1 = {isa = PBXGroup; children = (S1, ); name = "expo:targets"; path = ../targets; sourceTree = "<group>"; };
+		S1 = {isa = PBXFileSystemSynchronizedRootGroup; path = widget; exceptions = (E1, E2, ); explicitFileTypes = {}; explicitFolders = (); sourceTree = "<group>"; };
+		E1 = {isa = PBXFileSystemSynchronizedBuildFileExceptionSet; target = T1; membershipExceptions = ("expo-target.config.js", "Preview Content", ); };
+		E2 = {isa = PBXFileSystemSynchronizedBuildFileExceptionSet; target = T2; membershipExceptions = ("Widget.swift", ); };
+		T1 = {isa = PBXNativeTarget; name = Widget; productType = "com.apple.product-type.app-extension"; buildPhases = (B1, B2, ); fileSystemSynchronizedGroups = (S1, ); buildConfigurationList = L0; };
+		T2 = {isa = PBXNativeTarget; name = Other; productType = "com.apple.product-type.app-extension"; buildPhases = (); fileSystemSynchronizedGroups = (S1, ); buildConfigurationList = L0; };
+		B1 = {isa = PBXSourcesBuildPhase; files = (); };
+		B2 = {isa = PBXResourcesBuildPhase; files = (); };
+		L0 = {isa = XCConfigurationList; buildConfigurations = (C0, ); defaultConfigurationName = Release; };
+		C0 = {isa = XCBuildConfiguration; name = Release; buildSettings = {}; };
+	};
+	rootObject = P0;
+}
+"""
+
+
+def rels(items, root):
+    return sorted(os.path.relpath(p, root) for p, _, _, _ in items)
+
+
+class SyncFolderFiles(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, "widget")
+        make_tree(self.root, WIDGET_FILES)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_row1_classify(self):
+        got = xcbuild.sync_folder_files(self.root)
+        self.assertEqual(rels(got["sources"], self.root),
+                         ["Bridge.m", "Helpers/Snapshot.swift", "Preview Content/Preview.swift", "Widget.swift"])
+        self.assertEqual(rels(got["headers"], self.root), ["Bridge.h"])
+        self.assertEqual(rels(got["resources"], self.root),
+                         ["App.icon", "Assets.xcassets", "Info.plist", "data.json", "en.lproj/Localizable.strings",
+                          "expo-target.config.js"])
+        lproj = {os.path.relpath(p, self.root): lp for p, _, _, lp in got["resources"]}
+        self.assertEqual(lproj["en.lproj/Localizable.strings"], "en")
+        self.assertEqual(lproj["data.json"], "")
+
+    def test_row2_exceptions(self):
+        got = xcbuild.sync_folder_files(self.root, ["expo-target.config.js", "Preview Content/"],
+                                        skip=[os.path.join(self.root, "Info.plist")])
+        self.assertEqual(rels(got["sources"], self.root), ["Bridge.m", "Helpers/Snapshot.swift", "Widget.swift"])
+        self.assertNotIn("Info.plist", rels(got["resources"], self.root))
+        self.assertNotIn("expo-target.config.js", rels(got["resources"], self.root))
+
+
+class ProjectSyncFiles(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = self.tmp.name
+        make_tree(os.path.join(base, "targets", "widget"), WIDGET_FILES)
+        self.ios = os.path.join(base, "ios")
+        os.makedirs(os.path.join(self.ios, "App.xcodeproj"))
+        with open(os.path.join(self.ios, "App.xcodeproj", "project.pbxproj"), "w") as f:
+            f.write(PBXPROJ)
+        self.widget = os.path.join(base, "targets", "widget")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_row3_project(self):
+        proj = xcbuild.Project(os.path.join(self.ios, "App.xcodeproj"))
+        t1, t2 = proj.targets
+        t1.s = xcbuild.Settings([{"SRCROOT": self.ios, "INFOPLIST_FILE": "../targets/widget/Info.plist",
+                                  "CODE_SIGN_ENTITLEMENTS": "../targets/widget/generated.entitlements"}])
+        t2.s = xcbuild.Settings([{"SRCROOT": self.ios}])
+        b = types.SimpleNamespace(sdkroot=None)
+        b.sync_files = types.MethodType(xcbuild.Build.sync_files, b)
+        b.phase_files = types.MethodType(xcbuild.Build.phase_files, b)
+        src = b.phase_files(t1, proj.o["B1"])
+        self.assertEqual(rels([x for x in src if x[0].endswith((".swift", ".m"))], self.widget),
+                         ["Bridge.m", "Helpers/Snapshot.swift", "Widget.swift"])
+        res = rels(b.phase_files(t1, proj.o["B2"]), self.widget)
+        self.assertEqual(res, ["App.icon", "Assets.xcassets", "data.json", "en.lproj/Localizable.strings"])
+        # T2's exception set drops Widget.swift and keeps the rest; T1's exceptions do not apply to it
+        other = rels(b.sync_files(t2)["sources"], self.widget)
+        self.assertNotIn("Widget.swift", other)
+        self.assertIn("Preview Content/Preview.swift", other)
+        # a target with no phases still builds its folder (synthesized Sources and Resources phases)
+        self.assertEqual({ph["isa"] for ph in t2.phases()}, {"PBXSourcesBuildPhase", "PBXResourcesBuildPhase"})
+
+
+if __name__ == "__main__":
+    unittest.main()
