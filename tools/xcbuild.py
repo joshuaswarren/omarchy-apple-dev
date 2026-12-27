@@ -357,13 +357,15 @@ SYNC_HEADERS = (".h", ".hh", ".hpp", ".hxx", ".pch", ".inc", ".ipp", ".tcc")
 SYNC_IGNORED = (".xcconfig", ".entitlements", ".modulemap", ".docc", ".playground", ".xctestplan")
 
 
-def sync_folder_files(root, exceptions=(), explicit_types=None, compiler_flags=None, skip=()):
+def sync_folder_files(root, exceptions=(), explicit_types=None, compiler_flags=None, skip=(), explicit_folders=()):
     """The files of a synchronized folder ROOT for one target, by the phase Xcode builds them in:
     {"sources": [...], "resources": [...], "headers": [...]}, each item (abs path, build settings, ref, lproj).
     EXCEPTIONS: relative paths (files or folders) that are not members of the target. EXPLICIT_TYPES: relative path ->
     file type (explicitFileTypes). COMPILER_FLAGS: relative path -> flags. SKIP: absolute paths left out (the target's
-    Info.plist and entitlements, which Xcode refuses to copy as resources)."""
+    Info.plist and entitlements, which Xcode refuses to copy as resources). EXPLICIT_FOLDERS: relative paths of
+    folders that are one resource, copied whole (explicitFolders), not walked."""
     explicit_types = explicit_types or {}
+    folders = {f.strip("/") for f in explicit_folders if isinstance(f, str)}
     compiler_flags = compiler_flags or {}
     excluded = {e.strip("/") for e in exceptions}
     skip = {os.path.normpath(p) for p in skip if p}
@@ -398,6 +400,12 @@ def sync_folder_files(root, exceptions=(), explicit_types=None, compiler_flags=N
                 continue
             path = os.path.join(d, name)
             rel = f"{rel_d}/{name}" if rel_d else name
+            if os.path.isdir(path) and rel in folders:
+                # a folder reference: one resource, copied as a folder (Payload/config.json stays under Payload/)
+                if not is_excluded(rel) and os.path.normpath(path) not in skip:
+                    ref = {"isa": "PBXFileReference", "path": rel, "explicitFileType": "folder", "synchronized": True}
+                    out["resources"].append((path, {}, ref, lproj))
+                continue
             if os.path.isdir(path) and not name.endswith(SYNC_PACKAGES):
                 if name.endswith(".lproj"):
                     walk(path, rel, name[: -len(".lproj")])
@@ -701,7 +709,9 @@ class Build:
                 exceptions += e.get("membershipExceptions", [])
                 flags.update(e.get("additionalCompilerFlagsByRelativePath", {}) or {})
             types = g.get("explicitFileTypes", {}) or {}
-            got = sync_folder_files(root, exceptions, types if isinstance(types, dict) else {}, flags, skip)
+            folders = g.get("explicitFolders", []) or []
+            got = sync_folder_files(root, exceptions, types if isinstance(types, dict) else {}, flags, skip,
+                                    folders if isinstance(folders, list) else [])
             for k in res:
                 res[k] += got[k]
         t._sync_files = res

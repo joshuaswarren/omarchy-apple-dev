@@ -11,10 +11,15 @@ Rows (expected results written before the code):
   3  project:    Build.sync_files reads the folder of a pbxproj target (path relative to its parent group), honours
                  only the exception sets whose target is this one, and phase_files appends the folder's sources to
                  the Sources phase and its resources to the Resources phase
+  4  folders:    a folder in explicitFolders is one resource, not walked; Build.sync_files reads explicitFolders
+                 from the pbxproj, and resources() copies it whole (Payload/config.json under Payload/ in the bundle,
+                 no config.json at the bundle root)
 Mutants (each must fail its row; checked by hand when the test was written):
   M1  walk into .xcassets -> row 1
   M2  ignore exception sets -> row 2
   M3  take exception sets of every target -> row 3
+  M4  drop the explicit_folders branch in sync_folder_files (walk the folder) -> row 4
+  M5  Build.sync_files does not pass explicitFolders -> row 4
 """
 import importlib.util
 import os
@@ -136,6 +141,69 @@ class ProjectSyncFiles(unittest.TestCase):
         self.assertIn("Preview Content/Preview.swift", other)
         # a target with no phases still builds its folder (synthesized Sources and Resources phases)
         self.assertEqual({ph["isa"] for ph in t2.phases()}, {"PBXSourcesBuildPhase", "PBXResourcesBuildPhase"})
+
+
+TYPED_PBXPROJ = """// !$*UTF8*$!
+{
+\tarchiveVersion = 1;
+\tobjectVersion = 77;
+\tobjects = {
+\t\tP0 = {isa = PBXProject; mainGroup = G0; targets = (T1, ); buildConfigurationList = L0; };
+\t\tG0 = {isa = PBXGroup; children = (S1, ); sourceTree = "<group>"; };
+\t\tS1 = {isa = PBXFileSystemSynchronizedRootGroup; path = Lib; explicitFileTypes = {Generated.src = sourcecode.swift; Bridge.cpp = sourcecode.cpp.objcpp; }; explicitFolders = (Payload, ); sourceTree = "<group>"; };
+\t\tT1 = {isa = PBXNativeTarget; name = Lib; productType = "com.apple.product-type.library.static"; buildPhases = (); fileSystemSynchronizedGroups = (S1, ); buildConfigurationList = L0; };
+\t\tL0 = {isa = XCConfigurationList; buildConfigurations = (C0, ); defaultConfigurationName = Release; };
+\t\tC0 = {isa = XCBuildConfiguration; name = Release; buildSettings = {}; };
+\t};
+\trootObject = P0;
+}
+"""
+TYPED_FILES = ["Lib.swift", "Generated.src", "Bridge.cpp", "Plain.cpp", "Payload/config.json", "Payload/sub/more.json",
+               "data.json"]
+
+
+class ExplicitFolders(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ios = self.tmp.name
+        self.lib = os.path.join(self.ios, "Lib")
+        make_tree(self.lib, TYPED_FILES)
+        os.makedirs(os.path.join(self.ios, "App.xcodeproj"))
+        with open(os.path.join(self.ios, "App.xcodeproj", "project.pbxproj"), "w") as f:
+            f.write(TYPED_PBXPROJ)
+        self.proj = xcbuild.Project(os.path.join(self.ios, "App.xcodeproj"))
+        self.t = self.proj.targets[0]
+        dd = os.path.join(self.ios, "dd")
+        tmp = os.path.join(dd, "Lib.build")
+        self.t.s = xcbuild.Settings([{
+            "SRCROOT": self.ios, "TARGET_TEMP_DIR": tmp, "BUILT_PRODUCTS_DIR": os.path.join(dd, "Products"),
+            "CONFIGURATION_BUILD_DIR": os.path.join(dd, "Products"), "TARGET_BUILD_DIR": os.path.join(dd, "Products"),
+            "DERIVED_FILE_DIR": tmp + "/DerivedSources", "DERIVED_SOURCES_DIR": tmp + "/DerivedSources",
+            "OBJECT_FILE_DIR_normal": tmp + "/Objects-normal", "SWIFT_MODULE_NAME": "Lib",
+            "SWIFT_OBJC_INTERFACE_HEADER_NAME": "Lib-Swift.h", "EXECUTABLE_PATH": "libLib.a"}])
+        self.t.deps = []
+        b = types.SimpleNamespace(sdkroot=None, dd=dd, arch="arm64", os="ios", env="simulator", swiftc="swiftc",
+                                  sdk="iphonesimulator", platform_dir=self.ios, dt_key="IPHONEOS_DEPLOYMENT_TARGET")
+        b.sync_files = types.MethodType(xcbuild.Build.sync_files, b)
+        b.phase_files = types.MethodType(xcbuild.Build.phase_files, b)
+        self.b = b
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_row4_explicit_folders(self):
+        got = xcbuild.sync_folder_files(self.lib, explicit_folders=["Payload"])
+        self.assertEqual(rels(got["resources"], self.lib), ["Generated.src", "Payload", "data.json"])
+        # read from the pbxproj, and copied whole into the bundle
+        res = self.b.sync_files(self.t)["resources"]
+        self.assertEqual(rels(res, self.lib), ["Payload", "data.json"])
+        dest = os.path.join(self.ios, "Lib.bundle")
+        xcbuild.resources({"dest": dest, "platform_dir": self.ios, "sdk": "iphonesimulator", "min": "17.0",
+                           "files": [(p, "", lp) for p, _, _, lp in res]})
+        self.assertTrue(os.path.isfile(os.path.join(dest, "Payload", "config.json")))
+        self.assertTrue(os.path.isfile(os.path.join(dest, "Payload", "sub", "more.json")))
+        self.assertFalse(os.path.exists(os.path.join(dest, "config.json")))
+        self.assertFalse(os.path.exists(os.path.join(dest, "more.json")))
 
 
 if __name__ == "__main__":
