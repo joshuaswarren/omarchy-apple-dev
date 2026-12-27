@@ -27,12 +27,16 @@ Rows (expected results written before the code):
                   "does not exist" and skipped it: a build that succeeded without the extension)
   7  synced:      a synchronized-folder extension that lists only a Frameworks phase (t.phases() appends the
                   synthesized Sources phase after it) compiles its folder's file before it links
+  8  vendored:    the app's copy phase embeds a vendored Vendor/Widget.appex while the Widget target makes a
+                  Widget.appex: the copy source stays the vendored file and the copy does not wait on the widget's
+                  done stamp (8a: sourceTree SOURCE_ROOT, 8b: <group>)
 Mutants (each must fail its row; checked by hand when the test was written):
   M1  walk t.phases() in order -> rows 1 and 7
   M2  drop the product_owner branch of the copy phase -> rows 2, 4, 5b and 6
   M3  done stamp back to `stamp ||` -> rows 3 and 5
   M4  done stamp's implicit inputs back to `prev` alone (no linked product) -> rows 5a and 5b
   M5  copy source left as the phase's path (drop `p = owner.product_path`) -> row 6
+  M6  product_target without the provenance check (any file of the product's name) -> rows 8a and 8b
 """
 import importlib.util
 import json
@@ -61,20 +65,22 @@ PBXPROJ = """// !$*UTF8*$!
 \tobjectVersion = 77;
 \tobjects = {
 \t\tP0 = {isa = PBXProject; mainGroup = G0; targets = (TA, TW, ); buildConfigurationList = L0; };
-\t\tG0 = {isa = PBXGroup; children = (FA, FW, FR, PA, PW, @GROUPS@); sourceTree = "<group>"; };
+\t\tG0 = {isa = PBXGroup; children = (FA, FW, FR, PA, PW, FV, @GROUPS@); sourceTree = "<group>"; };
 \t\tFA = {isa = PBXFileReference; path = "App/main.c"; sourceTree = "<group>"; };
 \t\tFW = {isa = PBXFileReference; path = "Widget/widget.c"; sourceTree = "<group>"; };
 \t\tFR = {isa = PBXFileReference; lastKnownFileType = text.json; path = "Widget/data.json"; sourceTree = "<group>"; };
 \t\tPA = {isa = PBXFileReference; explicitFileType = wrapper.application; path = App.app; sourceTree = BUILT_PRODUCTS_DIR; };
 \t\tPW = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = Widget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+\t\tFV = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = "Vendor/Widget.appex"; sourceTree = @VENDOR_TREE@; };
 \t\tBA = {isa = PBXBuildFile; fileRef = FA; };
 \t\tBW = {isa = PBXBuildFile; fileRef = FW; };
 \t\tBR = {isa = PBXBuildFile; fileRef = FR; };
 \t\tBE = {isa = PBXBuildFile; fileRef = PW; };
+\t\tBV = {isa = PBXBuildFile; fileRef = FV; };
 \t\tTA = {isa = PBXNativeTarget; name = App; productType = "com.apple.product-type.application"; productReference = PA; buildPhases = (A1, A2, A3, ); dependencies = (D1, ); buildConfigurationList = L1; };
 \t\tA1 = {isa = PBXSourcesBuildPhase; files = (BA, ); };
 \t\tA2 = {isa = PBXFrameworksBuildPhase; files = (); };
-\t\tA3 = {isa = PBXCopyFilesBuildPhase; dstPath = ""; dstSubfolderSpec = 13; name = "Embed Foundation Extensions"; files = (BE, ); };
+\t\tA3 = {isa = PBXCopyFilesBuildPhase; dstPath = ""; dstSubfolderSpec = 13; name = "Embed Foundation Extensions"; files = (@EMBED@); };
 \t\tD1 = {isa = PBXTargetDependency; target = TW; };
 \t\tTW = {isa = PBXNativeTarget; name = Widget; productType = "com.apple.product-type.app-extension"; productReference = PW; buildPhases = (@PHASES@); @SYNCED@buildConfigurationList = L2; };
 \t\tW1 = {isa = PBXFrameworksBuildPhase; files = (); };
@@ -93,8 +99,9 @@ PBXPROJ = """// !$*UTF8*$!
 """
 
 
-def pbxproj(phases="W1, W2, W3, ", resources="", settings="", synced=False):
+def pbxproj(phases="W1, W2, W3, ", resources="", settings="", synced=False, embed="BE, ", vendor_tree="SOURCE_ROOT"):
     return (PBXPROJ.replace("@PHASES@", phases).replace("@RESOURCES@", resources).replace("@SETTINGS@", settings)
+            .replace("@EMBED@", embed).replace("@VENDOR_TREE@", f'"{vendor_tree}"')
             .replace("@GROUPS@", "S1, " if synced else "")
             .replace("@SYNCED@", "fileSystemSynchronizedGroups = (S1, ); " if synced else ""))
 
@@ -247,6 +254,26 @@ class SyncedFrameworksOnly(Fixture):
         _, explicit, _, order = self.rule(self.exe)
         self.assertTrue(any(p.endswith("/synced.o") for p in explicit), f"link inputs: {explicit}")
         self.assertTrue(any(re.search(r"/sources-\d+\.stamp$", p) for p in order), f"link waits on: {order}")
+
+
+class VendoredCopySource(Fixture):
+    # the app embeds a vendored Vendor/Widget.appex (a source file, not a product) while the Widget target makes a
+    # Widget.appex of its own: the copy keeps the vendored file and does not wait on the Widget target
+    TEXT = pbxproj(embed="BV, ")
+
+    def test_row8a_vendored_copy_source_kept(self):
+        vendored = os.path.join(self.base, "Vendor", "Widget.appex")
+        _, explicit, implicit, order = self.app_copy()
+        with open(explicit[0]) as f:
+            data = json.load(f)
+        self.assertEqual([src for src, _ in data["copies"]], [vendored])
+        self.assertNotIn(self.g.done[self.widget], implicit + order)
+
+
+class VendoredGroupCopySource(Fixture):
+    # the same vendored file, its path relative to its group
+    TEXT = pbxproj(embed="BV, ", vendor_tree="<group>")
+    test_row8b_vendored_group_copy_source_kept = VendoredCopySource.test_row8a_vendored_copy_source_kept
 
 
 if __name__ == "__main__":

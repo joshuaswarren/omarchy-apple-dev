@@ -622,11 +622,22 @@ class Build:
                 continue
             for bf in ph.get("files", []):
                 ref = t.proj.o.get(t.proj.o.get(bf, {}).get("fileRef", ""), {})
-                name = os.path.basename(ref.get("path", ""))
-                owner = self.product_owner.get(name)
-                if owner and owner is not t and owner not in deps:
+                owner = self.product_target(t, ref.get("path", ""), ref)
+                if owner and owner not in deps:
                     deps.append(owner)
         t.deps = deps
+
+    def product_target(self, t, path, ref):
+        """The other target whose product a phase file names, or None. The file name finds the target; only a reference
+        to a built product counts: that target's own productReference, or one in BUILT_PRODUCTS_DIR (another project's
+        product: a PBXReferenceProxy, CocoaPods' libPods-App.a). A vendored file of the same name (SOURCE_ROOT,
+        <group>, <absolute>) is that file, not the other target's product"""
+        owner = self.product_owner.get(os.path.basename(path or ""))
+        if owner is None or owner is t:
+            return None
+        if ref is owner.proj.o.get(owner.t.get("productReference", "")) or ref.get("sourceTree") == "BUILT_PRODUCTS_DIR":
+            return owner
+        return None
 
     def closure(self, root):
         order, seen = [], set()
@@ -1176,8 +1187,8 @@ class Gen:
             elif isa == "PBXFrameworksBuildPhase":
                 for path, fs, ref, _ in b.phase_files(t, ph):
                     # a product of another target: where that target puts it (CocoaPods gives each pod its own dir)
-                    owner = b.product_owner.get(os.path.basename(path))
-                    if owner is not None and owner is not t and getattr(owner, "product_path", None):
+                    owner = b.product_target(t, path, ref)
+                    if owner is not None and getattr(owner, "product_path", None):
                         path = owner.product_path
                     link_inputs.append(path)
                 if kind in ("static",) and objs:
@@ -1234,12 +1245,12 @@ class Gen:
                 dst = os.path.join(s.get("TARGET_BUILD_DIR") if str(ph.get("dstSubfolderSpec")) != "16" else s.get("TARGET_BUILD_DIR"), dst_sub or "", s.expand(ph.get("dstPath", "")))
                 copies = []
                 after, owners = [], []
-                for p, _, _, _ in b.phase_files(t, ph):
+                for p, _, ref, _ in b.phase_files(t, ph):
                     # another target's product (an .appex in Embed Foundation Extensions, a framework): copy it from
                     # where that target puts it (its own CONFIGURATION_BUILD_DIR), after that target is done, a
-                    # bundle directory has no rule of its own
-                    owner = b.product_owner.get(os.path.basename(p))
-                    if owner is not None and owner is not t and owner in self.done:
+                    # bundle directory has no rule of its own. A vendored file of the same name stays as it is
+                    owner = b.product_target(t, p, ref)
+                    if owner is not None and owner in self.done:
                         if getattr(owner, "product_path", None):
                             p = owner.product_path
                         owners.append(self.done[owner])
