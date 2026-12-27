@@ -1323,7 +1323,8 @@ def resources(d):
         out_dir = os.path.join(dst, f"{lproj}.lproj") if lproj else dst
         os.makedirs(out_dir, exist_ok=True)
         ext = os.path.splitext(name)[1]
-        if ext == ".xcassets":
+        if ext == ".xcassets" or ext == ".icon":
+            # an Icon Composer .icon goes to actool with the catalogs, as in Xcode (Assets.car + CFBundleIcons)
             catalogs.append(path)
         elif ext in (".storyboard", ".xib"):
             ib = os.path.join(bindir, "ibtool")
