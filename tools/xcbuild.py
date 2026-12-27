@@ -591,7 +591,16 @@ class Build:
                 layers += xcconfig_layers(load_xcconfig(path, self.ctx), self.ctx) if path else [{}]
             layers.append(layer(c.get("buildSettings", {}), self.ctx))
         layers.append(dict(self.overrides))
-        return Settings(layers)
+        s = Settings(layers)
+        # Xcode derives AppIdentifierPrefix / TeamIdentifierPrefix from DEVELOPMENT_TEAM; settings may build on them
+        # (KEYCHAIN_GROUP = $(AppIdentifierPrefix)com.example.shared), so they go in the defaults layer before anything
+        # is expanded and cached. DEVELOPMENT_TEAM can come from any layer, hence resolved first, then the cache dropped.
+        # With no team they stay unset (empty, as before); a project that sets them itself still wins.
+        team = s.get("DEVELOPMENT_TEAM")
+        if team:
+            layers[0].update({"AppIdentifierPrefix": team + ".", "TeamIdentifierPrefix": team + "."})
+            s.cache.clear()
+        return s
 
     # --- dependencies
 
@@ -1261,9 +1270,8 @@ class Gen:
             xcent = os.path.join(tmp, f"{s.get('FULL_PRODUCT_NAME')}.xcent")
             sign_stamp = os.path.join(stamps, "sign.stamp")
             env_all = {k: s.get(k) for k in s.keys() if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k)}
-            team = s.get("DEVELOPMENT_TEAM")
             for k in ("AppIdentifierPrefix", "TeamIdentifierPrefix"):
-                env_all.setdefault(k, team + "." if team else "")
+                env_all.setdefault(k, "")  # set by settings_for when there is a DEVELOPMENT_TEAM
             env_all.setdefault("PRODUCT_BUNDLE_IDENTIFIER", s.get("PRODUCT_BUNDLE_IDENTIFIER"))
             st = self.step(t, "entitlements", {"src": ent or "", "xcent": xcent, "settings": env_all, "exe": exe_path,
                                                "stamp": sign_stamp, "rcodesign": shutil.which("rcodesign") or ""})

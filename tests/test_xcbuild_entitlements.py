@@ -20,6 +20,11 @@ Rows (expected results written before the code):
                 entitlements, then it warns that they may survive; it never fails
   8  rerun:     the generated ninja reruns the sign step when CODE_SIGN_ENTITLEMENTS goes away (the step file, the
                 statement's explicit input, is rewritten), and has no work to do when nothing changed (real ninja)
+  9  prefix:    with DEVELOPMENT_TEAM = ABCDE12345, a target setting
+                KEYCHAIN_GROUP = $(AppIdentifierPrefix)com.example.shared used as $(KEYCHAIN_GROUP) in the
+                entitlements gives ABCDE12345.com.example.shared in the .xcent (the
+                prefix is a setting before dependent settings are expanded and cached); with no team the prefix is
+                empty and unset, as before
 rcodesign 0.29.0, checked by hand: `rcodesign sign` with no --entitlements-xml-file on an executable signed with
 entitlements keeps them; with an empty plist it replaces them with an empty set. Hence row 5/6 pass the empty .xcent.
 Mutants (each must fail its row; checked by hand when the test was written):
@@ -32,6 +37,9 @@ Mutants (each must fail its row; checked by hand when the test was written):
   M7  restore `and ent` in Gen's condition (no step without CODE_SIGN_ENTITLEMENTS) -> rows 6, 8
   M8  warn whenever rcodesign is missing, entitlements or not -> row 7
   M9  Gen.step() never rewrites an existing step file -> row 8
+  M10 seed the prefixes only into the step's settings (setdefault after Settings has resolved KEYCHAIN_GROUP, as in
+      cd49e2b) -> row 9
+  M11 seed an empty prefix when there is no DEVELOPMENT_TEAM -> row 9 (no team)
 """
 import contextlib
 import importlib.util
@@ -196,7 +204,7 @@ ENT_SETTING = 'CODE_SIGN_ENTITLEMENTS = "App/App.entitlements"; '
 
 
 class Wired(unittest.TestCase):
-    def generate(self, sdk, base=None, ent_setting=ENT_SETTING):
+    def generate(self, sdk, base=None, ent_setting=ENT_SETTING, ents=ENTITLEMENTS, team="ABCDE12345"):
         if base is None:
             base = tempfile.mkdtemp()
             self.addCleanup(shutil.rmtree, base)
@@ -207,12 +215,13 @@ class Wired(unittest.TestCase):
         proj = os.path.join(base, "App.xcodeproj")
         os.makedirs(proj, exist_ok=True)
         with open(os.path.join(proj, "project.pbxproj"), "w") as f:
-            f.write(PBXPROJ.replace("@ENT@", ent_setting))
+            f.write(PBXPROJ.replace("@ENT@", ent_setting).replace("DEVELOPMENT_TEAM = ABCDE12345; ",
+                                                                  f"DEVELOPMENT_TEAM = {team}; " if team else ""))
         os.makedirs(os.path.join(base, "App"), exist_ok=True)
         with open(os.path.join(base, "App", "main.c"), "w") as f:
             f.write("int main(void) { return 0; }\n")
         with open(os.path.join(base, "App", "App.entitlements"), "wb") as f:
-            plistlib.dump(ENTITLEMENTS, f)
+            plistlib.dump(ents, f)
         with mock.patch.dict(os.environ, {"DARWIN_SDK_BUNDLE": bundle}):
             a = xcbuild.parse_args(["-project", proj, "-sdk", sdk, "-configuration", "Release",
                                     "-derivedDataPath", os.path.join(base, "dd")])
@@ -259,6 +268,35 @@ class Wired(unittest.TestCase):
         self.assertEqual(data["src"], "")
         done = [l for l in lines if l.startswith(f"build {xcbuild.nesc(g.done[app])}:")]
         self.assertTrue(done and xcbuild.nesc(data["stamp"]) in done[0], done)
+
+    def xcent_through_settings(self, team):
+        # a target setting built on the prefix, used by the entitlements: Settings resolves (and caches) it, so the
+        # prefix has to be one of its settings, not added to the step's settings afterwards
+        ents = {"keychain-access-groups": ["$(KEYCHAIN_GROUP)"],
+                "application-identifier": "$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)"}
+        setting = ENT_SETTING + 'KEYCHAIN_GROUP = "$(AppIdentifierPrefix)com.example.shared"; '
+        lines, _, app, steps, d = self.generate("iphoneos", ent_setting=setting, ents=ents, team=team)
+        _, data, _ = self.sign_statement(lines, d, steps)
+        exe = data["exe"]
+        os.makedirs(os.path.dirname(exe), exist_ok=True)
+        with open(exe, "wb") as f:
+            f.write(macho())
+        with contextlib.redirect_stderr(io.StringIO()):
+            xcbuild.sign_entitlements(dict(data, rcodesign=""))
+        with open(data["xcent"], "rb") as f:
+            return plistlib.load(f), app
+
+    def test_row9_prefix_seeded_before_dependent_settings(self):
+        xcent, app = self.xcent_through_settings("ABCDE12345")
+        self.assertEqual(xcent, {"keychain-access-groups": ["ABCDE12345.com.example.shared"],
+                                 "application-identifier": "ABCDE12345.com.example.app"})
+        self.assertEqual(app.s.get("TeamIdentifierPrefix"), "ABCDE12345.")
+
+    def test_row9_no_team_empty_prefix(self):
+        xcent, app = self.xcent_through_settings("")
+        self.assertEqual(xcent, {"keychain-access-groups": ["com.example.shared"],
+                                 "application-identifier": "com.example.app"})
+        self.assertNotIn("AppIdentifierPrefix", app.s.keys())
 
     @unittest.skipUnless(shutil.which("ninja"), "ninja is not installed")
     def test_row8_ninja_reruns_sign_step_when_setting_goes_away(self):
