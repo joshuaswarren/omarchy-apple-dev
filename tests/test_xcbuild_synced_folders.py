@@ -24,7 +24,9 @@ Rows (expected results written before the code):
                  next to Sub/Helper.swift: swiftc refuses 'filename "Helper.swift" used twice')
   7  inputs:     a folder resource (explicitFolders Payload) is a ninja input with its subfolders and files: on a real
                  ninja edge, editing Payload/config.json runs the step again, and so does adding Payload/sub/new.json
-                 (the folder's mtime); nothing changed, nothing runs. Skipped without ninja
+                 (the folder's mtime), and so does editing hidden Payload/.settings.json or a file under
+                 Payload/.well-known (copytree copies them; their folder's mtime does not change); the inputs under
+                 Payload are exactly what resources() copies; nothing changed, nothing runs. Skipped without ninja
 Mutants (each must fail its row; checked by hand when the test was written):
   M1  walk into .xcassets -> row 1
   M2  ignore exception sets -> row 2
@@ -39,6 +41,7 @@ Mutants (each must fail its row; checked by hand when the test was written):
   M11 Resources inputs are only the phase's files (os.path.isfile, as before) -> row 7
   M12 resource_inputs leaves out subfolders -> row 7
   M13 resource_inputs leaves out the folder itself -> row 7
+  M14 resource_inputs skips dot entries again (not x.startswith(".")) -> row 7
 """
 import importlib.util
 import json
@@ -282,13 +285,24 @@ class ExplicitFoldersAndTypes(unittest.TestCase):
         self.assertEqual(len(set(base)), len(base), base)
 
     def test_row7_folder_resource_inputs(self):
+        # hidden payload that resources() copies too (copytree takes every entry)
+        make_tree(self.lib, ["Payload/.settings.json", "Payload/.well-known/apple-app-site-association"])
         g = xcbuild.Gen(self.b, self.ios)
         g.hmaps = lambda t: []
         g.target(self.t)
         line = next(x for x in g.lines if x.startswith("build ") and "resources-" in x.split(":")[0])
         ins = line.split(" | ", 1)[1].split(" || ")[0]
-        for rel in ("Payload", "Payload/sub", "Payload/config.json", "Payload/sub/more.json", "data.json"):
+        for rel in ("Payload", "Payload/sub", "Payload/config.json", "Payload/sub/more.json", "data.json",
+                    "Payload/.settings.json", "Payload/.well-known", "Payload/.well-known/apple-app-site-association"):
             self.assertIn(xcbuild.nesc(os.path.join(self.lib, rel)), ins.split(" "))
+        # the inputs under Payload are exactly what resources() copies into the bundle
+        dest = os.path.join(self.ios, "Lib.bundle")
+        xcbuild.resources({"dest": dest, "platform_dir": self.ios, "sdk": "iphonesimulator", "min": "17.0",
+                           "files": [(os.path.join(self.lib, "Payload"), "", "")]})
+        copied = sorted(os.path.relpath(os.path.join(d, x), dest) for d, ds, ns in os.walk(dest) for x in ds + ns)
+        tracked = sorted(os.path.relpath(xcbuild.unesc(x), self.lib) for x in ins.split(" ")
+                         if xcbuild.unesc(x).startswith(os.path.join(self.lib, "Payload")))
+        self.assertEqual(tracked, copied)
         ninja = shutil.which("ninja")
         if not ninja:
             self.skipTest("ninja not installed")
@@ -320,6 +334,11 @@ class ExplicitFoldersAndTypes(unittest.TestCase):
         tick(os.path.join(self.lib, "Payload", "sub", "new.json"))
         tick(os.path.join(self.lib, "Payload", "sub"))
         self.assertEqual([runs(), runs()], [3, 3])
+        # editing a hidden file runs it again (its folder's mtime does not change), at the top and in a dot folder
+        tick(os.path.join(self.lib, "Payload", ".settings.json"))
+        self.assertEqual([runs(), runs()], [4, 4])
+        tick(os.path.join(self.lib, "Payload", ".well-known", "apple-app-site-association"))
+        self.assertEqual([runs(), runs()], [5, 5])
 
 
 if __name__ == "__main__":

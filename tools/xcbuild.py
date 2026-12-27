@@ -1310,7 +1310,9 @@ class Gen:
 def resource_inputs(paths):
     """The ninja inputs of a Resources phase: its files, and for a resource that is a folder (an explicitFolders
     folder, an .xcassets or .icon package), the folder, its subfolders and every file under them, so an edit inside
-    it, or a file added or removed (the folder's mtime), copies it again. Dot entries (.git, .DS_Store) are left out."""
+    it, or a file added or removed (the folder's mtime), copies it again. Every entry counts, dot entries too
+    (.settings.json, .well-known/...): resources() copies a folder with an unfiltered copytree, so the inputs are the
+    entries it copies, and an edit to a hidden file (which leaves its folder's mtime alone) copies it again."""
     ins = []
     for p in paths:
         if os.path.isfile(p):
@@ -1318,9 +1320,9 @@ def resource_inputs(paths):
         elif os.path.isdir(p):
             ins.append(p)
             for d, dirs, names in os.walk(p):
-                dirs[:] = sorted(x for x in dirs if not x.startswith("."))
+                dirs.sort()
                 ins += [os.path.join(d, x) for x in dirs]
-                ins += [os.path.join(d, x) for x in sorted(names) if not x.startswith(".")]
+                ins += [os.path.join(d, x) for x in sorted(names)]
     return ins
 
 
