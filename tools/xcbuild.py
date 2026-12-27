@@ -270,7 +270,9 @@ class Project:
         self.o = data["objects"]
         self.root = self.o[data["rootObject"]]
         self.parent = {}
+        self.ids = {}  # id(object dict) -> its object id
         for k, v in self.o.items():
+            self.ids[id(v)] = k
             for c in v.get("children", []) if isinstance(v, dict) else []:
                 self.parent[c] = k
         self.src_root = os.path.normpath(os.path.join(self.dir, self.root.get("projectDirPath", "") or ""))
@@ -305,6 +307,15 @@ class Project:
             return os.path.normpath(os.path.join(base, p)) if p else base
         # a setting name: resolved by the caller (rare in CocoaPods projects)
         return None
+
+    BUILT = "\0BUILT_PRODUCTS_DIR"  # stands in for the products dir: no real path starts with it
+
+    def in_built_products(self, ref):
+        """Whether a file reference (its object dict) lies in BUILT_PRODUCTS_DIR: its own sourceTree, or a <group>
+        path inside a group that is (ref_path's own walk up the parent groups, so the answer matches the path)"""
+        rid = self.ids.get(id(ref))
+        p = self.ref_path(rid, self.BUILT) if rid else None
+        return p is not None and (p == self.BUILT or p.startswith(self.BUILT + "/"))
 
     def config(self, list_id, name):
         cl = self.o[list_id]
@@ -629,13 +640,14 @@ class Build:
 
     def product_target(self, t, path, ref):
         """The other target whose product a phase file names, or None. The file name finds the target; only a reference
-        to a built product counts: that target's own productReference, or one in BUILT_PRODUCTS_DIR (another project's
-        product: a PBXReferenceProxy, CocoaPods' libPods-App.a). A vendored file of the same name (SOURCE_ROOT,
-        <group>, <absolute>) is that file, not the other target's product"""
+        to a built product counts: that target's own productReference, or one in BUILT_PRODUCTS_DIR, directly or through
+        its groups (another project's product: a PBXReferenceProxy, CocoaPods' libPods-App.a; a <group> file in a
+        BUILT_PRODUCTS_DIR group). A vendored file of the same name (SOURCE_ROOT, <absolute>, <group> under a source
+        group) is that file, not the other target's product"""
         owner = self.product_owner.get(os.path.basename(path or ""))
         if owner is None or owner is t:
             return None
-        if ref is owner.proj.o.get(owner.t.get("productReference", "")) or ref.get("sourceTree") == "BUILT_PRODUCTS_DIR":
+        if ref is owner.proj.o.get(owner.t.get("productReference", "")) or t.proj.in_built_products(ref):
             return owner
         return None
 
