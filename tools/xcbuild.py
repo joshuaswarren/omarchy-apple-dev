@@ -1248,6 +1248,24 @@ class Gen:
             L.append(f"build {nesc(info)}: step {nesc(st)}" + (" | " + nesc(ip) if ip and os.path.exists(ip) else "") + " || " + " ".join(nesc(x) for x in prev))
             L.append(f"  desc = Info.plist {s.get('FULL_PRODUCT_NAME')}")
             prev.append(info)
+        # entitlements: Xcode signs the bundle with CODE_SIGN_ENTITLEMENTS ($(VAR)s resolved), even an unsigned-identity
+        # device build gets them ad hoc. Installers that provision from the binary (xtool reads the entitlements of
+        # each executable's signature to register capabilities and App Groups) need them there.
+        ent = s.get("CODE_SIGN_ENTITLEMENTS")
+        if kind in ("app", "appex") and ent and not b.env and s.yes("CODE_SIGNING_ALLOWED", True) and exe_path:
+            ent = ent if os.path.isabs(ent) else os.path.join(s.get("SRCROOT"), ent)
+            xcent = os.path.join(tmp, f"{s.get('FULL_PRODUCT_NAME')}.xcent")
+            sign_stamp = os.path.join(stamps, "sign.stamp")
+            env_all = {k: s.get(k) for k in s.keys() if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k)}
+            team = s.get("DEVELOPMENT_TEAM")
+            for k in ("AppIdentifierPrefix", "TeamIdentifierPrefix"):
+                env_all.setdefault(k, team + "." if team else "")
+            env_all.setdefault("PRODUCT_BUNDLE_IDENTIFIER", s.get("PRODUCT_BUNDLE_IDENTIFIER"))
+            st = self.step(t, "entitlements", {"src": ent, "xcent": xcent, "settings": env_all, "exe": exe_path,
+                                               "stamp": sign_stamp, "rcodesign": shutil.which("rcodesign") or ""})
+            L.append(f"build {nesc(sign_stamp)}: step {nesc(st)} | " + " ".join(nesc(x) for x in ([ent] if os.path.exists(ent) else []) + ([product] if product else []) + prev))
+            L.append(f"  desc = Sign {s.get('FULL_PRODUCT_NAME')} (ad hoc, entitlements)")
+            prev.append(sign_stamp)
         L.append(f"build {nesc(final)}: stamp || " + " ".join(nesc(x) for x in prev))
         self.done[t] = final
         if product:
@@ -1415,6 +1433,9 @@ def run_step(path):
         touch(d["stamp"])
     elif k == "infoplist":
         infoplist(d)
+    elif k == "entitlements":
+        sign_entitlements(d)
+        touch(d["stamp"])
     else:
         die(f"unknown step {k}")
 
@@ -1478,6 +1499,29 @@ def resources(d):
         if r.returncode != 0:
             sys.stderr.write(r.stdout + r.stderr)
             die("actool failed for " + ", ".join(catalogs))
+
+
+def sign_entitlements(d):
+    """CODE_SIGN_ENTITLEMENTS with $(VAR)s resolved, written as the .xcent Xcode makes, and the executable signed ad
+    hoc with it (rcodesign). Only the Mach-O is signed: the bundle is sealed later by whoever signs it for real
+    (xtool, sign-dev.sh, ship.sh), which read the entitlements from here."""
+    with open(d["src"], "rb") as f:
+        ents = plistlib.load(f)
+    ents = plist_expand(ents, d["settings"])
+    os.makedirs(os.path.dirname(d["xcent"]), exist_ok=True)
+    with open(d["xcent"], "wb") as f:
+        plistlib.dump(ents, f, fmt=plistlib.FMT_XML)
+    if not ents:
+        return
+    if not d.get("rcodesign"):
+        sys.stderr.write(f"xcbuild: warning: rcodesign is not installed; {os.path.basename(d['exe'])} carries no "
+                         f"entitlements ({', '.join(ents)}), so an installer cannot provision them\n")
+        return
+    r = subprocess.run([d["rcodesign"], "sign", "--entitlements-xml-file", d["xcent"], d["exe"]],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        die(f"rcodesign could not sign {d['exe']} with {d['xcent']}")
 
 
 def plist_expand(v, settings):
