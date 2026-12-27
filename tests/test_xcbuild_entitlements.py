@@ -12,11 +12,26 @@ Rows (expected results written before the code):
                 rcodesign; the executable is a hand-made thin arm64 Mach-O, no Apple-derived data)
   4  wired:     Gen adds the entitlements step to a device (iphoneos) app target with CODE_SIGN_ENTITLEMENTS, after the
                 link and before the target's done stamp; a simulator build gets no such step
+  5  emptied:   the entitlements file emptied after a signed build -> the re-sign leaves no App Group in the signature
+                (rcodesign; reused derived data must not keep stale entitlements)
+  6  removed:   CODE_SIGN_ENTITLEMENTS removed -> Gen still emits the step (src "") for the device app, and the re-sign
+                of an executable signed with the group strips it (rcodesign)
+  7  quiet:     without rcodesign and with no entitlements it is silent, unless the previous build's .xcent had
+                entitlements, then it warns that they may survive; it never fails
+  8  rerun:     the generated ninja reruns the sign step when CODE_SIGN_ENTITLEMENTS goes away (the step file, the
+                statement's explicit input, is rewritten), and has no work to do when nothing changed (real ninja)
+rcodesign 0.29.0, checked by hand: `rcodesign sign` with no --entitlements-xml-file on an executable signed with
+entitlements keeps them; with an empty plist it replaces them with an empty set. Hence row 5/6 pass the empty .xcent.
 Mutants (each must fail its row; checked by hand when the test was written):
   M1  dump the entitlements without plist_expand -> row 1
   M2  die() when rcodesign is missing -> row 2
   M3  drop --entitlements-xml-file from the rcodesign call -> row 3
   M4  sign every app target (drop the `not b.env` and CODE_SIGNING_ALLOWED checks) -> row 4
+  M5  restore `if not ents: return` before signing -> rows 5, 6, 7
+  M6  pass --entitlements-xml-file only when there are entitlements -> rows 5, 6
+  M7  restore `and ent` in Gen's condition (no step without CODE_SIGN_ENTITLEMENTS) -> rows 6, 8
+  M8  warn whenever rcodesign is missing, entitlements or not -> row 7
+  M9  Gen.step() never rewrites an existing step file -> row 8
 """
 import contextlib
 import importlib.util
@@ -116,6 +131,44 @@ class SignEntitlements(unittest.TestCase):
         self.assertIn("group.com.example.app", r.stdout)
         self.assertIn("ABCDE12345.com.example.app", r.stdout)
 
+    def signature(self):
+        r = subprocess.run(["rcodesign", "print-signature-info", self.exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    @unittest.skipUnless(shutil.which("rcodesign"), "rcodesign is not installed")
+    def test_row5_emptied_plist_strips_entitlements(self):
+        rc = shutil.which("rcodesign")
+        self.run_step(rcodesign=rc)
+        self.assertIn("group.com.example.app", self.signature())
+        with open(self.src, "wb") as f:
+            plistlib.dump({}, f)
+        self.run_step(rcodesign=rc)
+        sig = self.signature()
+        self.assertNotIn("group.com.example.app", sig)
+        self.assertNotIn("com.apple.security.application-groups", sig)
+        with open(self.step["xcent"], "rb") as f:
+            self.assertEqual(plistlib.load(f), {})
+
+    @unittest.skipUnless(shutil.which("rcodesign"), "rcodesign is not installed")
+    def test_row6_removed_setting_strips_entitlements(self):
+        rc = shutil.which("rcodesign")
+        self.run_step(rcodesign=rc)
+        self.assertIn("group.com.example.app", self.signature())
+        self.run_step(rcodesign=rc, src="")
+        sig = self.signature()
+        self.assertNotIn("group.com.example.app", sig)
+        self.assertNotIn("ABCDE12345.com.example.app", sig)
+
+    def test_row7_no_rcodesign_no_entitlements_is_quiet(self):
+        self.assertEqual(self.run_step(rcodesign="", src=""), "")
+        with open(self.exe, "rb") as f:
+            self.assertEqual(f.read(), macho())
+        self.run_step(rcodesign="")
+        err = self.run_step(rcodesign="", src="")
+        self.assertIn("may still carry the entitlements of an earlier build", err)
+        self.assertIn("com.apple.security.application-groups", err)
+
 
 PBXPROJ = """// !$*UTF8*$!
 {
@@ -132,25 +185,30 @@ PBXPROJ = """// !$*UTF8*$!
 \t\tL0 = {isa = XCConfigurationList; buildConfigurations = (C0, ); defaultConfigurationName = Release; };
 \t\tL1 = {isa = XCConfigurationList; buildConfigurations = (C1, ); defaultConfigurationName = Release; };
 \t\tC0 = {isa = XCBuildConfiguration; name = Release; buildSettings = {}; };
-\t\tC1 = {isa = XCBuildConfiguration; name = Release; buildSettings = {CODE_SIGN_ENTITLEMENTS = "App/App.entitlements"; PRODUCT_BUNDLE_IDENTIFIER = com.example.app; DEVELOPMENT_TEAM = ABCDE12345; }; };
+\t\tC1 = {isa = XCBuildConfiguration; name = Release; buildSettings = {@ENT@PRODUCT_BUNDLE_IDENTIFIER = com.example.app; DEVELOPMENT_TEAM = ABCDE12345; }; };
 \t};
 \trootObject = P0;
 }
 """
 
 
+ENT_SETTING = 'CODE_SIGN_ENTITLEMENTS = "App/App.entitlements"; '
+
+
 class Wired(unittest.TestCase):
-    def generate(self, sdk):
-        base = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, base)
+    def generate(self, sdk, base=None, ent_setting=ENT_SETTING):
+        if base is None:
+            base = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, base)
         bundle = os.path.join(base, "sdk")
         for plat in ("iPhoneOS", "iPhoneSimulator"):
-            os.makedirs(os.path.join(bundle, f"Developer/Platforms/{plat}.platform/Developer/SDKs/{plat}.sdk"))
+            os.makedirs(os.path.join(bundle, f"Developer/Platforms/{plat}.platform/Developer/SDKs/{plat}.sdk"),
+                        exist_ok=True)
         proj = os.path.join(base, "App.xcodeproj")
-        os.makedirs(proj)
+        os.makedirs(proj, exist_ok=True)
         with open(os.path.join(proj, "project.pbxproj"), "w") as f:
-            f.write(PBXPROJ)
-        os.makedirs(os.path.join(base, "App"))
+            f.write(PBXPROJ.replace("@ENT@", ent_setting))
+        os.makedirs(os.path.join(base, "App"), exist_ok=True)
         with open(os.path.join(base, "App", "main.c"), "w") as f:
             f.write("int main(void) { return 0; }\n")
         with open(os.path.join(base, "App", "App.entitlements"), "wb") as f:
@@ -184,6 +242,54 @@ class Wired(unittest.TestCase):
     def test_row4_simulator_build_does_not(self):
         _, _, _, steps, _ = self.generate("iphonesimulator")
         self.assertFalse([s for s in steps if "-entitlements-" in s], steps)
+
+    def sign_statement(self, lines, d, steps):
+        ent = [s for s in steps if "-entitlements-" in s]
+        self.assertEqual(len(ent), 1, steps)
+        path = os.path.join(d, ent[0])
+        with open(path) as f:
+            data = json.load(f)
+        sign = [l for l in lines if l.startswith("build ") and data["stamp"] in l.split(":")[0]]
+        self.assertEqual(len(sign), 1)
+        return path, data, sign[0]
+
+    def test_row6_step_without_entitlements_setting(self):
+        lines, g, app, steps, d = self.generate("iphoneos", ent_setting="")
+        _, data, _ = self.sign_statement(lines, d, steps)
+        self.assertEqual(data["src"], "")
+        done = [l for l in lines if l.startswith(f"build {xcbuild.nesc(g.done[app])}:")]
+        self.assertTrue(done and xcbuild.nesc(data["stamp"]) in done[0], done)
+
+    @unittest.skipUnless(shutil.which("ninja"), "ninja is not installed")
+    def test_row8_ninja_reruns_sign_step_when_setting_goes_away(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base)
+        mini = os.path.join(base, "mini.ninja")
+
+        def ninja_for(ent_setting):
+            lines, _, _, steps, d = self.generate("iphoneos", base=base, ent_setting=ent_setting)
+            path, data, stmt = self.sign_statement(lines, d, steps)
+            # the statement as generated, up to its implicit inputs (link outputs that this test cannot build); the
+            # step file is its explicit input, so ninja reruns the step when, and only when, that file is rewritten
+            head = stmt.split(" | ")[0]
+            self.assertEqual(head, f"build {xcbuild.nesc(data['stamp'])}: step {xcbuild.nesc(path)}")
+            with open(mini, "w") as f:
+                f.write(f"rule step\n  command = touch $out\n{head}\n")
+            return data
+
+        def ninja():
+            r = subprocess.run(["ninja", "-f", mini], cwd=base, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return r.stdout
+
+        self.assertEqual(ninja_for(ENT_SETTING)["src"], os.path.join(base, "App", "App.entitlements"))
+        self.assertIn("touch", ninja())
+        self.assertIn("no work to do", ninja())
+        ninja_for(ENT_SETTING)
+        self.assertIn("no work to do", ninja())
+        self.assertEqual(ninja_for("")["src"], "")
+        self.assertIn("touch", ninja())
+        self.assertIn("no work to do", ninja())
 
 
 if __name__ == "__main__":
