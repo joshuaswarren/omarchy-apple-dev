@@ -203,10 +203,10 @@ print(plan["platform"])
 print(" ".join(e["name"] for e in plan["extensions"]))' "$ext_pkg/plan.json")
 ext_min=${ext_plan%%$'\n'*}
 exts=${ext_plan#*$'\n'}
-# a plan with no extensions still leaves the bare newline here; strip all
-# whitespace so the empty case is truly empty (otherwise the ghost appex name
-# from the platform line leaks into the dSYM pass)
-exts=${exts//[[:space:]]/}
+# a plan with no extensions leaves only the platform line, or a bare newline:
+# no name may leak from it into the dSYM pass. The names stay separated by
+# spaces, step 5 makes one dSYM for each.
+[ "$exts" != "$ext_plan" ] && [ -n "${exts//[[:space:]]/}" ] || exts=
 if [ -n "$exts" ]; then
   (cd "$ext_pkg" && swift build --configuration release --build-system swiftbuild \
     --triple "arm64-apple-ios$ext_min" --toolset "$sdkb/toolset-swb.json" \
