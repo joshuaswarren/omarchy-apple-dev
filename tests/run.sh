@@ -122,6 +122,9 @@ bash tests/device-run-console/run.sh || fail=1
 echo "== tests/ips-symbolicate/run.sh"
 bash tests/ips-symbolicate/run.sh || fail=1
 
+echo "== tests/flutter-extension-appintents/run.sh"
+bash tests/flutter-extension-appintents/run.sh || fail=1
+
 echo "== tests/flutter-dsyms/run.sh"
 bash tests/flutter-dsyms/run.sh || fail=1
 
