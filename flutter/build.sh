@@ -362,6 +362,33 @@ plistlib.dump(d, open(p, "wb"), fmt=plistlib.FMT_BINARY)' "$appex/Info.plist" "$
   done < <(python3 -c 'import json, sys
 print("\n".join(e["name"] for e in json.load(open(sys.argv[1]))["extensions"]))' "$ext_pkg/plan.json")
 fi
+# Xcode's ExtractAppIntentsMetadata for each extension: the .swiftconstvalues
+# files Swift Build wrote for the target become <appex>/Metadata.appintents.
+# WidgetKit looks the intent of a Button(intent:) or Toggle(intent:) up there;
+# without it the widget draws and its buttons do nothing. The tool skips an
+# extension that does not load AppIntents.framework and stops the build on
+# anything it cannot reproduce exactly. App Shortcuts training needs Xcode's
+# SiriSSUKitModel resources, which install-toolchain.sh keeps next to the SDK
+# cache (or set SSU_RESOURCES).
+if [ -n "$exts" ]; then
+  ssu=${SSU_RESOURCES:-$(ls -dt "$HOME"/.cache/xtool/darwin-*.xtoolsdk.SiriSSUKitModel 2>/dev/null | head -n1 || true)}
+  for appex in "$bundle"/PlugIns/*.appex; do
+    [ -d "$appex" ] || continue
+    name=$(basename "${appex%.appex}")
+    # module = the target's C99 name, as Xcode's PRODUCT_MODULE_NAME
+    IFS=$'\t' read -r module bid xcbuild < <(python3 -c 'import plistlib, re, sys
+d = plistlib.load(open(sys.argv[1], "rb"))
+m = re.sub(r"\W", "_", sys.argv[2], flags=re.A)
+print("_" + m if m[0].isdigit() else m, d["CFBundleIdentifier"], d.get("DTXcodeBuild", ""), sep="\t")' "$appex/Info.plist" "$name")
+    # an executable's intermediates are in <name>-p.build, a library's in -t.build
+    mapfile -t constvals < <(find "$ext_pkg/.build/out/Intermediates.noindex" \
+      -path "*/Release-iphoneos/$name-[pt].build/Objects-normal/arm64/*.swiftconstvalues" 2>/dev/null | sort)
+    python3 "$here/../tools/appintentsmeta.py" --module-name "$module" --bundle-identifier "$bid" \
+      --output "$appex" --binary-file "$appex/$name" --sdk-root "$ios_sdk" \
+      --xcode-version "${xcbuild:-27A266a}" --timestamp "${SOURCE_DATE_EPOCH:-$(date +%s)}" \
+      ${ssu:+--ssu-resources "$ssu"} --const-values ${constvals[@]+"${constvals[@]}"}
+  done
+fi
 cp "$app/ios/Flutter/AppFrameworkInfo.plist" "$bundle/"
 printf 'APPL????' >"$bundle/PkgInfo"
 # STRIP_FRAMEWORKS names frameworks to leave out (without .framework, separated
