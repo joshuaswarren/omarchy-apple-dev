@@ -611,7 +611,16 @@ class Build:
                 layers += xcconfig_layers(load_xcconfig(path, self.ctx), self.ctx) if path else [{}]
             layers.append(layer(c.get("buildSettings", {}), self.ctx))
         layers.append(dict(self.overrides))
-        return Settings(layers)
+        s = Settings(layers)
+        # Xcode derives AppIdentifierPrefix / TeamIdentifierPrefix from DEVELOPMENT_TEAM; settings may build on them
+        # (KEYCHAIN_GROUP = $(AppIdentifierPrefix)com.example.shared), so they go in the defaults layer before anything
+        # is expanded and cached. DEVELOPMENT_TEAM can come from any layer, hence resolved first, then the cache dropped.
+        # With no team they stay unset (empty, as before); a project that sets them itself still wins.
+        team = s.get("DEVELOPMENT_TEAM")
+        if team:
+            layers[0].update({"AppIdentifierPrefix": team + ".", "TeamIdentifierPrefix": team + "."})
+            s.cache.clear()
+        return s
 
     # --- dependencies
 
@@ -1303,6 +1312,32 @@ class Gen:
             L.append(f"build {nesc(info)}: step {nesc(st)}" + (" | " + nesc(ip) if ip and os.path.exists(ip) else "") + " || " + " ".join(nesc(x) for x in prev))
             L.append(f"  desc = Info.plist {s.get('FULL_PRODUCT_NAME')}")
             prev.append(info)
+        # entitlements: Xcode signs the bundle with CODE_SIGN_ENTITLEMENTS ($(VAR)s resolved), even an unsigned-identity
+        # device build gets them ad hoc. Installers that provision from the binary (xtool reads the entitlements of
+        # each executable's signature to register capabilities and App Groups) need them there. Like Xcode it re-signs
+        # on every build, also with no CODE_SIGN_ENTITLEMENTS (src ""): an executable in reused derived data must not
+        # keep the entitlements of an earlier build once the file is emptied or the setting removed. The step file
+        # holds src and the resolved settings, so a change to either rewrites it and ninja reruns the step. It also
+        # holds whether src exists: a deleted plist is no ninja input any more (it cannot be one while missing, a Run
+        # Script phase may create it, and ninja has no rule for script outputs), so the flag rewrites the step file
+        # and the rerun fails on the missing file as a clean build does, instead of keeping the old signature.
+        ent = s.get("CODE_SIGN_ENTITLEMENTS")
+        if kind in ("app", "appex") and not b.env and s.yes("CODE_SIGNING_ALLOWED", True) and exe_path:
+            if ent and not os.path.isabs(ent):
+                ent = os.path.join(s.get("SRCROOT"), ent)
+            xcent = os.path.join(tmp, f"{s.get('FULL_PRODUCT_NAME')}.xcent")
+            sign_stamp = os.path.join(stamps, "sign.stamp")
+            env_all = {k: s.get(k) for k in s.keys() if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k)}
+            for k in ("AppIdentifierPrefix", "TeamIdentifierPrefix"):
+                env_all.setdefault(k, "")  # set by settings_for when there is a DEVELOPMENT_TEAM
+            env_all.setdefault("PRODUCT_BUNDLE_IDENTIFIER", s.get("PRODUCT_BUNDLE_IDENTIFIER"))
+            ent_exists = bool(ent) and os.path.exists(ent)
+            st = self.step(t, "entitlements", {"src": ent or "", "src_exists": ent_exists, "xcent": xcent,
+                                               "settings": env_all, "exe": exe_path, "stamp": sign_stamp,
+                                               "rcodesign": shutil.which("rcodesign") or ""})
+            L.append(f"build {nesc(sign_stamp)}: step {nesc(st)} | " + " ".join(nesc(x) for x in ([ent] if ent_exists else []) + ([product] if product else []) + prev))
+            L.append(f"  desc = Sign {s.get('FULL_PRODUCT_NAME')} (ad hoc, entitlements)")
+            prev.append(sign_stamp)
         # implicit, so a target that embeds this one (the copy phase above) sees it change; the linked product too, as
         # the phases after the link (Resources) only wait on it order-only and do not re-run when it alone changes
         done_in = prev + ([product] if product and product not in prev else [])
@@ -1497,6 +1532,9 @@ def run_step(path):
         touch(d["stamp"])
     elif k == "infoplist":
         infoplist(d)
+    elif k == "entitlements":
+        sign_entitlements(d)
+        touch(d["stamp"])
     else:
         die(f"unknown step {k}")
 
@@ -1560,6 +1598,45 @@ def resources(d):
         if r.returncode != 0:
             sys.stderr.write(r.stdout + r.stderr)
             die("actool failed for " + ", ".join(catalogs))
+
+
+def sign_entitlements(d):
+    """CODE_SIGN_ENTITLEMENTS with $(VAR)s resolved, written as the .xcent Xcode makes, and the executable signed ad
+    hoc with it (rcodesign). Only the Mach-O is signed: the bundle is sealed later by whoever signs it for real
+    (xtool, sign-dev.sh, ship.sh), which read the entitlements from here.
+
+    It signs even when there are none (no CODE_SIGN_ENTITLEMENTS, or an empty file), with an empty .xcent, so an
+    executable left in derived data by an earlier build loses entitlements it no longer has. The .xcent is always
+    passed: `rcodesign sign` without --entitlements-xml-file keeps the entitlements of the existing signature."""
+    ents = {}
+    if d["src"]:
+        if not os.path.isfile(d["src"]):
+            die(f"CODE_SIGN_ENTITLEMENTS file not found: {d['src']}")
+        with open(d["src"], "rb") as f:
+            ents = plist_expand(plistlib.load(f), d["settings"])
+    old = {}
+    try:
+        with open(d["xcent"], "rb") as f:
+            old = plistlib.load(f)
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        pass
+    os.makedirs(os.path.dirname(d["xcent"]), exist_ok=True)
+    with open(d["xcent"], "wb") as f:
+        plistlib.dump(ents, f, fmt=plistlib.FMT_XML)
+    if not d.get("rcodesign"):
+        name = os.path.basename(d["exe"])
+        if ents:
+            sys.stderr.write(f"xcbuild: warning: rcodesign is not installed; {name} carries no "
+                             f"entitlements ({', '.join(ents)}), so an installer cannot provision them\n")
+        elif old:
+            sys.stderr.write(f"xcbuild: warning: rcodesign is not installed; {name} may still carry the entitlements "
+                             f"of an earlier build ({', '.join(old)}) unless it was relinked\n")
+        return
+    r = subprocess.run([d["rcodesign"], "sign", "--entitlements-xml-file", d["xcent"], d["exe"]],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        die(f"rcodesign could not sign {d['exe']} with {d['xcent']}")
 
 
 def plist_expand(v, settings):
