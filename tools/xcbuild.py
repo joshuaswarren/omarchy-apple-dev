@@ -89,6 +89,18 @@ SOURCE_LANG = {
     ".m": "objective-c", ".mm": "objective-c++", ".c": "c", ".cc": "c++", ".cpp": "c++", ".cxx": "c++",
     ".c++": "c++", ".s": "assembler", ".S": "assembler-with-cpp", ".swift": "swift", ".metal": "metal",
 }
+# an explicit file type (a file reference's explicitFileType, a synchronized folder's explicitFileTypes) -> language
+FILE_TYPE_LANG = {
+    "sourcecode.swift": "swift", "sourcecode.c.objc": "objective-c", "sourcecode.cpp.objcpp": "objective-c++",
+    "sourcecode.c.c": "c", "sourcecode.cpp.cpp": "c++", "sourcecode.metal": "metal",
+    # Swift Build's StandardFileTypes.xcspec: both assembly types have GccDialectName = assembler-with-cpp
+    "sourcecode.asm": "assembler-with-cpp", "sourcecode.asm.asm": "assembler-with-cpp",
+}
+
+
+def source_lang(path, ref=None):
+    """The language a source file compiles as: its explicit file type when it has one, as in Xcode, else its suffix"""
+    return FILE_TYPE_LANG.get((ref or {}).get("explicitFileType", "")) or SOURCE_LANG.get(os.path.splitext(path)[1])
 
 # ---------------------------------------------------------------------------------------------- settings
 
@@ -357,13 +369,15 @@ SYNC_HEADERS = (".h", ".hh", ".hpp", ".hxx", ".pch", ".inc", ".ipp", ".tcc")
 SYNC_IGNORED = (".xcconfig", ".entitlements", ".modulemap", ".docc", ".playground", ".xctestplan")
 
 
-def sync_folder_files(root, exceptions=(), explicit_types=None, compiler_flags=None, skip=()):
+def sync_folder_files(root, exceptions=(), explicit_types=None, compiler_flags=None, skip=(), explicit_folders=()):
     """The files of a synchronized folder ROOT for one target, by the phase Xcode builds them in:
     {"sources": [...], "resources": [...], "headers": [...]}, each item (abs path, build settings, ref, lproj).
     EXCEPTIONS: relative paths (files or folders) that are not members of the target. EXPLICIT_TYPES: relative path ->
     file type (explicitFileTypes). COMPILER_FLAGS: relative path -> flags. SKIP: absolute paths left out (the target's
-    Info.plist and entitlements, which Xcode refuses to copy as resources)."""
+    Info.plist and entitlements, which Xcode refuses to copy as resources). EXPLICIT_FOLDERS: relative paths of
+    folders that are one resource, copied whole (explicitFolders), not walked."""
     explicit_types = explicit_types or {}
+    folders = {f.strip("/") for f in explicit_folders if isinstance(f, str)}
     compiler_flags = compiler_flags or {}
     excluded = {e.strip("/") for e in exceptions}
     skip = {os.path.normpath(p) for p in skip if p}
@@ -381,7 +395,7 @@ def sync_folder_files(root, exceptions=(), explicit_types=None, compiler_flags=N
         name = os.path.basename(path)
         ext = os.path.splitext(name)[1]
         ftype = explicit_types.get(rel, "")
-        ref = {"isa": "PBXFileReference", "path": rel, "lastKnownFileType": ftype, "synchronized": True}
+        ref = {"isa": "PBXFileReference", "path": rel, "explicitFileType": ftype, "synchronized": True}
         settings = {"COMPILER_FLAGS": compiler_flags[rel]} if rel in compiler_flags else {}
         if ftype.startswith("sourcecode.") and not ftype.startswith("sourcecode.c.h") or (not ftype and ext in SOURCE_LANG):
             out["sources"].append((path, settings, ref, lproj))
@@ -398,6 +412,12 @@ def sync_folder_files(root, exceptions=(), explicit_types=None, compiler_flags=N
                 continue
             path = os.path.join(d, name)
             rel = f"{rel_d}/{name}" if rel_d else name
+            if os.path.isdir(path) and rel in folders:
+                # a folder reference: one resource, copied as a folder (Payload/config.json stays under Payload/)
+                if not is_excluded(rel) and os.path.normpath(path) not in skip:
+                    ref = {"isa": "PBXFileReference", "path": rel, "explicitFileType": "folder", "synchronized": True}
+                    out["resources"].append((path, {}, ref, lproj))
+                continue
             if os.path.isdir(path) and not name.endswith(SYNC_PACKAGES):
                 if name.endswith(".lproj"):
                     walk(path, rel, name[: -len(".lproj")])
@@ -637,6 +657,17 @@ class Build:
                     deps.append(owner)
         t.deps = deps
 
+    def product_target(self, t, path, ref):
+        """The other target whose product a copy phase file names, or None. The file name finds the target; only a
+        reference to a built product counts: that target's own productReference, or one whose sourceTree is
+        BUILT_PRODUCTS_DIR. A vendored file of the same name (SOURCE_ROOT, <absolute>, <group>) is that file"""
+        owner = self.product_owner.get(os.path.basename(path or ""))
+        if owner is None or owner is t:
+            return None
+        if ref is owner.proj.o.get(owner.t.get("productReference", "")) or ref.get("sourceTree") == "BUILT_PRODUCTS_DIR":
+            return owner
+        return None
+
     def closure(self, root):
         order, seen = [], set()
 
@@ -710,7 +741,9 @@ class Build:
                 exceptions += e.get("membershipExceptions", [])
                 flags.update(e.get("additionalCompilerFlagsByRelativePath", {}) or {})
             types = g.get("explicitFileTypes", {}) or {}
-            got = sync_folder_files(root, exceptions, types if isinstance(types, dict) else {}, flags, skip)
+            folders = g.get("explicitFolders", []) or []
+            got = sync_folder_files(root, exceptions, types if isinstance(types, dict) else {}, flags, skip,
+                                    folders if isinstance(folders, list) else [])
             for k in res:
                 res[k] += got[k]
         t._sync_files = res
@@ -1072,7 +1105,16 @@ class Gen:
         prev = [prep]
         link_inputs = []
         phase_i = 0
-        for ph in t.phases():
+        phases = t.phases()
+        # Xcode compiles before it links whatever the phase order (@bacons/apple-targets lists Frameworks first)
+        srcs_at = [i for i, ph in enumerate(phases) if ph.get("isa") == "PBXSourcesBuildPhase"]
+        fw_at = [i for i, ph in enumerate(phases) if ph.get("isa") == "PBXFrameworksBuildPhase"]
+        if srcs_at and fw_at and fw_at[0] < srcs_at[-1]:
+            fws = [phases[i] for i in fw_at]
+            rest = [ph for i, ph in enumerate(phases) if i not in fw_at]
+            last = max(i for i, ph in enumerate(rest) if ph.get("isa") == "PBXSourcesBuildPhase")
+            phases = rest[: last + 1] + fws + rest[last + 1 :]
+        for ph in phases:
             phase_i += 1
             isa = ph.get("isa")
             if isa == "PBXShellScriptBuildPhase":
@@ -1121,13 +1163,13 @@ class Gen:
                 if hm is None:
                     hm = self.hmaps(t)
                 objdir = os.path.join(s.get("OBJECT_FILE_DIR_normal"), b.arch)
-                swift = [p for p, _, _, _ in files if p.endswith(".swift")]
+                swift = [p for p, _, r, _ in files if source_lang(p, r) == "swift"]
                 gen_header = ""
                 swift_stamp = None
                 if swift:
                     mod = s.get("SWIFT_MODULE_NAME")
                     mm = ""
-                    has_c = any(SOURCE_LANG.get(os.path.splitext(p)[1], "").startswith(("objective", "c")) for p, _, _, _ in files) \
+                    has_c = any((source_lang(p, r) or "").startswith(("objective", "c")) for p, _, r, _ in files) \
                         or any(ph2.get("isa") == "PBXHeadersBuildPhase" and ph2.get("files") for ph2 in t.phases())
                     if s.yes("DEFINES_MODULE") and has_c:
                         mm = s.get("MODULEMAP_FILE")
@@ -1150,9 +1192,8 @@ class Gen:
                     swift_stamp = gen_header
                 used = set()
                 for path, fs, ref, _ in files:
-                    ext = os.path.splitext(path)[1]
-                    lang = SOURCE_LANG.get(ext)
-                    if ext in (".swift",) or not lang or lang == "metal":
+                    lang = source_lang(path, ref)
+                    if not lang or lang in ("swift", "metal"):
                         continue
                     base = os.path.splitext(os.path.basename(path))[0]
                     on = base
@@ -1232,12 +1273,26 @@ class Gen:
                            "10": s.get("FRAMEWORKS_FOLDER_PATH"), "11": s.get("SHARED_FRAMEWORKS_FOLDER_PATH"),
                            "13": s.get("PLUGINS_FOLDER_PATH"), "16": s.get("CONTENTS_FOLDER_PATH") + "/Extensions"}.get(str(ph.get("dstSubfolderSpec")), "")
                 dst = os.path.join(s.get("TARGET_BUILD_DIR") if str(ph.get("dstSubfolderSpec")) != "16" else s.get("TARGET_BUILD_DIR"), dst_sub or "", s.expand(ph.get("dstPath", "")))
-                copies = [(p, os.path.join(dst, os.path.basename(p))) for p, _, _, _ in b.phase_files(t, ph)]
+                copies = []
+                after, owners = [], []
+                for p, _, ref, _ in b.phase_files(t, ph):
+                    # another target's product (an .appex in Embed Foundation Extensions, a framework): copy it from
+                    # where that target puts it (its own CONFIGURATION_BUILD_DIR), after that target is done, a
+                    # bundle directory has no rule of its own. A vendored file of the same name stays as it is
+                    owner = b.product_target(t, p, ref)
+                    if owner is not None and owner in self.done:
+                        if getattr(owner, "product_path", None):
+                            p = owner.product_path
+                        owners.append(self.done[owner])
+                    elif p.startswith(b.dd):
+                        after.append(p)
+                    copies.append((p, os.path.join(dst, os.path.basename(p))))
                 if not copies:
                     continue
                 stamp = os.path.join(stamps, f"copy-{phase_i}.stamp")
                 st = self.step(t, "copy", {"copies": copies, "stamp": stamp})
-                L.append(f"build {nesc(stamp)}: step {nesc(st)} || " + " ".join(nesc(x) for x in prev + [c[0] for c in copies if c[0].startswith(b.dd)]))
+                L.append(f"build {nesc(stamp)}: step {nesc(st)}" + (" | " + " ".join(nesc(x) for x in owners) if owners else "")
+                         + " || " + " ".join(nesc(x) for x in prev + after))
                 L.append(f"  desc = Copy {t.name}")
                 prev = [stamp]
         # Info.plist and PkgInfo (bundles), then the target is done
@@ -1283,7 +1338,10 @@ class Gen:
             L.append(f"build {nesc(sign_stamp)}: step {nesc(st)} | " + " ".join(nesc(x) for x in ([ent] if ent_exists else []) + ([product] if product else []) + prev))
             L.append(f"  desc = Sign {s.get('FULL_PRODUCT_NAME')} (ad hoc, entitlements)")
             prev.append(sign_stamp)
-        L.append(f"build {nesc(final)}: stamp || " + " ".join(nesc(x) for x in prev))
+        # implicit, so a target that embeds this one (the copy phase above) sees it change; the linked product too, as
+        # the phases after the link (Resources) only wait on it order-only and do not re-run when it alone changes
+        done_in = prev + ([product] if product and product not in prev else [])
+        L.append(f"build {nesc(final)}: stamp | " + " ".join(nesc(x) for x in done_in))
         self.done[t] = final
         if product:
             self.products.add(product)
@@ -1351,6 +1409,30 @@ def read_filelist(p):
         return []
 
 
+def swift_named(files, link_dir):
+    """FILES for swiftc, which takes only *.swift: a file typed Swift under another suffix (explicitFileTypes) is
+    passed as a NAME.swift symlink to it in LINK_DIR"""
+    out = []
+    # swiftc refuses two inputs with one basename: the links keep clear of every *.swift passed as it is
+    used = {os.path.basename(p) for p in files if p.endswith(".swift")}
+    for p in files:
+        if p.endswith(".swift"):
+            out.append(p)
+            continue
+        os.makedirs(link_dir, exist_ok=True)
+        name, i = os.path.basename(p) + ".swift", 1
+        while name in used:
+            i += 1
+            name = f"{os.path.basename(p)}-{i}.swift"
+        used.add(name)
+        link = os.path.join(link_dir, name)
+        if os.path.islink(link) or os.path.exists(link):
+            os.remove(link)
+        os.symlink(os.path.abspath(p), link)
+        out.append(link)
+    return out
+
+
 def run_step(path):
     d = json.load(open(path))
     k = d["kind"]
@@ -1408,7 +1490,7 @@ def run_step(path):
         rsp = d["obj"] + ".rsp"
         args = d["flags"] + (["-parse-as-library"] if d["parse_as_library"] else []) + [
             "-wmo", "-c", "-o", d["obj"], "-emit-module", "-emit-module-path", d["module"],
-            "-emit-objc-header", "-emit-objc-header-path", d["header"]] + d["files"]
+            "-emit-objc-header", "-emit-objc-header-path", d["header"]] + swift_named(d["files"], d["obj"] + ".inputs")
         with open(rsp, "w") as f:
             f.write("\n".join(shlex.quote(a) for a in args))
         r = subprocess.run([d["swiftc"], "@" + rsp])

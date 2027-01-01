@@ -23,11 +23,16 @@
 #      Widget.appex.dSYM; the summary counts it
 #   11 extension without a debug map: no dSYM left, a warning names Widget.appex,
 #      the step still succeeds
+#   12 two extensions: the names step 2b reads from plan.json (its lines are
+#      extracted verbatim too) give Widget.appex.dSYM and Share.appex.dSYM
+#   13 no extensions: step 2b reads an empty list
 # Mutants (each must fail its row; checked by hand when the test was written):
 #   M1  drop the DWARF-file check -> row 6
 #   M2  drop the products/<name>.dSYM candidate -> row 4
 #   M3  drop the chmod before rm -> row 8 (non-root only, as on CI)
 #   M4  drop the extension loop -> rows 10 and 11
+#   M5  strip all whitespace from the names -> row 12
+#   M6  drop the empty-list check -> row 13
 # usage: run.sh [path-to-flutter/build.sh]   default: ../../flutter/build.sh
 set -uo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -136,5 +141,23 @@ mkdir -p "$r/ext-products"; echo nodebug >"$r/ext-products/Widget"
 if EXTS=Widget EXT_PRODUCTS=$r/ext-products run_step "$r" && [ ! -e "$r/out/dSYMs/Widget.appex.dSYM" ] &&
    grep -q 'warning: no dSYM for .*Widget.appex' "$r.out"; then ok "row 11 extension without debug map warned"; else
   bad "row 11 extension without debug map"; sed 's/^/  /' "$r.out"; fi
+
+# plan_exts <extension name>...: the exts step 2b reads from a plan with them.
+sed -n '/^ext_plan=/,/^if \[ -n "\$exts" \]/p' "$BUILD" | sed '$d' >"$tmp/plan.sh"
+grep -q '^exts=' "$tmp/plan.sh" || { echo "FAIL no extension list in $BUILD"; exit 1; }
+plan_exts() {
+  mkdir -p "$tmp/plan"
+  python3 -c 'import json, sys
+json.dump({"platform": "17.0", "extensions": [{"name": n} for n in sys.argv[2:]]}, open(sys.argv[1], "w"))' "$tmp/plan/plan.json" "$@"
+  ext_pkg=$tmp/plan bash -c 'set -euo pipefail; source "$1"; printf %s "$exts"' _ "$tmp/plan.sh"
+}
+
+r=$tmp/g; mktree "$r"
+mkdir -p "$r/ext-products"; echo debug >"$r/ext-products/Widget"; echo debug >"$r/ext-products/Share"
+if exts=$(plan_exts Widget Share) && EXTS=$exts EXT_PRODUCTS=$r/ext-products run_step "$r" &&
+   [ -d "$r/out/dSYMs/Widget.appex.dSYM" ] && [ -d "$r/out/dSYMs/Share.appex.dSYM" ]; then ok "row 12 two extensions"; else
+  bad "row 12 two extensions (exts '$exts')"; sed 's/^/  /' "$r.out"; fi
+
+exts=$(plan_exts) && [ -z "$exts" ] && ok "row 13 no extensions" || bad "row 13 no extensions (exts '$exts')"
 
 exit "$fail"

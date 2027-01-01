@@ -11,13 +11,35 @@ Rows (expected results written before the code):
   3  project:    Build.sync_files reads the folder of a pbxproj target (path relative to its parent group), honours
                  only the exception sets whose target is this one, and phase_files appends the folder's sources to
                  the Sources phase and its resources to the Resources phase
+  4  folders:    a folder in explicitFolders is one resource, not walked; Build.sync_files reads explicitFolders
+                 from the pbxproj, and resources() copies it whole (Payload/config.json under Payload/ in the bundle,
+                 no config.json at the bundle root)
+  5  types:      explicitFileTypes pick the compiler, not just the phase: Gen.target hands Generated.src (typed
+                 sourcecode.swift) to swiftc, and compiles Bridge.cpp (typed sourcecode.cpp.objcpp) with
+                 -x objective-c++; untyped Plain.cpp stays C++; Boot.s typed sourcecode.asm is preprocessed
+                 (-x assembler-with-cpp, the GccDialectName of Swift Build's StandardFileTypes.xcspec). Running the swiftc step (run_step, stub swiftc)
+                 puts Generated.src in the response file as a *.swift link to it, Lib.swift as it is
+  6  swiftc:     swift_named passes a Swift-typed file under another suffix to swiftc as a NAME.swift symlink to it
+                 (swiftc refuses other suffixes: "unexpected input file"); *.swift files pass through untouched; a
+                 link never takes the basename of a *.swift in the list, even one later in it (extensionless Helper
+                 next to Sub/Helper.swift: swiftc refuses 'filename "Helper.swift" used twice')
 Mutants (each must fail its row; checked by hand when the test was written):
   M1  walk into .xcassets -> row 1
   M2  ignore exception sets -> row 2
   M3  take exception sets of every target -> row 3
+  M4  drop the explicit_folders branch in sync_folder_files (walk the folder) -> row 4
+  M5  Build.sync_files does not pass explicitFolders -> row 4
+  M6  source_lang ignores explicitFileType (suffix only, as before) -> row 5
+  M7  Gen.target picks Swift files by p.endswith(".swift") again -> row 5
+  M8  swift_named returns FILES unchanged -> row 6
+  M9  swift_named starts with no reserved names (used = set()) -> row 6
+  M10 run_step passes d["files"] to swiftc without swift_named -> row 5
+  M11 FILE_TYPE_LANG maps sourcecode.asm to assembler (no preprocessing) -> row 5
 """
 import importlib.util
+import json
 import os
+import shlex
 import sys
 import tempfile
 import types
@@ -136,6 +158,122 @@ class ProjectSyncFiles(unittest.TestCase):
         self.assertIn("Preview Content/Preview.swift", other)
         # a target with no phases still builds its folder (synthesized Sources and Resources phases)
         self.assertEqual({ph["isa"] for ph in t2.phases()}, {"PBXSourcesBuildPhase", "PBXResourcesBuildPhase"})
+
+
+TYPED_PBXPROJ = """// !$*UTF8*$!
+{
+\tarchiveVersion = 1;
+\tobjectVersion = 77;
+\tobjects = {
+\t\tP0 = {isa = PBXProject; mainGroup = G0; targets = (T1, ); buildConfigurationList = L0; };
+\t\tG0 = {isa = PBXGroup; children = (S1, ); sourceTree = "<group>"; };
+\t\tS1 = {isa = PBXFileSystemSynchronizedRootGroup; path = Lib; explicitFileTypes = {Generated.src = sourcecode.swift; Bridge.cpp = sourcecode.cpp.objcpp; Boot.s = sourcecode.asm; }; explicitFolders = (Payload, ); sourceTree = "<group>"; };
+\t\tT1 = {isa = PBXNativeTarget; name = Lib; productType = "com.apple.product-type.library.static"; buildPhases = (); fileSystemSynchronizedGroups = (S1, ); buildConfigurationList = L0; };
+\t\tL0 = {isa = XCConfigurationList; buildConfigurations = (C0, ); defaultConfigurationName = Release; };
+\t\tC0 = {isa = XCBuildConfiguration; name = Release; buildSettings = {}; };
+\t};
+\trootObject = P0;
+}
+"""
+TYPED_FILES = ["Lib.swift", "Generated.src", "Bridge.cpp", "Plain.cpp", "Boot.s", "Payload/config.json", "Payload/sub/more.json",
+               "data.json"]
+
+
+class ExplicitFoldersAndTypes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ios = self.tmp.name
+        self.lib = os.path.join(self.ios, "Lib")
+        make_tree(self.lib, TYPED_FILES)
+        os.makedirs(os.path.join(self.ios, "App.xcodeproj"))
+        with open(os.path.join(self.ios, "App.xcodeproj", "project.pbxproj"), "w") as f:
+            f.write(TYPED_PBXPROJ)
+        self.proj = xcbuild.Project(os.path.join(self.ios, "App.xcodeproj"))
+        self.t = self.proj.targets[0]
+        dd = os.path.join(self.ios, "dd")
+        tmp = os.path.join(dd, "Lib.build")
+        self.t.s = xcbuild.Settings([{
+            "SRCROOT": self.ios, "TARGET_TEMP_DIR": tmp, "BUILT_PRODUCTS_DIR": os.path.join(dd, "Products"),
+            "CONFIGURATION_BUILD_DIR": os.path.join(dd, "Products"), "TARGET_BUILD_DIR": os.path.join(dd, "Products"),
+            "DERIVED_FILE_DIR": tmp + "/DerivedSources", "DERIVED_SOURCES_DIR": tmp + "/DerivedSources",
+            "OBJECT_FILE_DIR_normal": tmp + "/Objects-normal", "SWIFT_MODULE_NAME": "Lib",
+            "SWIFT_OBJC_INTERFACE_HEADER_NAME": "Lib-Swift.h", "EXECUTABLE_PATH": "libLib.a"}])
+        self.t.deps = []
+        b = types.SimpleNamespace(sdkroot=None, dd=dd, arch="arm64", os="ios", env="simulator", swiftc="swiftc",
+                                  sdk="iphonesimulator", platform_dir=self.ios, dt_key="IPHONEOS_DEPLOYMENT_TARGET")
+        b.sync_files = types.MethodType(xcbuild.Build.sync_files, b)
+        b.phase_files = types.MethodType(xcbuild.Build.phase_files, b)
+        b.swift_flags = lambda t, hm, mm: []
+        b.clang_flags = lambda t, lang, hm: ["-x", lang]
+        self.b = b
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_row4_explicit_folders(self):
+        got = xcbuild.sync_folder_files(self.lib, explicit_folders=["Payload"])
+        self.assertEqual(rels(got["resources"], self.lib), ["Generated.src", "Payload", "data.json"])
+        # read from the pbxproj, and copied whole into the bundle
+        res = self.b.sync_files(self.t)["resources"]
+        self.assertEqual(rels(res, self.lib), ["Payload", "data.json"])
+        dest = os.path.join(self.ios, "Lib.bundle")
+        xcbuild.resources({"dest": dest, "platform_dir": self.ios, "sdk": "iphonesimulator", "min": "17.0",
+                           "files": [(p, "", lp) for p, _, _, lp in res]})
+        self.assertTrue(os.path.isfile(os.path.join(dest, "Payload", "config.json")))
+        self.assertTrue(os.path.isfile(os.path.join(dest, "Payload", "sub", "more.json")))
+        self.assertFalse(os.path.exists(os.path.join(dest, "config.json")))
+        self.assertFalse(os.path.exists(os.path.join(dest, "more.json")))
+
+    def test_row5_explicit_types_pick_the_compiler(self):
+        # a stub swiftc that keeps the response file run_step hands it
+        stub = os.path.join(self.ios, "swiftc-stub")
+        with open(stub, "w") as f:
+            f.write('#!/bin/sh\ncp "${1#@}" "$0.rsp"\n')
+        os.chmod(stub, 0o755)
+        self.b.swiftc = stub
+        g = xcbuild.Gen(self.b, self.ios)
+        g.hmaps = lambda t: []
+        g.target(self.t)
+        steps = os.path.join(self.b.dd, "xcbuild", "steps")
+        names = [n for n in sorted(os.listdir(steps)) if "-swiftc-" in n]
+        swiftc = [json.loads(Path(steps, n).read_text()) for n in names]
+        self.assertEqual(len(swiftc), 1)
+        self.assertEqual(sorted(os.path.relpath(p, self.lib) for p in swiftc[0]["files"]), ["Generated.src", "Lib.swift"])
+        # run the step: swiftc gets Generated.src as a *.swift path (a link to it), Lib.swift as it is
+        xcbuild.run_step(os.path.join(steps, names[0]))
+        args = shlex.split(Path(stub + ".rsp").read_text())
+        inputs = {os.path.realpath(a): a for a in args if os.path.realpath(a).startswith(os.path.realpath(self.lib))}
+        self.assertEqual(sorted(os.path.basename(p) for p in inputs), ["Generated.src", "Lib.swift"])
+        self.assertTrue(inputs[os.path.realpath(os.path.join(self.lib, "Generated.src"))].endswith(".swift"))
+        self.assertEqual(inputs[os.path.realpath(os.path.join(self.lib, "Lib.swift"))], os.path.join(self.lib, "Lib.swift"))
+        flags = {}
+        for i, line in enumerate(g.lines):
+            if line.startswith("build ") and ": cc " in line:
+                flags[os.path.basename(line.split(": cc ", 1)[1].split(" ||")[0])] = g.lines[i + 1]
+        self.assertEqual(sorted(flags), ["Boot.s", "Bridge.cpp", "Plain.cpp"])
+        self.assertIn("-x objective-c++", flags["Bridge.cpp"])
+        self.assertIn("-x c++", flags["Plain.cpp"])
+        self.assertIn("-x assembler-with-cpp", flags["Boot.s"])
+
+    def test_row6_swift_named(self):
+        links = os.path.join(self.ios, "links")
+        got = xcbuild.swift_named([os.path.join(self.lib, "Lib.swift"), os.path.join(self.lib, "Generated.src")], links)
+        self.assertEqual(got[0], os.path.join(self.lib, "Lib.swift"))
+        self.assertTrue(got[1].endswith(".swift"))
+        self.assertEqual(os.path.realpath(got[1]), os.path.realpath(os.path.join(self.lib, "Generated.src")))
+        # a second run (an incremental build) replaces the link
+        self.assertEqual(xcbuild.swift_named([os.path.join(self.lib, "Generated.src")], links), got[1:])
+        # an extensionless Swift-typed Helper next to a Helper.swift, which comes later in the list: the link takes
+        # another name, so no two inputs share a basename (swiftc: filename "Helper.swift" used twice)
+        make_tree(self.lib, ["Helper", "Sub/Helper.swift"])
+        files = [os.path.join(self.lib, "Helper"), os.path.join(self.lib, "Sub", "Helper.swift"),
+                 os.path.join(self.lib, "Lib.swift"), os.path.join(self.lib, "Generated.src")]
+        got = xcbuild.swift_named(files, links)
+        self.assertEqual(got[1:3], files[1:3])
+        self.assertTrue(got[0].endswith(".swift") and got[3].endswith(".swift"))
+        self.assertEqual(os.path.realpath(got[0]), os.path.realpath(files[0]))
+        base = [os.path.basename(p) for p in got]
+        self.assertEqual(len(set(base)), len(base), base)
 
 
 if __name__ == "__main__":

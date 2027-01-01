@@ -4,6 +4,7 @@
 
 - [@17xande](https://github.com/17xande)
 - [@AbdurahmanAlmehdi](https://github.com/AbdurahmanAlmehdi)
+- [@alisabry22](https://github.com/alisabry22)
 - [@bakhadev](https://github.com/bakhadev)
 - [@c4software](https://github.com/c4software)
 - [@cd-4](https://github.com/cd-4)
@@ -24,6 +25,8 @@
 - [@marcostorto](https://github.com/marcostorto)
 - [@rynalde](https://github.com/rynalde)
 - [@sharmis-tp](https://github.com/sharmis-tp)
+- [@spicybackend](https://github.com/spicybackend)
+- [@ToBeUnkn0wn](https://github.com/ToBeUnkn0wn)
 - [@tully-8888](https://github.com/tully-8888)
 - [@vintoware](https://github.com/vintoware)
 - [@Yansubaev](https://github.com/Yansubaev)
