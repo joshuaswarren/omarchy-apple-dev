@@ -108,14 +108,15 @@ fetch_commit() { # repo sha dir
 # the stdin fix #375, the profile fix #430, #422, and #432, which keeps the release build from
 # crashing the compiler since #389, xtool-org/xtool#431) plus the fork's own packaging/build-server
 # fixes, carried in the fork only (upstream #290-#293 and #295 are still open, #302 was closed
-# unmerged). Fork tag omarchy-main-pin, head of joshuaswarren/xtool#4 (7cc56c3).
+# unmerged), plus the GSA password login fix (xtool-org/xtool#569, b01c20f; joshuaswarren/xtool#7).
+# Fork branch omarchy/main-pin (09b3f3c, on top of tag omarchy-main-pin 7cc56c3).
 # tvOS, watchOS and visionOS need the commits of x86sim/xtool branch omarchy-platforms on top
 # of this pin (b0ab538: platforms and triples in the SDK, per-platform packaging and Info.plist
 # keys as Xcode 27, universal arm64_32+arm64 watchOS binaries, tvOS development profiles, and
 # darwin-tools 1.1.0-x86sim.2 for arm64_32 chained fixups); without them the SDK has iOS only.
 # Built from source with its Swift runtime libraries next to it ($ORIGIN only).
 XTOOL_REPO=https://github.com/joshuaswarren/xtool
-XTOOL_SHA=7cc56c391a67652e86d164eddbbd62065a26599f
+XTOOL_SHA=09b3f3cbe4923a3425eb9893e5d5f48b19d0a4e3
 # The SDK stamp that pin writes (SDKBuilder.currentSDKVersion: epoch, darwin-tools and OpenAppleMacros
 # versions). Change it together with XTOOL_SHA; tests/sdk-state/check.sh compares it with the pinned source.
 XTOOL_SDK_VERSION="epoch=4,darwinTools=1.1.0,oam=1.4.1"
