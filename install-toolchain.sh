@@ -111,7 +111,7 @@ fetch_commit() { # repo sha dir
 # unmerged), plus the GSA password login fix (xtool-org/xtool#569, b01c20f; joshuaswarren/xtool#7).
 # Fork branch omarchy/main-pin (09b3f3c, on top of tag omarchy-main-pin 7cc56c3).
 # tvOS, watchOS and visionOS need the commits of x86sim/xtool branch omarchy-platforms on top
-# of this pin (b0ab538: platforms and triples in the SDK, per-platform packaging and Info.plist
+# of 7cc56c3 (b0ab538: platforms and triples in the SDK, per-platform packaging and Info.plist
 # keys as Xcode 27, universal arm64_32+arm64 watchOS binaries, tvOS development profiles, and
 # darwin-tools 1.1.0-x86sim.2 for arm64_32 chained fixups); without them the SDK has iOS only.
 # Built from source with its Swift runtime libraries next to it ($ORIGIN only).
